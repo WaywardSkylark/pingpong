@@ -30,7 +30,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal
+      # (the unit tests drive tmux and Unix file modes: Linux only)
       - run: cargo test --lib
+        if: runner.os == 'Linux'
       - run: cargo build --release --locked
       - run: cp "${{ matrix.file }}" "${{ matrix.name }}"
         shell: bash

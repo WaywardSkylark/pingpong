@@ -7252,6 +7252,7 @@ mod tests {
         assert_eq!(NOTES_HOOK.matches('{').count(), NOTES_HOOK.matches('}').count());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_session_is_resumed_while_its_transcript_is_there() {
         use std::os::unix::fs::PermissionsExt;
