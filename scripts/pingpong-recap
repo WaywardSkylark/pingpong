@@ -1,0 +1,36 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# pingpong-recap: what happened while you were away, on one screen; changes nothing.
+#   pingpong-recap [HOURS]   the last HOURS hours (12): tasks closed, with how; branches made ready, merged
+#                            or sent back; what agents said they're blocked on. Then what waits now:
+#                            questions without an answer, the merge queue, the stuck tasks.
+# shortcut: reads this machine's chat.log as it's written (tab-separated, one event a line), when that
+# format changes, give 'pingpong chat' a --since and read that.
+set -u
+export PATH="$HOME/.local/bin:$PATH"
+case "${1:-}" in -h|--help) sed -n 2,5p "$0"; exit 0 ;; esac
+hours=${1:-12}
+case "$hours" in ''|*[!0-9]*) echo "pingpong-recap: HOURS is a whole number (got '$hours')" >&2; exit 2 ;; esac
+log=${PINGPONG_CONFIG_DIR:-$HOME/.config/pingpong}/chat.log
+[ -r "$log" ] || { echo "pingpong-recap: no chat log at $log" >&2; exit 2; }
+echo "The last $hours hours:"
+awk -F'\t' -v since="$(($(date +%s) - hours * 3600))" '
+  function short(s) { gsub(/\\n/, " ", s); return length(s) > 150 ? substr(s, 1, 150) "…" : s }
+  function at(t) { return strftime("%d %b %H:%M", t) }
+  $2 < since { next }
+  $5 == "done" { n = split($7, p, "\\\\n"); how = p[2] == "ok" ? "done" : p[2]
+                 s = $7; sub(/^[^\\]*\\n[^\\]*\\n/, "", s); closed++
+                 print "  " at($2) "  " $3 " " how ": " short(s) }
+  $5 == "queue" { split($7, p, "\\\\n"); what = p[1] == "back" ? "sent back" : p[1]
+                  print "  " at($2) "  " what ": " (p[1] == "ready" ? p[2] " at " p[3] ", from " $3 : p[3] ", by " $3) }
+  $5 == "blocked" && $3 != "pingpong" { s = $7; sub(/^[^\\]*\\n/, "", s); print "  " at($2) "  " $3 " is blocked: " short(s) }
+  $5 == "order" && $4 == "H" { asked++ }
+  END { if (!closed) print "  no task was closed"; print "  (" asked + 0 " tasks given by you, " closed + 0 " closed)" }
+' "$log"
+echo "Waiting now:"
+asks=$(pingpong asks 2>/dev/null | grep -- '-> waiting for an answer')
+[ -z "$asks" ] && echo "  no question waits for you" || { echo "  questions for you:"; echo "$asks" | sed 's/^/    /'; }
+q=$(pingpong queue 2>/dev/null | cut -c1-160)
+case "$q" in *" at "*) echo "  the merge queue:"; echo "$q" | sed 's/^/    /' ;; *) echo "  nothing in the merge queue" ;; esac
+stuck=$(pingpong tasks --stuck 2>/dev/null | grep -c STUCK)
+[ "$stuck" = 0 ] && echo "  no stuck task" || echo "  $stuck stuck tasks (pingpong tasks --stuck)"

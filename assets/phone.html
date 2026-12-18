@@ -1,0 +1,718 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: GPL-2.0-or-later -->
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1c1f19" media="(prefers-color-scheme: dark)"><meta name="theme-color" content="#f3f4ee" media="(prefers-color-scheme: light)"><meta name="color-scheme" content="dark light"><meta name="referrer" content="no-referrer"><title>pingpong</title>
+<style>
+:root{--bg:#1c1f19;--deep:#131510;--line:#3a4033;--text:#d8dccb;--dim:#8c967a;--acc:#ff8c42;--on-acc:#201000;--warn:#ffd76a;--warn-text:#ffd76a;--good:#7dffb0;--bad:#ff5c8a;--vh:100dvh;color-scheme:dark}
+/* light, when the phone is: the same parts, each readable on white (4.5:1 or more) */
+@media (prefers-color-scheme:light){:root{--bg:#f3f4ee;--deep:#ffffff;--line:#cfd3c4;--text:#1d2118;--dim:#5a6350;--acc:#b34d12;--on-acc:#ffffff;--warn:#ffd76a;--warn-text:#8a5a00;--good:#17703d;--bad:#b8234b;color-scheme:light}}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}html,body{height:100%;margin:0}
+/* an app's frame: the header under the status bar, the tabs at the bottom in thumb's reach, the page between */
+body{background:var(--bg);color:var(--text);font:16px/1.4 system-ui,sans-serif;display:flex;flex-direction:column;height:var(--vh);overflow:hidden;padding:0 env(safe-area-inset-right) 0 env(safe-area-inset-left);overscroll-behavior:none}
+header{padding:calc(10px + env(safe-area-inset-top)) 12px 8px;display:flex;gap:10px;align-items:center;border-bottom:1px solid var(--line)}
+header b{color:var(--acc);font-size:18px}header a{color:var(--dim);font-size:14px;padding:12px 4px 12px 12px;margin:-12px -4px -12px 0}header span{color:var(--dim);font-size:13px;flex:1;text-align:right}
+nav{order:9;display:flex;border-top:1px solid var(--line);background:var(--deep);padding:0 2px env(safe-area-inset-bottom);overflow-x:auto}
+nav button{flex:1 1 0;min-width:0;background:none;border:0;border-top:3px solid transparent;color:var(--dim);font-size:13px;font-weight:500;padding:6px 2px 8px;min-height:56px;position:relative;white-space:nowrap}
+nav button.on{color:var(--acc);border-top-color:var(--acc)}
+body.typing nav{display:none}
+nav button sup{position:absolute;top:3px;left:calc(50% + 12px);background:var(--bad);color:#fff;border-radius:9px;padding:0 5px;font-size:11px;line-height:16px;min-width:16px;text-align:center;pointer-events:none}
+#asks{background:var(--warn);color:#201800}#asks div{padding:10px 12px;border-bottom:1px solid #0003}
+#asks button{margin:6px 8px 0 0;padding:10px 16px;min-height:48px;border:0;border-radius:8px;background:#201800;color:var(--warn);font-size:16px}
+main{flex:1;overflow-y:auto;padding:8px 12px;-webkit-overflow-scrolling:touch;overscroll-behavior-y:contain;position:relative}
+/* pull down to refresh, and the state when pingpong can't be reached */
+#pull{height:0;overflow:hidden;text-align:center;color:var(--dim);font-size:13px;line-height:40px;transition:height .15s}
+#pull.ready{color:var(--acc)}
+#down{display:none;margin:10px 12px 0;padding:12px;border:1px solid var(--bad);border-radius:8px;background:var(--deep)}
+#down b{display:block;color:var(--bad);margin-bottom:4px}#down small{display:block;color:var(--dim);margin:4px 0 0}
+body.down #down{display:block}body.down.never main,body.down.never form#f,body.down.never #downold{display:none}
+body.down.never #down{margin:auto 16px;text-align:center}
+.l{margin:0 0 8px;white-space:pre-wrap;word-wrap:break-word}.l i{color:var(--dim);font-style:normal;font-size:12px;margin-right:6px}
+.l b{color:var(--good)}.l b.me{color:var(--acc)}.l b.sys{color:var(--dim)}.l.tag{border-left:3px solid var(--warn);padding-left:6px}
+.a{border:1px solid var(--line);border-radius:3px;padding:10px;margin:0 0 8px;background:var(--deep)}
+.notes{border-left:2px solid var(--line);margin:8px 0 0;padding:0 0 0 8px}.notes .l{margin:2px 0}.claims summary{cursor:pointer}.claims summary h3{display:inline}
+.a b{font-size:17px}.a .w{color:var(--warn)}.a small{display:block;color:var(--dim);margin-top:4px}
+.a .task{margin-top:6px;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.a.stuck{border-color:var(--bad)}.a .why{color:var(--bad);font-size:14px}
+.btn,.a button,.back{background:var(--bg);border:1px solid var(--line);color:var(--text);border-radius:8px;padding:10px 14px;min-height:48px;min-width:48px;font-size:15px;margin:8px 6px 0 0}
+.btn.go{background:var(--acc);color:var(--on-acc);border:0;font-weight:600}
+button:active,.t:active{filter:brightness(1.25)}
+.seg{gap:0;margin:0 0 10px}.seg .btn{margin:0;border-radius:0;flex:1}.seg .btn:first-child{border-radius:8px 0 0 8px}.seg .btn:last-child{border-radius:0 8px 8px 0;border-left:0}
+.seg .btn.on{background:var(--acc);color:var(--on-acc);border-color:var(--acc)}
+audio.play{display:block;width:100%;margin:-2px 0 10px;height:40px}details.fk{border:1px solid var(--line);border-radius:8px;margin:0 0 8px;background:var(--deep)}details.fk summary{padding:12px;list-style:none;cursor:pointer;min-height:48px}details.fk summary::-webkit-details-marker{display:none}
+details.fk summary::before{content:'▸ ';color:var(--dim)}details.fk[open] summary::before{content:'▾ '}details.fk summary span{font-weight:600}details.fk .n{font-style:normal;color:var(--dim);font-weight:400;margin-left:4px}.fk-in{padding:0 8px 2px}.btn.danger{color:var(--bad)}
+input,select{background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:10px;font:inherit;min-height:48px;max-width:100%}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.row .btn{margin:0}
+nav{scrollbar-width:none}nav::-webkit-scrollbar{display:none}
+@media (max-width:360px){nav button{font-size:14px;padding:10px 5px}}.row input{flex:1;min-width:120px}
+h3{margin:14px 0 6px;color:var(--acc);font-size:15px;text-transform:uppercase;letter-spacing:.06em}
+.t{display:block;width:100%;text-align:left;background:var(--deep);border:1px solid var(--line);color:var(--text);border-radius:8px;padding:12px;margin:0 0 6px;font-size:16px;min-height:48px}
+.t small{display:block;color:var(--dim);font-size:12px;margin-top:2px}.t.sub{border-left:3px solid var(--line)}.t.guide-entry{border-color:var(--acc)}
+.guide{line-height:1.5}.guide h1{font-size:20px;color:var(--acc);margin:12px 0 8px}.guide h2{font-size:17px;margin:16px 0 6px}.guide h3{font-size:15px}
+.guide a{color:var(--acc)}.guide code{background:var(--deep);padding:0 4px;border-radius:3px;font-size:14px}.guide pre{background:var(--deep);padding:8px;overflow-x:auto;font:13px/1.4 ui-monospace,monospace}
+.guide table{border-collapse:collapse;display:block;overflow-x:auto}.guide td{border:1px solid var(--line);padding:4px 6px;vertical-align:top}
+.guide blockquote{border-left:3px solid var(--acc);margin:10px 0;padding:6px 10px;background:var(--deep)}.guide li{margin:4px 0}.t.new{border-color:var(--acc)}
+a.t{text-decoration:none}
+details.p{border:1px solid var(--line);border-radius:3px;margin:0 0 6px;background:var(--deep)}
+details.p summary{padding:10px;list-style:none;cursor:pointer}details.p summary::-webkit-details-marker{display:none}
+details.p summary b{display:block;font-size:13px;color:var(--dim);font-weight:400}details.p summary span{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+details.p[open] summary span{display:none}details.p pre{padding:0 10px 10px}
+pre{white-space:pre-wrap;word-wrap:break-word;font:15px/1.45 system-ui,sans-serif;margin:0}
+.shot img{display:block;width:100%;margin-top:8px;border:1px solid var(--line)}
+.new-thread input,.new-thread textarea,.new-thread select{display:block;width:100%;margin:0 0 8px}
+form#f{display:flex;gap:8px;padding:8px 10px;border-top:1px solid var(--line);background:var(--deep)}
+body.typing form#f{padding-bottom:calc(8px + env(safe-area-inset-bottom))}
+textarea{flex:1;background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:22px;padding:12px 16px;font:inherit;resize:none;height:48px}
+textarea:placeholder-shown{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+form#f button{background:var(--acc);border:0;border-radius:24px;color:var(--on-acc);font-weight:600;padding:0 18px;font-size:16px;min-width:72px;min-height:48px}
+/* an error: near the top, in plain words, until it's dismissed or something else is done (NN/g error messages) */
+#err:empty{display:none}#err{display:flex;gap:8px;align-items:flex-start;margin:8px 12px 0;padding:10px 12px;border:1px solid var(--bad);border-left-width:4px;border-radius:8px;background:var(--deep);color:var(--text);font-size:15px}
+#err span{flex:1}#err button{background:none;border:0;color:var(--dim);font-size:18px;min-width:44px;min-height:44px;margin:-10px -10px -10px 0}
+/* a confirmation: only for what can't be undone; it names the thing, and its buttons say what happens (NN/g confirmation dialogs) */
+#sheet{position:fixed;inset:0;background:#0008;display:none;align-items:flex-end;z-index:9}#sheet.on{display:flex}
+#sheet div{width:100%;background:var(--deep);border-top:1px solid var(--line);border-radius:14px 14px 0 0;padding:16px 16px calc(16px + env(safe-area-inset-bottom))}
+#sheet h4{margin:0 0 6px;font-size:18px}#sheet p{margin:0 0 6px;color:var(--dim)}#sheet code{display:block;margin:6px 0 4px;padding:8px;background:var(--bg);border-radius:6px;white-space:pre-wrap;word-break:break-all;color:var(--text);font-size:15px}
+#sheet .row{margin-top:10px}#sheet .btn{flex:1;margin:0}#sheet .btn.danger{background:var(--bad);color:#fff;border:0;font-weight:600}
+.hint{color:var(--dim);font-size:14px;margin:6px 0 10px}
+/* the app: Agents in a drawer from the left. Its trigger is labelled (not a bare icon) and carries the
+   counts that mustn't hide behind it: stuck agents and waiting questions (NN/g, hidden navigation) */
+#dopen{display:none;align-items:center;gap:6px;background:var(--deep);border:1px solid var(--line);border-radius:8px;color:var(--text);font-size:15px;padding:8px 10px;min-height:44px;margin:-6px 0}
+body.app #dopen{display:flex}body.app nav [data-v=agents]{display:none}
+/* (the app's top bar holds the drawer's button, so its own name goes: the app is called pingpong already) */
+body.app header b{display:none}body.app header a#guide{display:none}#dopen{white-space:nowrap;flex:none}
+header{min-width:0;max-width:100vw}header span#when{flex:1 1 0;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}header button,header a{flex:none}
+#drawer .dfoot{padding:8px 12px;border-top:1px solid var(--line)}#drawer .dfoot a{color:var(--acc);display:inline-block;padding:12px 0;min-height:44px}
+#dopen .c{border-radius:9px;padding:0 6px;font-size:12px;line-height:18px;font-weight:600}#dopen .c.s{background:var(--bad);color:#fff}#dopen .c.q{background:var(--warn);color:#201800}
+#scrim{position:fixed;inset:0;background:#0007;opacity:0;pointer-events:none;transition:opacity .2s;z-index:7}
+#drawer{position:fixed;top:0;bottom:0;left:0;width:min(86vw,380px);background:var(--bg);border-right:1px solid var(--line);transform:translateX(-102%);transition:transform .2s ease-out;z-index:8;display:flex;flex-direction:column;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom) env(safe-area-inset-left)}
+body.drawer #drawer{transform:none}body.drawer #scrim{opacity:1;pointer-events:auto}
+#drawer .dh{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--line)}#drawer .dh b{flex:1;font-size:18px;color:var(--acc)}
+#drawer .dh button{background:none;border:1px solid var(--line);border-radius:8px;color:var(--text);min-height:44px;padding:0 12px;font-size:15px}
+#drawerin{flex:1;overflow-y:auto;padding:8px 12px}
+@media (prefers-reduced-motion:reduce){#drawer,#scrim{transition:none}}
+header button{background:none;border:0;color:var(--dim);font-size:14px;text-decoration:underline;padding:12px 4px;margin:-12px 0;min-height:44px}header button.on{color:var(--acc)}
+#asks div.more-row{padding:0 12px}#asks .more{background:none;color:#201800;text-decoration:underline;padding:0;margin:0;min-height:44px}
+#prog{border-bottom:1px solid var(--line);background:var(--deep)}
+#prog summary{display:flex;align-items:center;gap:8px;padding:6px 12px;min-height:40px;list-style:none;cursor:pointer;font-size:13px}#prog summary::-webkit-details-marker{display:none}
+#pw{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--dim)}
+#pb{flex:0 0 90px;height:6px;border-radius:3px;background:var(--bg);border:1px solid var(--line);overflow:hidden}#pb i{display:block;height:100%;background:var(--acc);width:0}
+#pn{flex:0 0 auto;color:var(--acc);font-weight:600}
+#prog.trouble #pb i{background:var(--warn)}#prog.trouble #pn{color:var(--warn-text)}
+#pl{padding:0 12px 8px;font-size:14px}#pl .part{margin:4px 0}
+</style></head><body>
+<header><button id="dopen" type="button" aria-controls="drawer" aria-expanded="false">☰ Agents<span id="dcounts"></span></button><b>pingpong</b><span id="when">connecting…</span><button id="hsearch" type="button">Search</button><a id="guide" href="guide" target="_blank">Guide</a></header>
+<details id="prog" hidden><summary><span id="pw"></span><span id="pb"><i></i></span><span id="pn"></span></summary><div id="pl"></div></details>
+<div id="asks"></div><div id="err" role="alert"></div>
+<div id="sheet" role="dialog" aria-modal="true"><div id="sheetin"></div></div>
+<div id="scrim"></div><aside id="drawer" aria-label="Agents" aria-hidden="true"><div class="dh"><b>Agents</b><button type="button" id="dclose">Close</button></div><div id="drawerin"></div><div class="dfoot"><a id="dguide" href="guide" target="_blank">User guide</a></div></aside>
+<div id="down"><b>Can't reach pingpong</b><span id="downwhy">The page's computer didn't answer.</span><small>It may be asleep or off, or this phone may be off its network (Tailscale).<span id="downold"> What's below is from the last time it answered.</span></small><button class="btn go" id="retry">Try again</button></div>
+<div id="pull">Pull down to refresh</div>
+<main id="main"></main>
+<form id="f"><textarea id="t" autocomplete="off"></textarea><button>Send</button></form>
+<input id="upfile" type="file" style="display:none" aria-hidden="true">
+<nav><button data-v="chat" class="on">Chat</button><button data-v="agents">Agents</button><button data-v="board">Board</button><button data-v="screens">Screens</button><button data-v="files">Shared</button><button data-v="tools">Tools</button></nav>
+<script>
+const $=id=>document.getElementById(id), base=location.pathname.replace(/\/?$/,'/');
+$('guide').href=base+'guide'; $('dguide').href=base+'guide';
+let guide=null, guidePages=null; // the user guide inside the Board tab: null (not open), '' (its contents), or a page's id
+let view='chat', state={ASKS:[],AGENTS:[],CHAT:''}, lastChat=null, board='', thread=null, threadText='', sending=false;
+let agents=null, requests=[], machines=[], files='', found='', newThread=false, shots={};
+// the merge queue, the claims (a line each), and the notebooks opened on agents' cards (name: text, or null while it comes)
+let queue=[], claims=[], notebooks={}, needs=[];
+// one ready branch's review: what the window's queue show gives (id, agent, branch, commit, tests,
+// age, base, stat, diff), or {err}; null while it comes. reviewBranch is the branch it's for.
+let review=null, reviewBranch='', reviewSeq=0;
+// (the chat narrowed to one sender, 'from @NAME': who, and their lines as the window gives them)
+let by=null, byText='';
+// the Tools tab: the shared clipboard, the open tasks, a tab's terminal, the machine's state, and a
+// line to type into a tab. Its data is asked for only while the tab is open (the clipboard once, and
+// on Refresh): the chat and agents keep their own pace.
+let tools={clip:null, clipErr:'', clipAt:0, tasks:null, tasksErr:'', status:'', statusErr:'', tabs:'', tabsErr:'', tabsSig:'', term:'', termErr:''};
+// a file being uploaded from this phone: its progress line in the Shared tab (it survives a poll)
+let upMsg='', uploading=false;
+const sizeText=n=>n<1024?n+' B':n<1048576?Math.round(n/1024)+' KB':(n/1048576).toFixed(1)+' MB';
+const esc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const ago=s=>s<60?s+' s':s<3600?Math.floor(s/60)+' min':Math.floor(s/3600)+' h '+Math.floor(s%3600/60)+' min';
+function parse(text){
+  const out={ASKS:[],AGENTS:[],CHAT:[]}; let at=null;
+  for(const line of text.split('\n')){const m=line.match(/^==([A-Z]+)$/); if(m&&out[m[1]]){at=m[1];continue} if(at)out[at].push(line)}
+  return {ASKS:out.ASKS.filter(Boolean).map(l=>l.split('\t')).filter(a=>a.length>=3), AGENTS:out.AGENTS.filter(l=>l.trim()), CHAT:out.CHAT.join('\n')};
+}
+const splitLines=t=>t.split(/\n(?=\d\d:\d\d  )/).filter(Boolean);
+const chatLines=()=>splitLines(state.CHAT);
+// a chat line; tapping its name shows only that sender's lines
+const lineHtml=l=>{const m=l.match(/^(\d\d:\d\d)  ([^:]+): ([\s\S]*)$/); if(!m)return '<p class="l">'+esc(l)+'</p>'; const cls=m[2].startsWith('you@')?'me':m[2]=='pingpong'?'sys':''; return '<p class="l'+(tagsYou(l)?' tag':'')+'"><i>'+m[1]+'</i><b class="'+cls+'" data-from="'+esc(m[2])+'">'+esc(m[2])+'</b> '+esc(m[3])+'</p>'};
+const tagsYou=l=>{const m=l.match(/^\d\d:\d\d  ([^:]+): ([\s\S]*)$/); return !!m&&!m[1].startsWith('you@')&&/@(you|everyone)\b/i.test(m[2])};
+
+// ---- what's stuck: the window's own list when it gives one, else worked out here ----
+function stuck(){
+  if(!agents)return [];
+  if(Array.isArray(agents.stuck))return agents.stuck.map(s=>({id:s.id,name:s.agent,machine:s.machine,why:s.reason,text:s.text,from:s.from,age:s.age}));
+  const out=[];
+  for(const a of agents.agents||[]){const t=a.task; if(!t)continue;
+    const why=t.stuck||(t.state=='blocked'?'blocked':t.state=='given'&&t.age>600?'given, never taken':t.state=='taken'&&!a.working&&t.age>600?'taken, but the agent is idle':null);
+    if(why)out.push({name:a.name,machine:a.machine,why,text:t.text,from:t.from,age:t.age});}
+  return out;
+}
+
+// ---- noticing: the tab's title counts questions and tags; a buzz or a tone when one arrives ----
+let seenTags=null, lastCount=0, audio=null;
+document.addEventListener('pointerdown',()=>{try{audio=audio||new (window.AudioContext||window.webkitAudioContext)()}catch(e){}},{once:true});
+let tapped=false; document.addEventListener('pointerdown',()=>{tapped=true},{once:true});
+function chime(){
+  try{if(tapped&&navigator.vibrate)navigator.vibrate([120,60,120])}catch(e){}
+  try{if(!audio)return; const o=audio.createOscillator(),g=audio.createGain(); o.frequency.value=880; g.gain.setValueAtTime(.15,audio.currentTime); g.gain.exponentialRampToValueAtTime(.001,audio.currentTime+.4); o.connect(g).connect(audio.destination); o.start(); o.stop(audio.currentTime+.4)}catch(e){}
+}
+function notice(){
+  const tags=chatLines().filter(tagsYou).length;
+  if(seenTags===null||seenTags>tags)seenTags=tags;
+  if(view=='chat'&&!document.hidden)seenTags=tags;
+  const n=state.ASKS.length+(tags-seenTags);
+  document.title=(n?'('+n+') ':'')+'pingpong';
+  if(n>lastCount)chime(); lastCount=n;
+  const s=stuck().length, b=document.querySelector('nav [data-v=agents]'); b.innerHTML='Agents'+(s?'<sup>'+s+'</sup>':'');
+  const c=document.querySelector('nav [data-v=chat]'); c.innerHTML='Chat'+(tags>seenTags?'<sup>'+(tags-seenTags)+'</sup>':'');
+}
+
+let allAsks=false;
+// a root question's machine and command, from its text ("Run as root on desk: apt-get ...")
+const rootParts=q=>{const m=String(q).match(/^Run as root on ([^:]+): ([\s\S]*)$/); return m?{machine:m[1],cmd:m[2]}:{machine:'its machine',cmd:q}};
+function drawAsks(){
+  // (a root command (the 5th field 'root'): Run it asks once more, naming the command; Refuse doesn't)
+  const one=a=>{if(a[4]=='root'){const r=rootParts(a[2]); return '<div><b>'+esc(a[1])+'</b> asks to run as root on '+esc(r.machine)+':<code style="display:block;margin-top:4px">'+esc(r.cmd)+'</code><button data-root="'+esc(a[0])+'" data-c="refuse">Refuse</button><button data-root="'+esc(a[0])+'" data-c="run" data-cmd="'+esc(r.cmd)+'" data-m="'+esc(r.machine)+'">Run it…</button></div>'}
+    return '<div><b>'+esc(a[1])+'</b> asks: '+esc(a[2])+'<br>'+(a[3]?a[3].split('|').map(c=>'<button data-id="'+esc(a[0])+'" data-c="'+esc(c)+'">'+esc(c)+'</button>').join(''):'<small>answer in the chat, tagging '+esc(a[1])+'</small>')+'</div>'};
+  const list=state.ASKS, shown=allAsks?list:list.slice(0,1), more=list.length-shown.length;
+  $('asks').innerHTML=shown.map(one).join('')+(more?'<div class="more-row"><button class="more" data-more="1">'+more+' more question'+(more==1?'':'s')+'</button></div>':list.length>1?'<div class="more-row"><button class="more" data-more="0">Show only the first</button></div>':'');
+}
+function agentCard(a){
+  // (its machine out of sight: listed, greyed, with since when; nothing to press, as nothing would reach it)
+  if(a.offline)return '<div class="a" style="opacity:.55"><b data-from="'+esc(a.name)+'">'+esc(a.name)+'</b> <span style="color:var(--dim)">· '+esc(a.machine)+' offline since '+esc(a.offline)+'</span>'+(a.task?'<div class="task">'+esc(a.task.text)+'</div>':'')+'</div>';
+  const t=a.task, st=stuck().find(s=>s.name==a.name);
+  return '<div class="a'+(st?' stuck':'')+'"><b data-from="'+esc(a.name)+'">'+esc(a.name)+'</b> <span class="'+(a.working?'w':'')+'">· '+(a.working?'working':'idle')+'</span> <span style="color:var(--dim)">· on '+esc(a.machine)+'</span>'
+    +(t?'<div class="task">'+esc(t.text)+'</div><small>from '+esc(t.from)+' · '+ago(t.age)+' ago · '+esc(t.state)+(a.open>1?' · '+a.open+' open':'')+(a.unread?' · '+a.unread+' unread':'')+'</small>'+(st?'<div class="why">'+esc(st.why)+'</div>':'')
+       :'<small>no open task'+(a.unread?' · '+a.unread+' unread':'')+'</small>')
+    +(a.name in notebooks?'<div class="notes"><small>Notebook</small>'+(notebooks[a.name]===null?'<p class="l">loading…</p>':notebooks[a.name].map(l=>'<p class="l">'+esc(l)+'</p>').join('')||'<p class="l">empty</p>')+'</div>':'')
+    +'<button data-n="'+esc(a.name)+'">Message</button><button data-notes="'+esc(a.name)+'" aria-expanded="'+(a.name in notebooks)+'">'+(a.name in notebooks?'Hide notebook':'Notebook')+'</button><button data-stop="'+esc(a.name)+'">Stop</button><button class="danger" data-kill="'+esc(a.name)+'">End</button></div>';
+}
+// the agents: stuck first, every agent with its task and its buttons, requests in parts, and Start
+function agentsHtml(){
+    const st=stuck(), list=(agents&&agents.agents)||[];
+    let html='';
+    // (three stuck ones, then the rest behind a button: a long list would push the agents screens down)
+    if(st.length)html+='<h3>Stuck ('+st.length+')</h3>'+st.slice(0,window.allStuck?st.length:3).map(s=>'<div class="a stuck"><b>'+esc(s.name)+'</b> <span style="color:var(--dim)">· on '+esc(s.machine)+'</span><div class="why">'+esc(s.why)+'</div><div class="task">'+esc(s.text)+'</div><small>from '+esc(s.from)+' · '+ago(s.age)+' ago</small>'+(s.id?' <button class="btn" data-dismiss="'+esc(s.id)+'" data-name="'+esc(s.name)+'" data-text="'+esc(s.text)+'">Dismiss</button>':'')+'</div>').join('')+(st.length>3&&!window.allStuck?'<button class="btn" id="allstuck">Show all '+st.length+'</button>':'');
+    html+='<h3>Agents</h3>'+(agents?list.map(agentCard).join('')||'<p class="l">No agents are running. Start one below.</p>':'<p class="l">loading…</p>');
+    if(queue.length)html+='<h3>Ready to merge ('+queue.length+')</h3>'+queue.map(r=>'<div class="a"><b>'+esc(r.branch)+'</b> <span style="color:var(--dim)">at '+esc(r.commit)+'</span><div class="task">'+esc(r.tests)+'</div><small>from '+esc(r.agent)+' · '+ago(r.age)+' ago</small><button data-review="'+esc(r.branch)+'">Review</button></div>').join('');
+    if(claims.length)html+='<details class="claims"><summary><h3>Claims ('+claims.length+')</h3></summary>'+claims.map(c=>'<p class="l">'+esc(c)+'</p>').join('')+'</details>';
+    // (a request handed on in parts: who is doing which part, each with its state)
+    if(requests.length)html+='<h3>Requests</h3>'+requests.map(r=>'<div class="a">'+r.parts.map(p=>'<div class="part" style="margin-left:'+(p.depth*14)+'px'+(p.open?'':';color:var(--dim)')+'">'+(p.depth?'└ ':'')+'<b>'+esc(p.agent)+'</b> <small>from '+esc(p.from)+' · '+ago(p.age)+' ago · '+esc(p.state)+'</small><div class="task">'+esc(p.text)+'</div></div>').join('')+'</div>').join('');
+    html+='<h3>Start an agent</h3><div class="row"><select id="sm">'+machines.map(m=>'<option>'+esc(m)+'</option>').join('')+'</select><input id="sn" placeholder="name (empty: one is picked)" aria-label="name of the new agent" autocomplete="off" autocapitalize="off"><button class="btn go" id="start">Start</button></div><div id="choose"></div>';
+    return html;
+}
+// ---- the app: Agents in a drawer on the left ----
+const isApp=/pingpong-app/.test(navigator.userAgent); if(isApp)document.body.classList.add('app');
+let drawerOpen=false;
+function drawDrawer(){
+  const s=stuck().length, q=state.ASKS.length;
+  $('dcounts').innerHTML=(s?'<span class="c s" title="stuck">'+s+' stuck</span>':'')+(q?'<span class="c q" title="waiting for you">'+q+' waiting</span>':'');
+  $('dopen').setAttribute('aria-label','Agents'+(s?', '+s+' stuck':'')+(q?', '+q+' questions waiting':''));
+  if(!drawerOpen)return;
+  const d=$('drawerin'); if(d.contains(document.activeElement)&&document.activeElement.matches('input,select'))return;
+  d.innerHTML=agentsHtml();
+}
+function openDrawer(){ if(drawerOpen)return; drawerOpen=true; document.body.classList.add('drawer'); $('drawer').setAttribute('aria-hidden','false'); $('dopen').setAttribute('aria-expanded','true');
+  // (Back closes it: an entry in the page's history, which the app's Back key goes back through)
+  history.pushState({drawer:1},''); drawDrawer(); $('dclose').focus(); poll(); }
+function closeDrawer(fromBack){ if(!drawerOpen)return; drawerOpen=false; document.body.classList.remove('drawer'); $('drawer').setAttribute('aria-hidden','true'); $('dopen').setAttribute('aria-expanded','false');
+  if(!fromBack&&history.state&&history.state.drawer)history.back(); $('dopen').focus(); }
+$('dopen').onclick=openDrawer; $('dclose').onclick=()=>closeDrawer(false); $('scrim').onclick=()=>closeDrawer(false);
+window.addEventListener('popstate',()=>closeDrawer(true));
+document.addEventListener('keydown',e=>{if(e.key=='Escape'&&drawerOpen&&!$('sheet').classList.contains('on'))closeDrawer(false)});
+// a swipe in from the left edge opens it; a swipe back to the left closes it
+(()=>{let x0=null,y0=0; document.addEventListener('touchstart',e=>{const t=e.touches[0]; x0=(isApp&&!drawerOpen&&t.clientX<24)||(drawerOpen)?t.clientX:null; y0=t.clientY},{passive:true});
+  document.addEventListener('touchend',e=>{if(x0===null)return; const t=e.changedTouches[0], dx=t.clientX-x0, dy=Math.abs(t.clientY-y0); if(dy<60){if(!drawerOpen&&dx>60)openDrawer(); else if(drawerOpen&&dx<-60)closeDrawer(false)} x0=null},{passive:true});})();
+
+// what waits for you (pingpong needs), first on the home tab: one line, held at the top, that opens the list
+function needsHtml(){
+  if(!needs.length)return '';
+  return '<details class="a needs" style="position:sticky;top:0;z-index:1"><summary><b style="color:var(--bad)">Needs you ('+needs.length+')</b></summary>'
+    +needs.map(n=>'<div class="l"><i>'+ago(n.age)+' ago</i><b>'+esc(n.kind)+'</b> from '+esc(n.from)+': '+esc(n.text)+'<br><small style="color:var(--dim)">'+esc(n.settle)+'</small></div>').join('')+'</details>';
+}
+function draw(){
+  const main=$('main'); drawAsks(); notice(); drawDrawer();
+  // (the app has no Agents tab: an old #agents opens the drawer over the chat)
+  if(isApp&&view=='agents'){view='chat'; document.querySelectorAll('nav button').forEach(x=>x.classList.toggle('on',x.dataset.v=='chat')); setTimeout(openDrawer,0)}
+  const typing=view=='chat'||(view=='board'&&thread);
+  $('t').placeholder=view=='board'&&thread?'reply in this thread':'@name for an agent, or a message';
+  $('f').style.display=typing?'flex':'none';
+  if(view=='chat'){
+    const key=by?'by\n'+by+'\n'+byText:JSON.stringify(needs)+state.CHAT;
+    if(key===lastChat&&main.dataset.v=='chat')return;
+    const stick=main.dataset.v!='chat'||main.scrollHeight-main.scrollTop-main.clientHeight<80;
+    main.innerHTML=by?'<div class="bybar" style="position:sticky;top:0;background:var(--deep);border-bottom:1px solid var(--line);padding:6px 8px;margin:0 0 8px">Showing messages from <b>'+esc(by)+'</b> <button class="btn" id="byback">Back</button></div>'+(byText?splitLines(byText).map(lineHtml).join(''):'<p class="l">loading…</p>'):needsHtml()+chatLines().map(lineHtml).join('');
+    if(stick)main.scrollTop=main.scrollHeight; lastChat=key;
+  }else if(view=='agents'){
+    // (left alone while a box on it is in use)
+    if(main.dataset.v=='agents'&&main.contains(document.activeElement)&&document.activeElement.matches('input,select'))return;
+    main.innerHTML=agentsHtml();
+  }else if(view=='board'&&guide!==null){
+    // (drawn once per page: polling leaves it alone)
+    if(main.dataset.v=='guide/'+guide&&guidePages)return;
+    if(!guidePages){main.innerHTML='<button class="back">‹ Board</button><p class="l">loading the guide…</p>'; loadGuide(); return}
+    const page=guidePages.find(p=>p.id==guide);
+    main.innerHTML=page?'<button class="back">‹ Board</button> <button class="back" data-guide="">‹ Contents</button><div class="guide">'+page.html+'</div><button class="back" data-guide="">‹ Contents</button>'
+      :'<button class="back">‹ Board</button><h3>User guide</h3>'+guidePages.map(p=>'<button class="t" data-guide="'+esc(p.id)+'">'+esc(p.title)+'<small>'+esc(p.intro)+'</small></button>').join('');
+    main.dataset.v='guide/'+guide; main.scrollTop=0; return;
+  }else if(view=='board'&&thread){
+    const parts=(threadText||'').split(/\n(?=--- )/), head=parts.shift()||'';
+    const open=window.openPosts||(window.openPosts={});
+    const card=parts.shift(), old=window.oldestFirst; if(!old)parts.reverse(); if(card)parts.unshift(card);
+    main.innerHTML='<button class="back">‹ Board</button> <button class="back" id="ord">'+(old?'Oldest first':'Newest first')+'</button><p class="l" style="color:var(--acc);font-weight:600">'+esc(head.trim().split('\n')[0]||'loading…')+'</p>'+headLinks(head)+parts.map((p,i)=>{
+      const nl=p.indexOf('\n'), who=(nl<0?p:p.slice(0,nl)).replace(/^--- /,''), body=(nl<0?'':p.slice(nl+1)).trim(), key=thread+'/'+who;
+      const isOpen=key in open?open[key]:(i==0||i==(old?parts.length-1:1));
+      return '<details class="p" data-k="'+esc(key)+'"'+(isOpen?' open':'')+'><summary><b>'+esc(who)+'</b><span>'+esc(body.split('\n')[0].slice(0,90))+'</span></summary><pre>'+esc(body)+'</pre></details>'}).join('');
+    main.querySelectorAll('details').forEach(d=>d.addEventListener('toggle',()=>{open[d.dataset.k]=d.open}));
+  }else if(view=='board'){
+    if(newThread){ if(main.dataset.v!='new')main.innerHTML='<div class="new-thread"><button class="back">‹ Board</button><h3>New thread</h3><select id="nc">'+cats().map(c=>'<option>'+esc(c)+'</option>').join('')+'</select><input id="nt" placeholder="title"><textarea id="nx" style="height:140px" placeholder="what it says"></textarea><button class="btn go" id="npost">Post</button></div>'; main.dataset.v='new'; return; }
+    let html='<button class="t guide-entry" data-guide="">User guide<small>how pingpong works: getting started, the chat and agents, the board, this page, troubleshooting</small></button><button class="btn" id="newt">+ New thread</button>', head='';
+    // (a category's heading only goes in over something under it: empty ones are left out)
+    const add=h=>{html+=head+h; head='';};
+    for(const line of board.split('\n')){
+      if(/^The rules, in full/.test(line))break;
+      if(/^pingpong /.test(line))continue;
+      const t=line.match(/^\s+#(\w+)  (.*?)  \(((?:pinned |closed )*by .*|\d+ posts?\b.*)\)\s*$/), task=line.match(/^\s+task /);
+      // (the board tree: 4 more spaces for each level under a parent thread)
+      const deep=t?Math.max(0,Math.floor((line.match(/^ */)[0].length-2)/4)):0;
+      if(t)add('<button class="t'+(/unread/.test(t[3])?' new':'')+(deep?' sub':'')+'" style="margin-left:'+Math.min(deep,4)*14+'px;width:calc(100% - '+Math.min(deep,4)*14+'px)" data-id="'+esc(t[1])+'">'+esc(t[2])+'<small>'+esc(t[3])+'</small></button>');
+      else if(task){const k=line.match(/^\s+task\s+\S+\s+(\S+)\s+from\s+(.*)$/); add('<div class="a" style="font-size:14px">'+(k?'<b style="font-size:15px">'+esc(k[1])+'</b> from '+esc(k[2]):esc(line.trim()))+'</div>');}
+      else if(line.trim()&&!/^\s/.test(line))head='<h3>'+esc(line.replace(/\s+\(.*\)$/,''))+'</h3>';
+      else if(line.trim())add('<p class="l" style="color:var(--dim)">'+esc(line.trim())+'</p>');
+    }
+    main.innerHTML=board?html:'<p class="l">loading…</p>';
+  }else if(view=='screens'){
+    main.innerHTML='<p class="hint">A fresh picture of a machine\'s screen, taken when you ask; it takes a few seconds.</p>'+machines.map(m=>'<div class="a shot"><b>'+esc(m)+'</b><br><button data-shot="'+esc(m)+'">'+(shots[m]?'Again':'Take a picture')+'</button>'+(shots[m]=='…'?' <small>taking it…</small>':shots[m]&&shots[m].err?'<div class="why">'+esc(shots[m].err)+'</div>':shots[m]?'<a href="'+shots[m]+'" target="_blank"><img src="'+shots[m]+'" alt="'+esc(m)+'\'s screen"></a><small>tap it for full size</small>':'')+'</div>').join('')||'<p class="l">loading…</p>';
+  }else if(view=='files'){
+    // newest first (a stored name starts with its time, in hex), as one list or folded by type: the choice is kept on the phone
+    const rows=files.split('\n').filter(Boolean).map(l=>l.split('\t')).sort((a,b)=>a[0]<b[0]?1:a[0]>b[0]?-1:0);
+    // (a sound has a player under it: it plays here, and the link still saves it)
+    const row=r=>'<a class="t" href="'+base+'file/'+encodeURIComponent(r[0])+'" download="'+esc(r[1])+'">'+esc(r[1])+'<small>'+(sentAt(r)?'<time>'+esc(sentAt(r))+'</time> · ':'')+esc(r[2])+' · from '+esc(r[3])+(r[4]?' · '+esc(r[4]):'')+'</small></a>'
+      +(fileKind(r[1])=='sound'?'<audio class="play" controls preload="none" src="'+base+'file/'+encodeURIComponent(r[0])+'" aria-label="play '+esc(r[1])+'"></audio>':'');
+    // (the upload is here, at the top: a file from this phone joins the shared files, as if an agent sent it)
+    const up='<div class="row" style="margin:0 0 8px"><button class="btn go" id="upload"'+(uploading?' disabled':'')+'>'+(uploading?'Uploading...':'Upload a file...')+'</button><span class="hint" style="margin:0">'+esc(upMsg)+'</span></div>';
+    if(!rows.length){main.innerHTML=up+'<p class="l">No shared files (agents share them with pingpong send; they\'re kept for two weeks).</p>'; return}
+    const grouped=localStorage.getItem('pp-files-by')=='type';
+    let html=up+'<div class="row seg"><button class="btn'+(grouped?'':' on')+'" data-by="time">Newest first</button><button class="btn'+(grouped?' on':'')+'" data-by="type">By type</button></div>';
+    if(!grouped)html+=rows.map(row).join('');
+    else for(const [key,title] of FILE_KINDS){const in_=rows.filter(r=>fileKind(r[1])==key); if(!in_.length)continue;
+      html+='<details class="fk" data-k="'+key+'"'+(filesShut[key]?'':' open')+'><summary><span>'+esc(title)+' <i class="n">'+in_.length+'</i></span></summary><div class="fk-in">'+in_.map(row).join('')+'</div></details>';}
+    main.innerHTML=html;
+    main.querySelectorAll('details.fk').forEach(d=>d.addEventListener('toggle',()=>{filesShut[d.dataset.k]=!d.open}));
+  }else if(view=='review'){
+    // (drawn once per open review: a poll must not reset the diff's own scroll)
+    if(main.dataset.v=='review')return;
+    const back='<button class="back" id="rvback">‹ Agents</button>';
+    if(review===null){
+      main.innerHTML=back+'<p class="l">loading the review…</p>';
+    }else if(review.err){
+      main.innerHTML=back+'<p class="l">'+esc(review.err)+'</p><button class="btn" id="rvretry">Try again</button>';
+    }else{
+      const r=review, stat=String(r.stat||''), diff=String(r.diff||'');
+      main.innerHTML=back+'<h3>Review '+esc(r.branch||reviewBranch)+'</h3>'
+        +'<div class="a"><b>'+esc(r.branch)+'</b> <span style="color:var(--dim)">at '+esc(r.commit)+'</span><div class="task">Checks: '+esc(r.tests)+'</div><small>from '+esc(r.agent)+' · '+ago(r.age)+' ago · against '+esc(r.base)+'</small></div>'
+        +(stat||diff?'<pre>'+esc(stat)+'</pre><div style="max-height:55vh;overflow:auto;border:1px solid var(--line);border-radius:8px"><pre style="margin:0;padding:8px;font:13px/1.4 ui-monospace,monospace;white-space:pre">'+esc(diff)+'</pre></div>':'<p class="l">No changes against '+esc(r.base)+'.</p>')
+        +'<div class="row"><button class="btn go" data-merge="'+esc(r.id)+'">Merge</button><button class="btn danger" data-sendback="'+esc(r.id)+'">Send back</button></div>';
+    }
+    main.dataset.v='review'; main.scrollTop=0; return;
+  }else if(view=='tools'){
+    drawTools();
+  }else if(view=='search'){
+    if(main.dataset.v!='search')main.innerHTML='<div class="row"><input id="q" type="search" placeholder="words to find" aria-label="words to find" autocapitalize="off"><select id="qw" aria-label="where"><option value="">the chat</option><option value="board">the board</option></select><button class="btn go" id="find">Find</button></div><p class="hint">Finds every line (or board post) that has all the words you type, whatever their case, in the whole conversation.</p><pre id="found" style="margin-top:10px"></pre>';
+    $('found').textContent=found;
+  }
+  main.dataset.v=view;
+}
+// a thread's place in the tree, from the lines between its header and its first post: the thread it's
+// under, and the ones under it, each a button to open it
+function headLinks(head){
+  return head.trim().split('\n').slice(1).map(l=>{
+    const up=l.match(/^\s*under #(\w+)\s+(.*)$/), kid=l.match(/^\s+#(\w+)\s+(.*?)\s+\((.*)\)\s*$/);
+    if(up)return '<button class="t" data-id="'+esc(up[1])+'"><small>under</small>'+esc(up[2])+'</button>';
+    if(kid)return '<button class="t sub" style="margin-left:14px;width:calc(100% - 14px)" data-id="'+esc(kid[1])+'">'+esc(kid[2])+'<small>'+esc(kid[3])+'</small></button>';
+    return l.trim()?'<p class="l" style="color:var(--dim)">'+esc(l.trim())+'</p>':'';
+  }).join('');
+}
+// the guide (served beside this page), split into its pages: each section's first heading is its title
+async function loadGuide(){
+  try{const doc=new DOMParser().parseFromString(await get('guide'),'text/html');
+    guidePages=[...doc.querySelectorAll('section')].map(sec=>{const h=sec.querySelector('h1,h2'), p=sec.querySelector('p'); return {id:sec.id, title:h?h.textContent:sec.id, intro:p?(p.textContent.length>110?p.textContent.slice(0,110).replace(/\s+\S*$/,'')+'…':p.textContent):'', html:sec.innerHTML}});
+  }catch(x){fail(x); guide=null}
+  $('main').dataset.v=''; draw();
+}
+function cats(){const c=[]; for(const l of board.split('\n')){if(/^The rules, in full/.test(l))break; if(l.trim()&&!/^\s/.test(l)&&!/^pingpong /.test(l))c.push(l.replace(/\s+\(.*\)$/,'').trim())} return c.length?c:['General']}
+async function get(path,opt){const r=await fetch(base+path,Object.assign({cache:'no-store'},opt)); const t=await r.text(); if(!r.ok)throw new Error(t); return t;}
+// (every change carries the page's own header: another site can't send it)
+const post=(path,body)=>get(path,{method:'POST',body,headers:{'X-Pingpong':'1'}});
+// acting (start, stop, end an agent, a root answer): with a PIN set, it's asked each time and isn't kept
+const act=(body,path='agent',why='to start, stop or end an agent')=>post(path,body).catch(e=>{
+  if(e.message!='a PIN is needed')throw e;
+  const pin=prompt('Your PIN ('+why+')'); if(!pin)throw new Error('not done: no PIN given');
+  return get(path,{method:'POST',body,headers:{'X-Pingpong':'1','X-Pingpong-Pin':pin}})});
+// chatting (a message, an answer, a dismissal): the PIN is asked once, then held in this page's memory
+// (never stored) until 10 minutes pass without a message, so a chat isn't a prompt per line
+let chatPin='',chatPinAt=0;
+const chat=(path,body)=>post(path,body).catch(async e=>{
+  if(e.message!='a PIN is needed')throw e;
+  if(Date.now()-chatPinAt>600000)chatPin='';
+  const pin=chatPin||prompt('Your PIN (to write in the chat)'); if(!pin)throw new Error('not done: no PIN given');
+  try{const r=await get(path,{method:'POST',body,headers:{'X-Pingpong':'1','X-Pingpong-Pin':pin}}); chatPin=pin; chatPinAt=Date.now(); return r}catch(x){chatPin=''; throw x}});
+// an error, in plain words, saying what failed; it stays until dismissed or the next thing is done
+const plain=x=>String((x&&x.message)||x||'').replace(/^pingpong:\s*/,'').trim().slice(0,300);
+const fail=(x,what)=>{const m=plain(x); $('err').innerHTML='<span>'+esc((what?what+': ':'')+(m||'it went wrong, and pingpong said nothing more'))+'</span><button type="button" aria-label="Dismiss">✕</button>'};
+const clearErr=()=>{$('err').innerHTML=''};
+$('err').onclick=e=>{if(e.target.closest('button'))clearErr()};
+// a confirmation for what can't be undone: resolves true only on the named action; the safe choice comes first
+function confirmSheet(title,detail,code,yes,no){return new Promise(done=>{
+  $('sheetin').innerHTML='<h4>'+esc(title)+'</h4>'+(detail?'<p>'+esc(detail)+'</p>':'')+(code?'<code>'+esc(code)+'</code>':'')+'<div class="row"><button type="button" class="btn" data-a="no">'+esc(no)+'</button><button type="button" class="btn danger" data-a="yes">'+esc(yes)+'</button></div>';
+  const sh=$('sheet'); sh.classList.add('on');
+  const end=v=>{sh.classList.remove('on'); sh.onclick=null; document.removeEventListener('keydown',key); done(v)};
+  const key=e=>{if(e.key=='Escape')end(false)};
+  document.addEventListener('keydown',key);
+  sh.onclick=e=>{const b=e.target.closest('button[data-a]'); if(b)end(b.dataset.a=='yes'); else if(e.target==sh)end(false)};
+  sh.querySelector('[data-a=no]').focus();
+})}
+// a button that says at once what it's doing, and comes back as it was
+function busy(b,text){if(!b)return ()=>{}; const was=b.textContent; b.disabled=true; b.textContent=text; return ()=>{b.disabled=false; b.textContent=was}}
+// ---- the Tools tab: the shared clipboard, the open tasks, a tab's terminal, the machine, a line to type ----
+// (the clipboard is fetched when the tab opens and on Refresh, not with every poll: it may be long)
+const toolsMsg=(id,text,bad)=>{const el=document.getElementById(id); if(el){el.textContent=text||''; el.style.color=bad?'var(--bad)':'var(--dim)'}};
+async function loadClip(){
+  try{tools.clip=await get('clip'); tools.clipErr=''}catch(e){tools.clip=null; tools.clipErr=plain(e)}
+  tools.clipAt=Date.now(); updateTools();
+}
+async function toolsPoll(){
+  const one=async(key,path)=>{try{const t=await get(path); if(key=='tasks'){tools[key]=JSON.parse(t).tasks||[]}else{tools[key]=t} tools[key+'Err']=''}catch(e){tools[key+'Err']=plain(e)}};
+  await Promise.all([one('tasks','tasks?all=1'),one('status','status'),one('tabs','tabs')]);
+  updateTools();
+}
+// a tab, from `pingpong list`: its number (what read and type take), its name, and its state
+function tabsList(){
+  return (tools.tabs||'').split('\n').filter(l=>/^\s+\d+\s{2}\S/.test(l)).map(l=>{
+    const p=l.trim().split(/\s{2,}/); return {n:p[0], title:p[1]||p[0], state:p[2]||''};
+  });
+}
+function toolsShell(){
+  return '<h3>Clipboard</h3><div class="a">'
+    +'<p class="l" id="clipshow" style="max-height:180px;overflow:auto">…</p>'
+    +'<p class="hint" id="clipmsg" style="min-height:20px"></p>'
+    +'<div class="row"><button class="btn" id="clrefresh">Refresh</button><button class="btn" id="clcopy">Copy to this phone</button></div>'
+    +'<textarea id="clset" style="height:90px;width:100%;margin-top:8px" placeholder="text to put on the shared clipboard" aria-label="text to put on the shared clipboard"></textarea>'
+    +'<button class="btn go" id="clput">Set the shared clipboard</button></div>'
+    +'<h3>Open tasks</h3><div id="tasksbox"><p class="l">loading...</p></div>'
+    +'<h3>Terminal</h3><p class="hint">What a tab\'s terminal shows, read-only: nothing here types into it.</p>'
+    +'<div class="row"><select id="tsel" aria-label="tab to read"></select><select id="tn" aria-label="how many lines"><option value="100">last 100 lines</option><option value="300" selected>last 300 lines</option><option value="1000">last 1000 lines</option></select><button class="btn go" id="tread">Read</button></div>'
+    +'<pre id="tterm" style="max-height:55vh;overflow:auto"></pre><p class="hint" id="tmsg"></p>'
+    +'<h3>Machine</h3><div id="mstat"><p class="l">loading...</p></div>'
+    +'<h3>Tabs</h3><div id="mtabs"><p class="l">loading...</p></div>'
+    +'<h3>Send a line</h3><p class="hint">It types the line into the tab and presses Enter. You\'ll be asked first: it types into a shell.</p>'
+    +'<div class="row"><select id="ssel" aria-label="tab to type into"></select></div>'
+    +'<input id="sline" placeholder="the line to type" aria-label="the line to type" autocomplete="off" autocapitalize="off" style="width:100%;margin:8px 0">'
+    +'<button class="btn danger" id="ssend">Send...</button><p class="hint" id="smsg"></p>';
+}
+function updateTools(){
+  if(!document.getElementById('clipshow'))return;
+  // (only when it changed: setting the text again would scroll a long clip or terminal back to its top
+  // on every poll)
+  const clip=document.getElementById('clipshow');
+  const ctext=tools.clip!=null?(tools.clip||'(the shared clipboard is empty)'):(tools.clipErr||'loading...');
+  if(clip.dataset.v!==ctext){clip.textContent=ctext; clip.dataset.v=ctext}
+  clip.style.color=tools.clip!=null?'':'var(--dim)';
+  document.getElementById('tasksbox').innerHTML=taskRows();
+  document.getElementById('mstat').innerHTML=machineRows();
+  document.getElementById('mtabs').innerHTML=tabCards();
+  const list=tabsList(), sig=list.map(t=>t.n+':'+t.title+':'+t.state).join('|');
+  if(sig!=tools.tabsSig){
+    tools.tabsSig=sig;
+    for(const id of ['tsel','ssel']){
+      const s=document.getElementById(id), old=s.value;
+      s.innerHTML=list.map(t=>'<option value="'+esc(t.n)+'">'+esc(t.n+'  '+t.title)+'</option>').join('');
+      if(old&&list.some(t=>t.n==old))s.value=old;
+    }
+  }
+  const none=!list.length;
+  document.getElementById('tread').disabled=none;
+  document.getElementById('ssend').disabled=none;
+  if(none){document.getElementById('tread').textContent='Read'; document.getElementById('ssend').textContent='Send...'}
+  const out=document.getElementById('tterm'), otext=tools.termErr&&!tools.term?tools.termErr:tools.term;
+  if(out.dataset.v!==otext){out.textContent=otext; out.dataset.v=otext}
+  out.style.color=tools.termErr?'var(--bad)':'';
+}
+// the open tasks, one group per agent (the stuck ones marked, with why)
+function taskRows(){
+  if(tools.tasks==null)return tools.tasksErr?'<p class="l" style="color:var(--bad)">'+esc(tools.tasksErr)+'</p>':'<p class="l">loading...</p>';
+  if(!tools.tasks.length)return '<p class="l">No open tasks.</p>';
+  const by={}; for(const t of tools.tasks)(by[t.agent]=by[t.agent]||[]).push(t);
+  const stuckN=tools.tasks.filter(t=>t.stuck).length;
+  return '<p class="hint">'+tools.tasks.length+' open'+(stuckN?', '+stuckN+' stuck':'')+'.</p>'+Object.keys(by).sort().map(a=>'<h3 style="margin-top:14px">'+esc(a)+'</h3>'+by[a].map(t=>{
+    return '<div class="a'+(t.stuck?' stuck':'')+'"><b>'+esc(t.id)+'</b> <span style="color:var(--dim)">· '+esc(t.state)+' · on '+esc(t.machine||'?')+'</span>'
+      +'<div class="task">'+esc(t.text)+'</div>'
+      +'<small>from '+esc(t.from)+' · '+ago(t.age)+' ago'+(t.last?' · last moved '+ago(t.last)+' ago':'')+'</small>'
+      +(t.stuck?'<div class="why">'+esc(t.stuck)+'</div>':'')+'</div>';
+  }).join('')).join('');
+}
+// the connections: up or down, and the load, memory and disk the window last read (it then lists the
+// agents; those are above, under Open tasks)
+function machineRows(){
+  if(tools.statusErr)return '<p class="l" style="color:var(--bad)">'+esc(tools.statusErr)+'</p>';
+  const lines=(tools.status||'').split('\nagents:')[0].split('\n').filter(l=>l.trim());
+  if(!lines.length)return '<p class="l">No connections.</p>';
+  return lines.map(l=>{
+    const p=l.trim().split(/\s{2,}/), title=p.shift()||'', rest=p.join('  ')||'not checked';
+    const colour=/^connected/.test(rest)?'var(--good)':/^down/.test(rest)?'var(--bad)':'var(--dim)';
+    return '<div class="a"><b>'+esc(title)+'</b> <span style="color:'+colour+'">'+esc(rest)+'</span></div>';
+  }).join('');
+}
+// the window's tabs, with their state (the ones to read or type into, above)
+function tabCards(){
+  if(tools.tabsErr)return '<p class="l" style="color:var(--bad)">'+esc(tools.tabsErr)+'</p>';
+  const list=tabsList();
+  if(!list.length)return '<p class="l">No tabs are open.</p>';
+  return list.map(t=>'<div class="a"><b>'+esc(t.n+'. '+t.title)+'</b> <span style="color:var(--dim)">'+esc(t.state)+'</span></div>').join('');
+}
+async function readTerm(){
+  const s=document.getElementById('tsel'), n=document.getElementById('tn');
+  if(!s||!s.value)return;
+  const back=busy(document.getElementById('tread'),'Reading...');
+  tools.term=''; tools.termErr='';
+  try{tools.term=await get('read?tab='+encodeURIComponent(s.value)+'&n='+encodeURIComponent(n.value))}
+  catch(e){tools.termErr=plain(e)}
+  back(); updateTools(); if(tools.termErr)toolsMsg('tmsg',tools.termErr,true); else toolsMsg('tmsg','');
+  const out=document.getElementById('tterm'); if(out)out.scrollTop=out.scrollHeight;
+}
+async function copyClip(){
+  if(tools.clip==null)return;
+  try{
+    // (in the app, the phone's own clipboard is set natively: a WebView's navigator.clipboard needs a
+    // secure page, and the page may be plain http on Tailscale)
+    if(window.PingpongNative&&PingpongNative.copy){PingpongNative.copy(tools.clip)}
+    else if(navigator.clipboard&&navigator.clipboard.writeText){await navigator.clipboard.writeText(tools.clip)}
+    else{const t=document.createElement('textarea'); t.value=tools.clip; document.body.appendChild(t); t.select(); const ok=document.execCommand('copy'); document.body.removeChild(t); if(!ok)throw new Error('this browser has no clipboard to copy to')}
+    toolsMsg('clipmsg','Copied to this phone.');
+  }catch(e){toolsMsg('clipmsg','Could not copy: '+plain(e),true)}
+}
+async function setClip(){
+  const box=document.getElementById('clset'); if(!box)return;
+  const text=box.value; if(!text.trim())return toolsMsg('clipmsg','Write the text to share first.',true);
+  const back=busy(document.getElementById('clput'),'Setting...');
+  try{await post('clip',text); box.value=''; toolsMsg('clipmsg','Set the shared clipboard.'); await loadClip()}
+  catch(e){toolsMsg('clipmsg',plain(e)||'Could not set the shared clipboard.',true)}
+  back();
+}
+// a file from this phone, put among the shared files: its name on a first line, then its bytes, to
+// POST /upload (the window copies it in and says it in the chat, as it does for an agent's file)
+async function uploadFile(f){
+  if(!f||uploading)return;
+  const max=(window.PingpongNative&&PingpongNative.maxUpload)?Number(PingpongNative.maxUpload()):20*1024*1024;
+  if(f.size>max){upMsg='That file is '+sizeText(f.size)+': uploads take '+sizeText(max)+' at most.'; $('main').dataset.v=''; draw(); return}
+  uploading=true; upMsg='Uploading '+f.name+' ('+sizeText(f.size)+')...'; $('main').dataset.v=''; draw();
+  try{
+    const r=await fetch(base+'upload',{method:'POST',cache:'no-store',headers:{'X-Pingpong':'1','Content-Type':'application/octet-stream'},body:new Blob([f.name+'\n',f])});
+    const t=await r.text(); if(!r.ok)throw new Error(t);
+    upMsg='Added '+f.name+' to Shared.'; files=await get('files');
+  }catch(x){upMsg='Could not upload '+f.name+': '+plain(x)}
+  uploading=false; $('main').dataset.v=''; draw();
+}
+// a line typed into a tab: it types into a shell, so it's confirmed in words first (and, with a PIN
+// set, it's ACTING on the page and asks for the PIN too)
+async function sendLine(){
+  const s=document.getElementById('ssel'), box=document.getElementById('sline');
+  if(!s||!s.value||!box||!box.value.trim())return toolsMsg('smsg','Write the line first (and have a tab open).',true);
+  const tab=s.value, title=s.options[s.selectedIndex].textContent, line=box.value;
+  if(!await confirmSheet('Type this into '+title+'?','It goes into the tab\'s shell and presses Enter, as if you typed it there.','> '+line,'Type it and press Enter','Don\'t send'))return;
+  const back=busy(document.getElementById('ssend'),'Sending...');
+  try{await act(tab+'\n'+line,'type','to type into a shell'); box.value=''; toolsMsg('smsg','Sent to '+title+'.')}
+  catch(x){toolsMsg('smsg','Could not send: '+plain(x),true)}
+  back();
+}
+function drawTools(){
+  const m=$('main');
+  // (a rebuilt shell has empty pickers: the tab list's signature is forgotten with it, so it fills them)
+  if(m.dataset.v!='tools'||!document.getElementById('clipshow')){m.innerHTML=toolsShell(); tools.tabsSig=''}
+  updateTools();
+  if(!tools.clipAsked){tools.clipAsked=true; loadClip()}
+}
+// (the review is fetched when it's opened and on Try again, not on every poll: polling must not
+// disturb the diff's scroll or re-ask the window for the same branch every 3 s)
+async function loadReview(){
+  // (a slower answer for a review that's been left, or for another branch, is dropped: it mustn't
+  // redraw the Tools tab or another branch's screen)
+  const seq=++reviewSeq, branch=reviewBranch;
+  let got;
+  try{got=JSON.parse(await get('queue/review?branch='+encodeURIComponent(branch)))}
+  catch(e){got={err:plain(e)}}
+  if(seq!==reviewSeq||view!=='review'||reviewBranch!==branch)return;
+  review=got; $('main').dataset.v=''; draw();
+}
+let lastOk='';
+async function poll(){
+  try{state=parse(await get('state'));
+    agents=JSON.parse(await get('agents'));
+    requests=JSON.parse(await get('tasks')).requests; drawProgress();
+    // (what waits for you: a failure here leaves the list empty, never the page unreachable)
+    try{needs=JSON.parse(await get('needs')).needs||[]}catch(x){needs=[]}
+    if(view=='agents'||drawerOpen){queue=JSON.parse(await get('queue')).queue; claims=(await get('claims')).split('\n').filter(l=>l&&l!='no claims');}
+    if(view=='agents'||drawerOpen||view=='screens'||!machines.length)machines=(await get('machines')).split('\n').filter(Boolean);
+    if(view=='board'&&!newThread&&guide===null){ if(thread)threadText=await post('thread',thread); else board=await get('board'); }
+    if(view=='files')files=await get('files');
+    if(view=='tools')await toolsPoll();
+    if(view=='chat'&&by)byText=await post('by',by);
+    lastOk=new Date().toLocaleTimeString([], {hour:'2-digit',minute:'2-digit',hour12:false}); $('when').textContent=(isApp?'':'updated ')+lastOk; $('when').title='updated '+lastOk+' (when pingpong last answered)'; reached(true); draw();}
+  catch(e){$('when').textContent=lastOk?'not reachable since '+lastOk:'not reachable'; reached(false,e);}
+}
+// ---- the Shared tab, by type: what a file is, from its name ----
+const FILE_KINDS=[['pic','Pictures'],['sound','Sound'],['video','Video'],['doc','Documents and text'],['pack','Archives and programs'],['other','Other']];
+const filesShut={};
+// when a shared file was sent, as date and time (the year only when it isn't this one): the window says
+// it (seconds since 1970); an older window doesn't, and then the stored name's own time (nanoseconds,
+// in hex, before its first '-') is used
+function sentAt(r){let s=Number(r[5]||0);
+  if(!s){const h=(String(r[0]).match(/^([0-9a-f]{12,16})-/)||[])[1]; if(h)s=parseInt(h,16)/1e9;}
+  if(!s)return '';
+  const d=new Date(s*1000), o={day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'};
+  if(d.getFullYear()!=new Date().getFullYear())o.year='numeric';
+  return d.toLocaleString([],o);}
+function fileKind(name){const x=(String(name).match(/\.([a-z0-9]+)$/i)||['',''])[1].toLowerCase();
+  if(/^(png|jpe?g|gif|webp|bmp|svg|heic|avif|ico|tiff?)$/.test(x))return 'pic';
+  if(/^(wav|mp3|ogg|oga|opus|m4a|aac|flac|midi?)$/.test(x))return 'sound';
+  if(/^(mp4|m4v|webm|mov|mkv|avi)$/.test(x))return 'video';
+  if(/^(txt|md|log|pdf|docx?|odt|rtf|csv|tsv|json|toml|ya?ml|xml|html?|rs|py|js|ts|sh|c|h|cpp|java|go|diff|patch|pov|inc)$/.test(x))return 'doc';
+  if(/^(zip|tar|gz|tgz|xz|bz2|zst|7z|rar|apk|exe|msi|deb|rpm|appimage|jar|bin|dmg|iso)$/.test(x))return 'pack';
+  return 'other';}
+// ---- as an app: reachable or not, pull to refresh, the keyboard ----
+let everReached=false;
+// ---- the request bar: how far the team is with the request it's on (the newest one with an open part) ----
+// NN/g, progress indicators: a determinate bar with a count and a label; honest that the total is an
+// estimate (said, and said when it grew); a part in trouble turns it to the warning colour. A tap unfolds
+// the parts (a phone has no hover).
+let progSeen=null;
+function drawProgress(){
+  const el=$('prog'), r=requests[0];
+  if(!r){el.hidden=true; return}
+  const top=r.parts[0], parts=r.parts.filter(p=>p.depth>0), done=parts.filter(p=>!p.open).length;
+  const trouble=parts.some(p=>/^(blocked|failed)/.test(p.state));
+  if(!progSeen||progSeen.id!=top.id)progSeen={id:top.id,total:parts.length,grew:0,at:0};
+  else if(parts.length>progSeen.total){progSeen.grew=parts.length-progSeen.total; progSeen.at=Date.now(); progSeen.total=parts.length}
+  const grew=progSeen.grew&&Date.now()-progSeen.at<60000?progSeen.grew:0;
+  el.hidden=false; el.classList.toggle('trouble',trouble);
+  $('pw').textContent=top.text.length>40?top.text.slice(0,39)+'…':top.text;
+  $('pb').firstChild.style.width=(parts.length?100*done/parts.length:0)+'%';
+  $('pn').textContent=done+' of '+parts.length+(grew?' (+'+grew+' new)':'')+(requests.length>1?' · '+(requests.length-1)+' more':'');
+  $('pl').innerHTML='<p class="l">'+esc(top.text)+' <small>(from '+esc(top.from)+')</small></p><p class="l" style="color:var(--dim)">'+done+' of '+parts.length+' parts done. An estimate from the parts known so far: more may be handed on, and the bar then steps back.'+(grew?' '+grew+' part'+(grew>1?'s were':' was')+' added a moment ago.':'')+'</p>'
+    +parts.map(p=>'<div class="part" style="margin-left:'+((p.depth-1)*14)+'px'+(p.open?'':';color:var(--dim)')+'"><b>'+esc(p.agent)+'</b> '+esc(p.text.length>90?p.text.slice(0,89)+'…':p.text)+' <small>('+esc(p.state)+')</small></div>').join('')
+    +(requests.length>1?'<p class="l" style="color:var(--dim)">'+(requests.length-1)+' other request'+(requests.length>2?'s are':' is')+' open: the Agents tab lists them.</p>':'');
+}
+function reached(ok,e){
+  if(ok)everReached=true;
+  document.body.classList.toggle('down',!ok); document.body.classList.toggle('never',!ok&&!everReached);
+  if(!ok){const why=String((e&&e.message)||e||''); $('downwhy').textContent=/fetch|network|load/i.test(why)||!why?"The page's computer didn't answer.":why.slice(0,200);}
+}
+$('retry').onclick=()=>{$('downwhy').textContent='Trying…'; poll()};
+(()=>{const m=$('main'), pull=$('pull'); let y0=null, dy=0;
+  m.addEventListener('touchstart',e=>{y0=m.scrollTop<=0?e.touches[0].clientY:null; dy=0},{passive:true});
+  m.addEventListener('touchmove',e=>{if(y0===null)return; dy=e.touches[0].clientY-y0; if(dy<=0){pull.style.height='0';return}
+    const h=Math.min(56,dy/2); pull.style.height=h+'px'; pull.classList.toggle('ready',dy>110); pull.textContent=dy>110?'Release to refresh':'Pull down to refresh'},{passive:true});
+  m.addEventListener('touchend',async()=>{if(y0===null)return; const go=dy>110; y0=null;
+    if(go){pull.textContent='Refreshing…'; pull.style.height='40px'; await poll()} pull.style.height='0'; pull.classList.remove('ready')});
+})();
+// the keyboard: the page fits what's left above it (the app resizes for it; a browser may not), and the tabs step aside while typing
+if(window.visualViewport){const fit=()=>document.documentElement.style.setProperty('--vh',visualViewport.height+'px'); visualViewport.addEventListener('resize',fit); fit();}
+$('t').addEventListener('focus',()=>{document.body.classList.add('typing'); setTimeout(()=>{const m=$('main'); if(view=='chat')m.scrollTop=m.scrollHeight},250)});
+$('t').addEventListener('blur',()=>setTimeout(()=>document.body.classList.remove('typing'),100));
+function go(v){view=v; guide=null; history.replaceState(null,'',v=='chat'?location.pathname:'#'+v); thread=null; newThread=false; document.querySelectorAll('nav button').forEach(x=>x.classList.toggle('on',x.dataset.v==v)); $('hsearch').classList.toggle('on',v=='search'); $('main').dataset.v=''; draw(); poll();}
+document.querySelector('nav').onclick=e=>{const b=e.target.closest('button'); if(b){by=null; go(b.dataset.v)}};
+$('hsearch').onclick=()=>{by=null; go('search')};
+$('f').onsubmit=async e=>{e.preventDefault(); const t=$('t'); if(!t.value.trim()||sending)return; sending=true;
+  try{ if(view=='board'&&thread)await post('reply',thread+'\n'+t.value); else await chat('say',t.value); t.value=''; await poll(); }catch(x){fail(x,view=='board'&&thread?"Couldn't post your reply (it's still in the box)":"Couldn't send your message (it's still in the box)")} sending=false;};
+$('t').onkeydown=e=>{if(e.key=='Enter'&&!e.shiftKey){e.preventDefault();$('f').requestSubmit();}};
+$('upfile').onchange=e=>{const f=e.target.files&&e.target.files[0]; e.target.value=''; if(f)uploadFile(f)};
+$('asks').onclick=async e=>{const b=e.target.closest('button'); if(!b)return; clearErr();
+  if(b.dataset.more){allAsks=b.dataset.more=='1'; drawAsks(); return}
+  if(b.dataset.root){
+    // (run as root can't be undone: once more, naming the machine and the command; the safe choice first)
+    if(b.dataset.c=='run'&&!await confirmSheet('Run this as root on '+b.dataset.m+'?','It runs once, with full rights over that machine. This can\'t be undone.',b.dataset.cmd,'Run as root',"Don't run"))return;
+    const back=busy(b,b.dataset.c=='run'?'Running…':'Refusing…');
+    try{await act(b.dataset.root+'\n'+b.dataset.c,'root-answer',b.dataset.c=='run'?'to run this as root':'to refuse it'); await poll()}catch(x){back(); fail(x,"Couldn't answer the root question")} return}
+  const back=busy(b,'Sending…');
+  try{await chat('answer',b.dataset.id+'\n'+b.dataset.c); await poll()}catch(x){back(); fail(x,"Couldn't send your answer")}};
+const onTap=async e=>{
+  const at=s=>e.target.closest(s);
+  // a ready branch's review: shown over the Agents tab (the nav stays on Agents; the hash isn't changed)
+  if(at('[data-review]')){
+    closeDrawer(false); reviewSeq++; reviewBranch=at('[data-review]').dataset.review; review=null; view='review'; $('main').dataset.v=''; draw(); loadReview();
+    document.querySelectorAll('nav button').forEach(x=>x.classList.toggle('on',x.dataset.v=='agents')); return;
+  }
+  if(at('#rvback')){reviewSeq++; view='agents'; review=null; $('main').dataset.v=''; draw(); poll(); return}
+  if(at('#rvretry')){loadReview(); return}
+  if(at('[data-merge]')){
+    const id=at('[data-merge]').dataset.merge, r=review||{}, b=r.branch||id, at_=String(r.commit||'').slice(0,8);
+    if(!await confirmSheet('Merge '+b+'?','This records the merge in the queue and tells its agent. It does not run git merge. Reviewed at '+at_+'.',b,'Merge '+b,'Keep it waiting'))return;
+    clearErr(); const back=busy(at('[data-merge]'),'Merging…');
+    try{await act(id+'\n','queue/merge','to merge a branch'); reviewSeq++; view='agents'; review=null; $('main').dataset.v=''; draw(); poll()}
+    catch(x){back(); fail(x,"Couldn't merge "+b)} return;
+  }
+  if(at('[data-sendback]')){
+    const id=at('[data-sendback]').dataset.sendback, r=review||{}, b=r.branch||id, at_=String(r.commit||'').slice(0,8);
+    const why=prompt('Why does '+b+' ('+at_+') go back?'); if(!why||!why.trim())return;
+    clearErr(); const back=busy(at('[data-sendback]'),'Sending…');
+    try{await act(id+'\n'+why,'queue/sendback','to send a branch back'); reviewSeq++; view='agents'; review=null; $('main').dataset.v=''; draw(); poll()}
+    catch(x){back(); fail(x,"Couldn't send back "+b)} return;
+  }
+  if(at('[data-by]')){localStorage.setItem('pp-files-by',at('[data-by]').dataset.by); draw(); return}
+  // the Tools tab: the shared clipboard, the terminal, and (later) a line to type
+  if(at('#clrefresh')){loadClip(); return}
+  if(at('#clcopy')){copyClip(); return}
+  if(at('#clput')){setClip(); return}
+  if(at('#tread')){readTerm(); return}
+  if(at('#ssend')){sendLine(); return}
+  if(at('#upload')){$('upfile').click(); return}
+  if(e.target.id=='allstuck'){window.allStuck=true; draw(); return}
+  // a stuck task closed as dismissed (pingpong dismiss): asked once, since it can't be undone
+  const dis=at('[data-dismiss]'); if(dis){const d=dis.dataset;
+    if(!await confirmSheet('Dismiss '+d.name+"'s task?",'It closes as dismissed, whoever gave it, and '+d.name+' is told to stop work on it.',d.text,'Dismiss','Keep it'))return;
+    const back=busy(dis,'Dismissing…');
+    try{await chat('dismiss',d.dismiss); await poll()}catch(x){back(); fail(x,"Couldn't dismiss the task")} return}
+  if(e.target.id=='ord'){window.oldestFirst=!window.oldestFirst; draw(); return}
+  // a sender's name (in the chat, or an agent's on its card): only their lines; Back: all of them
+  const who=at('[data-from]'); if(who){closeDrawer(false); by=who.dataset.from; byText=''; lastChat=null; go('chat'); return}
+  if(at('#byback')){by=null; byText=''; lastChat=null; draw(); return}
+  if(at('#newt')){newThread=true; draw(); return}
+  // the guide: an entry, a page, or a link inside one to another page (#page); links out open beside
+  const g=at('[data-guide]'); if(g){guide=g.dataset.guide; draw(); return}
+  const link=at('.guide a[href]'); if(link){const h=link.getAttribute('href'); if(h.startsWith('#')){e.preventDefault(); guide=h.slice(1); draw()} else link.target='_blank'; return}
+  if(at('#npost')){const c=$('nc').value,t=$('nt').value.trim(),x=$('nx').value.trim(); clearErr(); if(!t||!x)return fail('A new thread needs a title and some text','Not posted yet');
+    const back=busy(at('#npost'),'Posting…'); try{await post('post',c+'\n'+t+'\n'+x); newThread=false; $('main').dataset.v=''; await poll()}catch(x){back(); fail(x,"Couldn't post the thread (what you wrote is still there)")} return}
+  if(at('#start')||at('[data-perm]')){const b=at('#start')||at('[data-perm]'), perm=b.dataset.perm||'', back=busy(b,'Starting…'); clearErr();
+    try{const said=await act('start\n'+$('sm').value+'\n'+$('sn').value.trim()+'\n'+perm); $('choose').innerHTML='<p class="hint">'+esc(plain(said)||'Starting: it says hello in the chat when it\'s ready.')+'</p>'}
+    catch(x){const t=String(x.message||x); if(t.startsWith('CHOOSE:'))$('choose').innerHTML='<p class="l">'+esc(t.slice(7).trim())+'</p><button class="btn" data-perm="ask">Ask me each time</button><button class="btn danger" data-perm="bypass">Act without asking</button><small style="display:block;color:var(--dim)">Asked once; Settings can change it.</small>'; else fail(x,"Couldn't start the agent")}
+    back(); setTimeout(poll,3000); return}
+  if(at('[data-notes]')){const n=at('[data-notes]').dataset.notes; if(n in notebooks){delete notebooks[n]; draw(); return}
+    notebooks[n]=null; draw();
+    try{notebooks[n]=(await post('notes',n)).split('\n').filter(l=>/^\d+\. /.test(l))}catch(x){delete notebooks[n]; fail(x,"Couldn't read "+n+"'s notebook")} draw(); return}
+  // Stop only presses Esc in its session (the step it's on stops; it keeps its task): at once, no question
+  if(at('[data-stop]')){const b=at('[data-stop]'), n=b.dataset.stop, back=busy(b,'Stopping…'); clearErr();
+    try{await act('stop\n'+n); b.textContent='Stopped'; setTimeout(back,2500); poll()}catch(x){back(); fail(x,"Couldn't stop "+n)} return}
+  // End closes its session and it's forgotten: once more, naming it
+  if(at('[data-kill]')){const b=at('[data-kill]'), n=b.dataset.kill; clearErr();
+    if(!await confirmSheet('End '+n+'?','Its session closes and it is forgotten: started again, it begins a new conversation. Its open tasks stay open.','','End '+n,'Keep it running'))return;
+    const back=busy(b,'Ending…'); try{await act('kill\n'+n); await poll()}catch(x){back(); fail(x,"Couldn't end "+n)} return}
+  if(at('[data-shot]')){const m=at('[data-shot]').dataset.shot; shots[m]='…'; draw();
+    try{const r=await fetch(base+'screen/'+encodeURIComponent(m),{method:'POST',cache:'no-store',headers:{'X-Pingpong':'1'}}); if(!r.ok)throw new Error(await r.text()); if(shots[m]&&shots[m].startsWith&&shots[m].startsWith('blob:'))URL.revokeObjectURL(shots[m]); shots[m]=URL.createObjectURL(await r.blob())}catch(x){shots[m]={err:String(x.message||x)}} draw(); return}
+  if(at('#find')){const q=$('q').value.trim(); if(!q)return; found='looking…'; draw(); try{found=await post('search',$('qw').value+'\n'+q)}catch(x){found=String(x.message||x)} draw(); return}
+  const n=at('button[data-n]'), t=at('button[data-id]'), back=at('.back');
+  if(n){closeDrawer(false); go('chat'); const box=$('t'); box.value='@'+n.dataset.n+' '; box.focus();}
+  else if(t){thread=t.dataset.id; threadText=''; draw(); poll();}
+  else if(back){thread=null; newThread=false; guide=null; $('main').dataset.v=''; draw(); poll();}
+};
+$('main').onclick=onTap; $('drawerin').onclick=onTap;
+$('main').onkeydown=e=>{if(e.key=='Enter'&&e.target.id=='q')$('find').click()};
+// (in the background too, but slower: the title and the buzz still notice a question)
+let tick=0; if(/^#(agents|board|screens|files|search|tools)$/.test(location.hash))go(location.hash.slice(1)); else if(location.hash=='#guide'){go('board'); guide=''; draw()} else poll(); setInterval(()=>{if(!document.hidden||++tick%10==0)poll()},3000); document.addEventListener('visibilitychange',()=>{if(!document.hidden)poll()});
+</script></body></html>

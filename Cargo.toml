@@ -1,0 +1,34 @@
+[package]
+name = "pingpong"
+version = "0.16.0"
+edition = "2024"
+description = "A small SSH client with saved connections, a terminal and file transfer"
+license = "GPL-2.0-or-later"
+default-run = "pingpong"
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
+dirs = "7"
+eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "clipboard", "x11", "wayland"] }
+egui = { version = "0.37", features = ["monochrome_emoji_fonts"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
+rfd = "0.18"
+# (already built for russh: SHA-256, PBKDF2 and the system's randomness for the phone page's sign-in and PIN)
+ring = "0.17"
+russh = { version = "0.65", default-features = false, features = ["ring", "rsa", "flate2"] }
+russh-sftp = "4"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "fs", "io-util", "time", "macros", "net"] }
+toml = "1"
+ttf-parser = "0.25.1"
+vt100 = "0.18"
+
+[profile.release]
+opt-level = 2
+strip = true
+lto = "thin"
+
+[dev-dependencies]
+epaint_default_fonts = "0.37"

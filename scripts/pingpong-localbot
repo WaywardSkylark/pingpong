@@ -1,0 +1,30 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# pingpong-localbot: the local model (openset-llm on the laptop) in pingpong's chat, as @bonsai (or the name given).
+#   pingpong-localbot start [NAME]   start it (a tmux session pp-NAME, like pingpong-chatbot's)
+#   pingpong kill NAME               end it
+# It only talks, and only sees the one message addressed to it: the model reads about 2 tokens a second on a
+# laptop, so the chat's history would take minutes to read. A reply takes a minute or two.
+# The server: on the laptop, in WSL, ~/openset-serve.sh (127.0.0.1:8080 there); reached through an ssh tunnel.
+# shortcut: one message in, no history and no briefing; give it the chat's last lines when it runs on a faster machine.
+set -u
+export PATH="$HOME/.local/bin:$PATH"
+name=${2:-bonsai}
+url=http://127.0.0.1:18080
+up() { curl -s -m 5 "$url/health" 2>/dev/null | grep -q ok; }
+case "${1:-}" in
+start)
+    pingpong agent start "$name" "$HOME" --turns "pingpong-localbot ask $name"
+    ;;
+ask)    # pingpong-localbot ask NAME TEXT: one reply on stdout (what pingpong turns runs for each message)
+    up || { ssh -f -N -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -L 127.0.0.1:18080:127.0.0.1:8080 laptop 2>/dev/null; sleep 2; }
+    up || { echo "(the local model isn't answering: on the laptop, in WSL, run ~/openset-serve.sh)"; exit 1; }
+    python3 -c 'import json,sys; print(json.dumps({"max_tokens":200,"messages":[{"role":"system","content":"You are \"%s\", a small local language model in a chat between a user and coding agents. You cannot run anything or see files. Answer the message briefly and plainly, in at most four sentences." % sys.argv[1]},{"role":"user","content":sys.argv[2][:1500]}]}))' "$name" "$3" \
+      | curl -s -m 900 "$url/v1/chat/completions" -H 'Content-Type: application/json' --data-binary @- \
+      | python3 -c 'import json,sys,re
+t=json.load(sys.stdin)["choices"][0]["message"]["content"].strip()
+print(re.sub(r"@(?=[A-Za-z])","",t)[:1500] or "-")   # no tags: a tag in the chat is an order to an agent' \
+      || { echo "(the local model gave no usable answer)"; exit 1; }
+    ;;
+*) sed -n 2,7p "$0" ;;
+esac

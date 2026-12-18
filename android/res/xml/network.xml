@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Plain http is let through here only because Android can't name a network (100.64.0.0/10) in this
+     file: the app itself loads nothing but https, or http to 127.0.0.1 and Tailscale's addresses
+     (see Main.allowed). No user-added certificates are trusted. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

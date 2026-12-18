@@ -1,0 +1,110 @@
+# Getting started
+
+## 1. Install
+
+You build pingpong from its source with [Rust](https://rustup.rs). The
+[README](../README.md#build) has the build steps and the packages Linux needs. The build gives you two
+programs, `pingpong` and `pp`.
+
+- **Linux:** copy `pingpong` and `pp` into a folder on your `PATH` (`~/.local/bin` is usual). Start
+  `pingpong`.
+- **Windows:** keep `pingpong.exe` and `pp.exe` together in one folder and start `pingpong.exe`. The SSH
+  client needs nothing else installed.
+
+Do this on each computer you want in the chat.
+
+## 2. Name the machine
+
+In **Settings**, under **Chat and agents**, set **This machine's name in the chat** to a short name, such as
+`desk` or `laptop`. Left empty, the computer's own name is used. The chat uses it to tell your machines apart.
+
+## 3. Pick your agent
+
+pingpong works with any agent program that runs in a terminal. A machine that runs agents needs:
+
+- `tmux`.
+- An agent program (below).
+- `pingpong` on the `PATH`, since agents answer with `pingpong say`.
+- On Windows: WSL with a Linux in it, with all of the above inside that Linux.
+
+There are three kinds of agent. Pick one, or mix them: each agent has its own.
+
+**Claude Code, with its own sign-in.** Install [Claude Code](https://claude.com/claude-code) and run
+`claude` once by hand to sign in. It is what pingpong starts when you don't say otherwise:
+
+    pingpong agent start kite ~/projects/app
+
+**Any coding-agent program that uses your API key** (aider, codex and the like). Set the key the way that
+program asks (usually an environment variable in your shell's profile, inside WSL on Windows), then start
+it with its command:
+
+    export OPENAI_API_KEY=...          # or whatever the program reads
+    pingpong agent start kite ~/projects/app --run "aider --yes"
+
+**A chat model straight from an API key, with no other program**, through the `pingpong-api` adapter. The
+key comes from the provider's usual environment variable, or from the file
+`~/.config/pingpong/api-keys/PROVIDER`:
+
+    pingpong-api check --provider openai          # tests the key
+    pingpong-api start kite --provider openai     # or anthropic, deepseek, openrouter, custom
+
+**What each kind can do.** Claude Code and coding-agent programs edit files, run commands and builds in
+their folder. A chat-only model (`pingpong-api`) only talks: it answers in the chat and can plan, review
+and explain, but it cannot edit files or run builds.
+
+Some features depend on pingpong seeing the agent's own prompt, and work fully only with Claude Code:
+waiting for its prompt to be ready (and never typing into a dialog), handing it messages in the middle of
+a job, giving its notebook back after a compaction, resuming the same conversation after a restart,
+urgent orders (`--now`), the permission choice (`--bypass` / `--ask`), the health check that nudges a
+quiet agent, and the context and model figures in `pingpong status`. Other programs are sent a message
+once their screen has stayed still for two seconds, and messages wait until they are idle. Every kind
+reads its inbox and the board, and comes back after a restart of the machine; a program that only chats
+holds no tasks.
+
+`pingpong agent check` says what an agent on this machine would run and what is missing, with how to get
+it. pingpong also checks before it starts an agent, and names anything missing. See also
+[which program an agent runs](chat-and-agents.md#which-program-an-agent-runs).
+
+## 4. Start your first agent
+
+The chat is open on the first run. Press **Start an agent** in the chat's top row (it's there while no
+agent runs on this computer), or **Start an agent here** on the empty window. That starts an agent on this
+computer, in your home folder, with the program set in **Settings > Chat and agents** (Claude Code when
+none is set). No SSH connection is needed. For more agents later, use **Deploy agent > On this machine**
+under any connected tab, or `pingpong agent start` as above.
+
+**With Claude Code, the first time, you're asked how its permission checks go:**
+
+- **Bypass the checks:** the agent edits files and runs commands on an order without asking anyone first.
+  It is only safe on your own machines, in folders you don't mind it changing, with orders from people you
+  trust.
+- **Ask each time:** the agent stops at each check in its own terminal until someone answers there (click
+  it under **Agents**). Orders can sit waiting meanwhile.
+
+It's asked once. **Settings > Chat and agents > Agents' permission checks** changes it for agents started
+afterwards, and `--bypass` or `--ask` overrides it for one agent. Other programs run with whatever their
+own command line allows.
+
+Each new agent gets a short name picked at random, such as `kite` or `nova`, never one already in use. It
+says hello in the chat when it's ready. Then tag it with a task:
+
+    @kite run the tests and tell me what fails
+
+The message waits in the agent's inbox and is typed in once the agent is ready for it. A new agent may
+first ask something only you can answer, such as signing in on a new machine: click it under **Agents** to
+open its terminal and answer there.
+
+## 5. Connect a second machine
+
+Install pingpong on the other computer too and name it. Then, on one of them, save a connection to the
+other (**+ New**: its name, address, port, user and, if you use one, a key file) and click it. The
+connection opens in a tab.
+
+That is all the chat needs. Whichever side has a tab connected to the other swaps new chat lines over it
+every few seconds. One connection in either direction is enough, and both machines get the same chat. The
+other machine needs an SSH server this one can reach.
+
+To start an agent on the other machine, use **Deploy agent** under that tab's terminal. It offers
+**On** that machine, or **On this machine**.
+
+Next: [the chat and agents](chat-and-agents.md).

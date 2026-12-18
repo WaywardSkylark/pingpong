@@ -1,0 +1,62 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# pingpong-doctor: is pingpong healthy on this machine? One line per check, ok or FAIL; changes nothing.
+#   pingpong-doctor          the window, the other machine, the agents, the phone page, the disk
+# Checks: one window of the installed program (staging and test windows are not counted) and it answers; the other machine connected, and on the same version (through
+# 'ssh laptop', skipped when that doesn't answer); every remembered agent has its tmux session; the phone page
+# (when Settings have it on) answers on this machine, with its data routes, and Tailscale serves it; nothing
+# stuck, nothing in the merge queue (told, not failed). The page's secret address is never printed.
+# Exit status: how many checks failed.
+set -u
+export PATH="$HOME/.local/bin:$PATH"
+[ "${1:-}" = -h ] || [ "${1:-}" = --help ] && { sed -n 2,8p "$0"; exit 0; }
+C=${PINGPONG_CONFIG_DIR:-$HOME/.config/pingpong}
+fails=0
+ok()   { echo "  ok    $1"; }
+bad()  { echo "  FAIL  $1"; fails=$((fails + 1)); }
+note() { echo "  note  $1"; }
+setting() { sed -n "s/^$1 *= *//p" "$C/hosts.toml" 2>/dev/null | head -1 | tr -d '"'; }
+
+v=$(pp --version 2>/dev/null) && ok "$v" || bad "pp isn't on the PATH"
+n=$(pgrep -x pingpong | while read -r p; do [ "$(tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null)" = "$(command -v pingpong) " ] && echo "$p"; done | wc -l)
+[ "$n" = 1 ] && ok "one window" || bad "$n windows (should be 1)"
+st=$(timeout 20 pingpong status 2>&1) && ok "the window answers" || bad "pingpong status: $(echo "$st" | head -1)"
+if echo "$st" | head -1 | grep -q '  connected'; then
+  ok "the other machine is connected"
+  disk=$(echo "$st" | head -1 | sed -n 's/.*disk \([0-9]*\)%.*/\1/p')
+  [ -z "$disk" ] || [ "$disk" -lt 90 ] || bad "the other machine's disk is $disk% full"
+else bad "the other machine: $(echo "$st" | head -1)"; fi
+lv=$(timeout 15 ssh -o BatchMode=yes -o ConnectTimeout=8 laptop 'pingpong\pp.exe --version' 2>/dev/null | tr -d '\r')
+if [ -z "$lv" ]; then note "the other machine's version: not asked (ssh laptop gave nothing)"
+elif [ "$lv" = "$v" ]; then ok "the same version there"
+else bad "there: $lv, here: $v"; fi
+
+if [ -s "$C/agents" ]; then
+  for name in $(cut -f1 "$C/agents"); do
+    tmux has-session -t "=pp-$name" 2>/dev/null && ok "agent $name" || bad "agent $name is remembered but has no session: pingpong agent start $name"
+  done
+fi
+
+if [ "$(setting phone)" = true ]; then
+  port=$(setting phone_port); port=${port:-7464}
+  jar=$(mktemp) out=$(mktemp)
+  code=$(curl -s -m 10 -L -c "$jar" -b "$jar" -o "$out" -w '%{http_code} %{size_download}' "http://127.0.0.1:$port/$(setting phone_token)/" 2>/dev/null)
+  [ "${code%% *}" = 200 ] && [ "${code##* }" -gt 10000 ] && ok "the phone page answers (${code##* } bytes)" || bad "the phone page: ${code:-no answer} on port $port"
+  for r in agents tasks; do
+    c=$(curl -s -m 10 -b "$jar" -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/$r" 2>/dev/null)
+    [ "$c" = 200 ] && ok "the page's /$r" || bad "the page's /$r: ${c:-no answer}"
+  done
+  rm -f "$jar" "$out"
+  if command -v tailscale >/dev/null 2>&1; then
+    tailscale serve status 2>/dev/null | grep -q "127.0.0.1:$port" && ok "Tailscale serves the page" || bad "Tailscale isn't serving port $port (tailscale serve status)"
+  fi
+else note "the phone page is off"; fi
+
+d=$(df -P "$HOME" | awk 'NR==2 {print $5+0}')
+[ "$d" -lt 90 ] && ok "this disk: $d% full" || bad "this disk: $d% full"
+stuck=$(echo "$st" | sed -n 's/^stuck (\([0-9]*\)).*/\1/p')
+[ -z "$stuck" ] || note "$stuck stuck tasks (pingpong tasks --stuck)"
+q=$(pingpong queue 2>/dev/null | grep -c ' at [0-9a-f]\{7\}')
+[ "$q" = 0 ] || note "$q in the merge queue (pingpong queue)"
+echo "pingpong-doctor: $fails failed"
+exit $fails

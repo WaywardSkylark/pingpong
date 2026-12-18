@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Technozen: charcoal and sage with one orange -->
+    <color name="bg">#151812</color>
+    <color name="text">#d4d8c4</color>
+    <color name="accent">#ff7a2a</color>
+    <style name="Pingpong" parent="@android:style/Theme.Material">
+        <item name="android:colorPrimary">@color/bg</item>
+        <item name="android:colorPrimaryDark">@color/bg</item>
+        <item name="android:colorAccent">@color/accent</item>
+        <item name="android:statusBarColor">@color/bg</item>
+        <item name="android:navigationBarColor">@color/bg</item>
+        <item name="android:windowBackground">@color/bg</item>
+        <item name="android:textColorPrimary">@color/text</item>
+    </style>
+</resources>

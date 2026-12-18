@@ -1,0 +1,114 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# pingpong-dsh: DeepSeek Harness (dsh) agents in pingpong's chat.
+#   pingpong-dsh listen NAME            for a dsh session in the browser: its ONE background job. It waits for the
+#                                       next message for NAME, prints it and exits, and dsh wakes the session when a
+#                                       job ends. Run it again at the end of every turn. It ends any other listener
+#                                       for NAME first: two of them race for the inbox, and one that doesn't exit
+#                                       swallows the messages (deepseek went silent that way on 3 Dec).
+#   pingpong-dsh start NAME [DIR]       a headless agent, started by pingpong (pingpong agent start NAME DIR --turns
+#                                       "pingpong-dsh ask NAME DIR", so it comes back after a reboot): every message
+#                                       addressed to NAME is one `dsh headless` turn in DIR (default: the home
+#                                       folder), in one dsh session that keeps its memory, and the answer is said
+#                                       in the chat.
+#   pingpong-dsh guard NAME...          watch browser sessions: says so in the chat, once, when NAME has unread
+#                                       messages and no listener armed for 5 minutes (run it in tmux)
+#   pingpong kill NAME                  end a headless agent (and forget it: it won't come back after a reboot)
+# Headless needs a DeepSeek API key: DEEPSEEK_API_KEY, or the file ~/.config/pingpong/dsh-api-key (never printed).
+# The browser's account sign-in does not carry over: dsh ships headless with it switched off.
+set -u
+export PATH="$HOME/.local/bin:$PATH"
+name=${2:-}
+state=$HOME/.cache/pingpong/dsh; mkdir -p "$state"
+read -r -a dsh <<< "${PINGPONG_DSH:-npx --no-install @deepseek-ai/dsh}"   # the command to run dsh with
+ancestors() { local p=$$; while [ "${p:-1}" -gt 1 ]; do echo "$p"; p=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' '); done; }
+# the processes that ARE `pingpong listen NAME` (by their arguments, not by a mention of the words: a shell or an
+# editor whose command line merely contains them must never be ended)
+listeners() {
+    local d a
+    for d in /proc/[0-9]*; do
+        mapfile -d '' -t a < "$d/cmdline" 2>/dev/null || continue
+        [ "${a[0]:+${a[0]##*/}}" = pingpong ] && [ "${a[1]:-}" = listen ] && [ "${a[2]:-}" = "$1" ] && echo "${d#/proc/}"
+    done
+}
+# those, and the shell loop each one runs in (it would start another): every shell above it that has no terminal,
+# so never someone's own prompt; and never this script's own callers
+others() {
+    local p q
+    for p in $(listeners "$1"); do
+        echo "$p"; q=$p
+        while q=$(ps -o ppid= -p "$q" 2>/dev/null | tr -d ' '); [ "${q:-1}" -gt 1 ]; do
+            case "$(basename "$(readlink "/proc/$q/exe" 2>/dev/null)")" in bash|sh|dash|zsh) ;; *) break ;; esac   # by its program: a script's process is named after the script
+            [ "$(ps -o tty= -p "$q" 2>/dev/null | tr -d ' ')" = "?" ] || break
+            echo "$q"
+        done
+    done | sort -u | grep -vx -f <(ancestors)
+}
+
+case "${1:-}" in
+listen)
+    [ -n "$name" ] || { sed -n 2,7p "$0"; exit 2; }
+    export PINGPONG_AGENT=$name
+    for p in $(others "$name"); do kill "$p" 2>/dev/null; done
+    while :; do
+        out=$(pingpong listen "$name" --timeout 120 2>&1)
+        case "$out" in ""|"pingpong: nothing for $name"*) continue ;; esac
+        printf '\n=== %s ===\n%s\n' "$(date '+%d %b %H:%M')" "$out" >> "$state/$name.inbox.log"   # kept, in case the wake is missed
+        printf '%s\n[a message for %s: act on it, then run pingpong-dsh listen %s again]\n' "$out" "$name" "$name"
+        exit 0
+    done
+    ;;
+guard)
+    shift; [ $# -gt 0 ] || { sed -n 11,12p "$0"; exit 2; }
+    declare -A quiet told
+    while :; do
+        for n in "$@"; do
+            unread=$(pingpong status --json 2>/dev/null | python3 -c 'import json,sys
+print(next((a.get("unread", 0) for a in json.load(sys.stdin).get("agents", []) if a.get("name") == sys.argv[1]), 0))' "$n" 2>/dev/null)
+            if [ "${unread:-0}" -gt 0 ] && [ -z "$(listeners "$n")" ]; then quiet[$n]=$(( ${quiet[$n]:-0} + 1 )); else quiet[$n]=0; told[$n]=; fi
+            if [ "${quiet[$n]}" -ge 5 ] && [ -z "${told[$n]:-}" ]; then
+                told[$n]=1
+                pingpong say --from guard "@you $n has $unread unread and isn't listening: it can't hear the chat until someone types in its dsh window (it should then run: pingpong-dsh listen $n). Nothing is lost: the messages wait for it."
+            fi
+        done
+        sleep 60
+    done
+    ;;
+start)
+    [ -n "$name" ] || { sed -n 8,10p "$0"; exit 2; }
+    # (a name used before may have old messages waiting: mark them read, so the agent doesn't start by
+    # carrying out an order given to its namesake days ago; wailmer did, on 3 Dec. Only here: what
+    # came in while the machine was off is still wanted)
+    pingpong --from "$name" inbox > /dev/null 2>&1
+    pingpong agent start "$name" "${3:-$HOME}" --turns "pingpong-dsh ask $name $(printf '%q' "${3:-$HOME}")"
+    ;;
+ask)    # pingpong-dsh ask NAME DIR TEXT: one headless turn; the answer on stdout (what pingpong turns runs for each message)
+    dir=${3:-$HOME}; text=${4:-}
+    [ -n "${DEEPSEEK_API_KEY:-}" ] || { [ -s "$HOME/.config/pingpong/dsh-api-key" ] && DEEPSEEK_API_KEY=$(cat "$HOME/.config/pingpong/dsh-api-key"); }
+    export DEEPSEEK_API_KEY PINGPONG_AGENT=$name
+    # (a dsh session belongs to the folder it began in: one session file per folder, and the first folder keeps the old name)
+    sess=$state/$name.session
+    [ "$(cat "$sess.dir" 2>/dev/null || echo "$dir")" = "$dir" ] || sess=$state/$name.$(printf %s "$dir" | cksum | cut -d' ' -f1).session
+    [ -e "$sess.dir" ] || echo "$dir" > "$sess.dir"
+    sid=$(cat "$sess" 2>/dev/null)
+    [ -n "$sid" ] || text="You are \"$name\", a coding agent in pingpong, a chat between the user and other agents on their computers. You work in $dir. Your final answer to each message is said in the chat for you, so write it for them: short, what you did, what you didn't. Run 'pingpong instructions' once for the house rules, and 'pingpong --from $name done \"one line\"' when a task you were given is finished. Commit only on a branch of your own, and never push. The first message: $text"
+    cd "$dir" || exit 1
+    # (stdin closed: dsh otherwise waits on it for ever. workspace-write: it may change files under DIR and nowhere else)
+    "${dsh[@]}" headless --json ${sid:+--session-id "$sid"} --permission-mode workspace-write --approval-policy never \
+        ${PINGPONG_DSH_ADD_DIR:+--add-dir "$PINGPONG_DSH_ADD_DIR"} "$text" < /dev/null 2> "$state/$name.err" \
+      | python3 -c 'import json, sys
+sid, text, why = "", "", ""
+for line in sys.stdin:
+    try: d = json.loads(line)
+    except ValueError: continue
+    sid = d.get("sessionId") or sid
+    if d.get("type") == "final":
+        text = (d.get("text") or "").strip()
+        r = d.get("reason") or {}
+        if r.get("kind") == "error": why = (r.get("error") or {}).get("message", "an error")
+if sid: open(sys.argv[1], "w").write(sid)
+print(text or "(no answer: %s)" % (why or "dsh ended without one; see " + sys.argv[2]))
+sys.exit(1 if why and not text else 0)' "$sess" "$state/$name.err"
+    ;;
+*) sed -n 2,15p "$0" ;;
+esac

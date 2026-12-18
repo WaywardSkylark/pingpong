@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Builds pingpong for Linux and Windows and publishes both programs on a GitHub release.
+# Run it by hand (Actions > Release > Run workflow) after setting the version in Cargo.toml:
+# it tags that commit v<version>. Pushing a v* tag does the same.
+name: Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            file: target/release/pingpong
+            name: pingpong-linux-x86_64
+          - os: windows-latest
+            file: target/release/pingpong.exe
+            name: pingpong-windows-x86_64.exe
+            # the pingpong command for a Windows console (see src/bin/pp.rs)
+            cli: target/release/pp.exe
+            cli_name: pp-windows-x86_64.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo test --lib
+      - run: cargo build --release --locked
+      - run: cp "${{ matrix.file }}" "${{ matrix.name }}"
+        shell: bash
+      - run: cp "${{ matrix.cli }}" "${{ matrix.cli_name }}"
+        if: matrix.cli
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: |
+            ${{ matrix.name }}
+            ${{ matrix.cli_name }}
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - id: version
+        run: echo "tag=v$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: pingpong ${{ steps.version.outputs.tag }}
+          files: out/*
+          generate_release_notes: true

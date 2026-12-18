@@ -1,0 +1,620 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# test-pingpong-api: run scripts/pingpong-api against a local fake API server that serves
+# both OpenAI chat completions and Anthropic messages shapes.
+set -u
+here=$(cd "$(dirname "$0")" && pwd)
+api="$here/pingpong-api"
+[ -f "$api" ] || { echo "missing $api" >&2; exit 1; }
+exec python3 - "$api" <<'PY'
+import http.server
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+
+api_path = sys.argv[1]
+tmp = tempfile.mkdtemp(prefix='pingpong-api-test-')
+checks = 0
+all_outputs = []
+server = None
+thread = None
+
+
+def check(cond, msg):
+    global checks
+    if not cond:
+        raise AssertionError(msg)
+    checks += 1
+
+
+def eq(got, expected, msg):
+    check(got == expected, '%s: got %r, expected %r' % (msg, got, expected))
+
+
+def contains(hay, needle, msg):
+    check(needle in hay, '%s: missing %r in %r' % (msg, needle, hay))
+
+
+def not_contains(hay, needle, msg):
+    check(needle not in hay, '%s: unexpectedly found %r' % (msg, needle))
+
+
+try:
+    home = os.path.join(tmp, 'home')
+    os.makedirs(os.path.join(home, '.local', 'bin'), exist_ok=True)
+    os.makedirs(os.path.join(home, '.config'), exist_ok=True)
+    bindir = os.path.join(tmp, 'bin')
+    os.makedirs(bindir, exist_ok=True)
+    stub_log = os.path.join(tmp, 'pingpong.log')
+    stub = os.path.join(bindir, 'pingpong')
+    with open(stub, 'w', encoding='utf-8') as f:
+        f.write('#!/bin/bash\n')
+        f.write('{\n')
+        f.write("  printf 'CMD:'\n")
+        f.write('  for a in "$@"; do printf \' [%s]\' "$a"; done\n')
+        f.write("  printf '\\n'\n")
+        f.write('} >> "$PINGPONG_STUB_LOG"\n')
+        f.write('if [ -n "${PINGPONG_STUB_FAIL:-}" ]; then echo "stub failure" >&2; exit 1; fi\n')
+        f.write('exit 0\n')
+    os.chmod(stub, 0o755)
+
+    req_path = os.path.join(tmp, 'requests.jsonl')
+    lock = threading.Lock()
+
+
+    def record(handler, body):
+        entry = {
+            'method': handler.command,
+            'path': handler.path,
+            'headers': {k.lower(): v for k, v in handler.headers.items()},
+            'body': body,
+        }
+        with lock:
+            with open(req_path, 'a', encoding='utf-8') as f:
+                f.write(json.dumps(entry, ensure_ascii=False) + '\n')
+
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def send_json(self, status, obj):
+            raw = json.dumps(obj).encode('utf-8')
+            self.send_response(status)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_POST(self):
+            length = int(self.headers.get('Content-Length') or 0)
+            raw = self.rfile.read(length) if length else b''
+            try:
+                body = json.loads(raw.decode('utf-8')) if raw else {}
+            except Exception:
+                body = {'_raw': raw.decode('utf-8', 'replace')}
+            record(self, body)
+            path = self.path.split('?', 1)[0]
+            if path.endswith('/chat/completions'):
+                if 'error' in path:
+                    self.send_json(400, {
+                        'error': {
+                            'message': 'fake openai error: bad request',
+                            'type': 'invalid_request_error',
+                        }
+                    })
+                    return
+                msgs = body.get('messages') or []
+                last = ''
+                for m in reversed(msgs):
+                    if isinstance(m, dict) and m.get('role') == 'user':
+                        last = str(m.get('content', ''))
+                        break
+                reply = 'openai reply: ' + last[:80]
+                self.send_json(200, {
+                    'id': 'chatcmpl-fake',
+                    'object': 'chat.completion',
+                    'model': body.get('model', ''),
+                    'choices': [{
+                        'index': 0,
+                        'message': {'role': 'assistant', 'content': reply},
+                        'finish_reason': 'stop',
+                    }],
+                    'usage': {'prompt_tokens': 1, 'completion_tokens': 1, 'total_tokens': 2},
+                })
+                return
+            if path.endswith('/messages'):
+                if 'error' in path:
+                    self.send_json(400, {
+                        'type': 'error',
+                        'error': {
+                            'type': 'invalid_request_error',
+                            'message': 'fake anthropic error: bad key',
+                        },
+                    })
+                    return
+                msgs = body.get('messages') or []
+                last = ''
+                for m in reversed(msgs):
+                    if isinstance(m, dict) and m.get('role') == 'user':
+                        last = str(m.get('content', ''))
+                        break
+                self.send_json(200, {
+                    'id': 'msg_fake',
+                    'type': 'message',
+                    'role': 'assistant',
+                    'model': body.get('model', ''),
+                    'content': [
+                        {'type': 'text', 'text': 'anthropic reply: '},
+                        {'type': 'text', 'text': last[:80]},
+                    ],
+                    'stop_reason': 'end_turn',
+                    'usage': {'input_tokens': 1, 'output_tokens': 1},
+                })
+                return
+            self.send_json(404, {'error': {'message': 'fake server: not found: ' + path}})
+
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = 'http://127.0.0.1:%d' % port
+
+    env = os.environ.copy()
+    for k in (
+        'PINGPONG_API_KEY', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY',
+        'DEEPSEEK_API_KEY', 'OPENROUTER_API_KEY', 'http_proxy', 'https_proxy',
+        'HTTP_PROXY', 'HTTPS_PROXY', 'all_proxy', 'ALL_PROXY',
+    ):
+        env.pop(k, None)
+    env['HOME'] = home
+    env['XDG_CONFIG_HOME'] = os.path.join(home, '.config')
+    env['PATH'] = bindir + os.pathsep + env.get('PATH', '/usr/bin:/bin')
+    env['PINGPONG_STUB_LOG'] = stub_log
+    env['NO_PROXY'] = '127.0.0.1,localhost'
+    env['no_proxy'] = '127.0.0.1,localhost'
+
+    def run(args, extra_env=None, input_text=None):
+        e = env.copy()
+        if extra_env:
+            e.update(extra_env)
+        p = subprocess.run(['bash', api_path] + list(args), input=input_text, text=True,
+                           capture_output=True, env=e, timeout=60)
+        out = (p.stdout or '') + (p.stderr or '')
+        all_outputs.append(out)
+        return p.returncode, out
+
+    def stub_text():
+        if not os.path.exists(stub_log):
+            return ''
+        return open(stub_log, encoding='utf-8').read()
+
+    def requests():
+        if not os.path.exists(req_path):
+            return []
+        out = []
+        with open(req_path, encoding='utf-8') as f:
+            for line in f:
+                if line.strip():
+                    out.append(json.loads(line))
+        return out
+
+    api_root = os.path.join(home, '.config', 'pingpong', 'api')
+
+    def cfg_path(agent, fname):
+        return os.path.join(api_root, agent, fname)
+
+    def read_json(path):
+        with open(path, encoding='utf-8') as f:
+            return json.load(f)
+
+    def read_text(path):
+        with open(path, encoding='utf-8') as f:
+            return f.read()
+
+    def file_mode(path):
+        return stat.S_IMODE(os.stat(path).st_mode)
+
+    def write_key(name, value, mode=0o600):
+        p = os.path.join(tmp, name)
+        with open(p, 'w', encoding='utf-8') as f:
+            f.write(value + '\n')
+        os.chmod(p, mode)
+        return p
+
+    OPENAI_KEY = 'sk-test-openai-key-123'
+    ANTH_KEY = 'sk-ant-test-key-456'
+    DS_KEY = 'sk-test-deepseek-key-457'
+    OR_KEY = 'sk-test-openrouter-key-458'
+    CUSTOM_KEY = 'sk-test-custom-key-789'
+    TRIM_KEY = 'sk-test-trim-key-321'
+    WORLD_KEY = 'sk-test-world-readable-secret'
+
+    p_open = write_key('openai.key', OPENAI_KEY)
+    p_anth = write_key('anthropic.key', ANTH_KEY)
+    p_ds = write_key('deepseek.key', DS_KEY)
+    p_trim = write_key('trim.key', TRIM_KEY)
+    p_world = write_key('world.key', WORLD_KEY, 0o644)
+
+    # world-readable key file is refused with a plain message
+    rc, out = run(['start', 'worldagent', os.path.join(tmp, 'work-world'),
+                   '--provider', 'openai', '--key-file', p_world])
+    check(rc != 0, 'world-readable key file should be refused')
+    contains(out, 'refusing key file', 'world-readable refusal message')
+    contains(out, 'world-readable', 'world-readable refusal reason')
+    contains(out, 'chmod 600', 'world-readable refusal hint')
+    not_contains(out, WORLD_KEY, 'world-readable key not in output')
+    not_contains(stub_text(), WORLD_KEY, 'world-readable key not in stub args')
+    not_contains(stub_text(), 'worldagent', 'refused start should not call pingpong')
+
+    # custom provider requires --url
+    rc, out = run(['start', 'badcustom', os.path.join(tmp, 'work-bad'),
+                   '--provider', 'custom', '--key-file', p_open])
+    check(rc != 0, 'custom start without --url should fail')
+    contains(out.lower(), 'url', 'custom missing --url message')
+    not_contains(out, OPENAI_KEY, 'key not in custom missing-url error')
+    not_contains(stub_text(), 'badcustom', 'failed custom start should not call pingpong')
+
+    # start: openai, explicit --url and default model, options after folder
+    work_oa = os.path.join(tmp, 'work-oa')
+    os.makedirs(work_oa, exist_ok=True)
+    rc, out = run(['start', 'oa', work_oa, '--url', base + '/v1',
+                   '--provider', 'openai', '--key-file', p_open])
+    check(rc == 0, 'start oa failed: %s' % out)
+    not_contains(out, OPENAI_KEY, 'key not in start output')
+    st = stub_text()
+    contains(st, '[agent] [start] [oa]', 'stub got agent start oa')
+    contains(st, '[--turns]', 'stub got --turns')
+    contains(st, 'ask oa', 'turns command contains ask oa')
+    contains(st, api_path, 'turns command uses script path')
+    contains(st, work_oa, 'stub got folder')
+    not_contains(st, OPENAI_KEY, 'key not in stub args')
+    d = os.path.join(api_root, 'oa')
+    eq(file_mode(d), 0o700, 'oa dir mode')
+    eq(file_mode(cfg_path('oa', 'config')), 0o600, 'oa config mode')
+    eq(file_mode(cfg_path('oa', 'key')), 0o600, 'oa key mode')
+    cfg = read_json(cfg_path('oa', 'config'))
+    eq(cfg.get('provider'), 'openai', 'oa config provider')
+    eq(cfg.get('model'), 'gpt-4o-mini', 'oa config default model')
+    eq(cfg.get('url'), base + '/v1/chat/completions', 'oa config normalized url')
+    eq(cfg.get('folder'), work_oa, 'oa config folder')
+    not_contains(read_text(cfg_path('oa', 'config')), OPENAI_KEY, 'key not in oa config')
+    eq(read_text(cfg_path('oa', 'key')).strip(), OPENAI_KEY, 'oa key copied to agent dir')
+
+    # start: openai default endpoint
+    work_oad = os.path.join(tmp, 'work-oad')
+    rc, out = run(['start', 'oad', work_oad, '--provider', 'openai', '--key-file', p_open])
+    check(rc == 0, 'start oad failed: %s' % out)
+    cfg = read_json(cfg_path('oad', 'config'))
+    eq(cfg.get('url'), 'https://api.openai.com/v1/chat/completions', 'openai default url')
+    eq(cfg.get('model'), 'gpt-4o-mini', 'openai default model')
+
+    # start: deepseek defaults
+    work_ds = os.path.join(tmp, 'work-ds')
+    rc, out = run(['start', 'ds', work_ds, '--provider', 'deepseek', '--key-file', p_ds])
+    check(rc == 0, 'start ds failed: %s' % out)
+    cfg = read_json(cfg_path('ds', 'config'))
+    eq(cfg.get('provider'), 'deepseek', 'ds provider')
+    eq(cfg.get('model'), 'deepseek-chat', 'ds default model')
+    eq(cfg.get('url'), 'https://api.deepseek.com/v1/chat/completions', 'ds default url')
+    not_contains(read_text(cfg_path('ds', 'config')), DS_KEY, 'key not in ds config')
+
+    # start: openrouter defaults with provider env key
+    work_or = os.path.join(tmp, 'work-or')
+    rc, out = run(['start', 'or', work_or, '--provider', 'openrouter'],
+                  extra_env={'OPENROUTER_API_KEY': OR_KEY})
+    check(rc == 0, 'start or failed: %s' % out)
+    cfg = read_json(cfg_path('or', 'config'))
+    eq(cfg.get('provider'), 'openrouter', 'or provider')
+    eq(cfg.get('model'), 'openai/gpt-4o-mini', 'or default model')
+    eq(cfg.get('url'), 'https://openrouter.ai/api/v1/chat/completions', 'or default url')
+    eq(read_text(cfg_path('or', 'key')).strip(), OR_KEY, 'or env key copied')
+    eq(file_mode(cfg_path('or', 'key')), 0o600, 'or key mode')
+    not_contains(out, OR_KEY, 'or env key not printed')
+    not_contains(stub_text(), OR_KEY, 'or env key not in stub args')
+    not_contains(read_text(cfg_path('or', 'config')), OR_KEY, 'or env key not in config')
+
+    # start: anthropic with fake endpoint
+    work_an = os.path.join(tmp, 'work-an')
+    rc, out = run(['start', 'an', work_an, '--provider', 'anthropic',
+                   '--url', base + '/v1', '--key-file', p_anth])
+    check(rc == 0, 'start an failed: %s' % out)
+    not_contains(out, ANTH_KEY, 'anthropic key not printed')
+    cfg = read_json(cfg_path('an', 'config'))
+    eq(cfg.get('provider'), 'anthropic', 'an provider')
+    eq(cfg.get('model'), 'claude-haiku-5-5', 'an default model')
+    eq(cfg.get('url'), base + '/v1/messages', 'an normalized url')
+    not_contains(read_text(cfg_path('an', 'config')), ANTH_KEY, 'key not in an config')
+    not_contains(stub_text(), ANTH_KEY, 'anthropic key not in stub args')
+
+    # start: custom with mixed option order and key from PINGPONG_API_KEY
+    work_cu = os.path.join(tmp, 'work-cu')
+    rc, out = run(['start', 'cu', '--url', base + '/v1', work_cu,
+                   '--provider', 'custom', '--model', 'custom-model'],
+                  extra_env={'PINGPONG_API_KEY': CUSTOM_KEY})
+    check(rc == 0, 'start cu failed: %s' % out)
+    contains(stub_text(), work_cu, 'custom folder passed to stub')
+    not_contains(out, CUSTOM_KEY, 'custom env key not printed')
+    cfg = read_json(cfg_path('cu', 'config'))
+    eq(cfg.get('provider'), 'custom', 'cu provider')
+    eq(cfg.get('model'), 'custom-model', 'cu model override')
+    eq(cfg.get('url'), base + '/v1/chat/completions', 'cu normalized url')
+    eq(cfg.get('folder'), work_cu, 'cu folder')
+    eq(read_text(cfg_path('cu', 'key')).strip(), CUSTOM_KEY, 'custom env key copied')
+    eq(file_mode(cfg_path('cu', 'key')), 0o600, 'cu key mode')
+    not_contains(read_text(cfg_path('cu', 'config')), CUSTOM_KEY, 'key not in cu config')
+    not_contains(stub_text(), CUSTOM_KEY, 'custom key not in stub args')
+
+    # start: agent used for history trimming
+    work_trim = os.path.join(tmp, 'work-trim')
+    rc, out = run(['start', 'trim', work_trim, '--provider', 'openai',
+                   '--url', base + '/v1', '--key-file', p_trim])
+    check(rc == 0, 'start trim failed: %s' % out)
+    not_contains(out, TRIM_KEY, 'trim key not printed')
+
+    # check: missing key message
+    rc, out = run(['check', '--provider', 'deepseek'])
+    check(rc != 0, 'check without key should fail')
+    contains(out.lower(), 'no api key', 'missing key message')
+
+    # check: world-readable key refused
+    rc, out = run(['check', '--provider', 'openai', '--url', base + '/v1',
+                   '--key-file', p_world])
+    check(rc != 0, 'check with world-readable key should fail')
+    contains(out, 'refusing key file', 'check world-readable refusal')
+    not_contains(out, WORLD_KEY, 'world-readable key not in check output')
+
+    # check: OpenAI-compatible success
+    rc, out = run(['check', '--provider', 'openai', '--url', base + '/v1',
+                   '--model', 'gpt-check', '--key-file', p_open])
+    check(rc == 0, 'check openai failed: %s' % out)
+    eq(out.strip(), 'ok', 'check openai prints ok')
+    not_contains(out, OPENAI_KEY, 'openai key not in check output')
+    req = requests()[-1]
+    eq(req['method'], 'POST', 'check openai method')
+    eq(req['path'], '/v1/chat/completions', 'check openai path')
+    eq(req['headers'].get('authorization'), 'Bearer ' + OPENAI_KEY, 'check openai auth header')
+    eq(req['body'].get('model'), 'gpt-check', 'check openai model override')
+    check(1 <= req['body'].get('max_tokens', 0) <= 8, 'check openai small max_tokens')
+    eq(req['body']['messages'][-1].get('role'), 'user', 'check openai user message')
+    eq(req['body']['messages'][-1].get('content'), 'ping', 'check openai ping')
+
+    # check: Anthropic success
+    rc, out = run(['check', '--provider', 'anthropic', '--url', base + '/v1',
+                   '--model', 'claude-check', '--key-file', p_anth])
+    check(rc == 0, 'check anthropic failed: %s' % out)
+    eq(out.strip(), 'ok', 'check anthropic prints ok')
+    not_contains(out, ANTH_KEY, 'anthropic key not in check output')
+    req = requests()[-1]
+    eq(req['path'], '/v1/messages', 'check anthropic path')
+    eq(req['headers'].get('x-api-key'), ANTH_KEY, 'check anthropic x-api-key header')
+    contains(req['headers'].get('anthropic-version', ''), '2023', 'check anthropic version header')
+    check(not req['headers'].get('authorization'), 'check anthropic has no bearer header')
+    eq(req['body'].get('model'), 'claude-check', 'check anthropic model override')
+    check(1 <= req['body'].get('max_tokens', 0) <= 8, 'check anthropic small max_tokens')
+    eq(req['body']['messages'][-1].get('role'), 'user', 'check anthropic user message')
+    eq(req['body']['messages'][-1].get('content'), 'ping', 'check anthropic ping')
+
+    # check: provider errors print plain message and no key
+    rc, out = run(['check', '--provider', 'openai', '--url', base + '/v1/error',
+                   '--key-file', p_open])
+    check(rc != 0, 'check openai error should fail')
+    contains(out, 'fake openai error: bad request', 'check openai provider error message')
+    not_contains(out, OPENAI_KEY, 'openai key not in error output')
+    rc, out = run(['check', '--provider', 'anthropic', '--url', base + '/v1/error',
+                   '--key-file', p_anth])
+    check(rc != 0, 'check anthropic error should fail')
+    contains(out, 'fake anthropic error: bad key', 'check anthropic provider error message')
+    not_contains(out, ANTH_KEY, 'anthropic key not in error output')
+
+    # check: default key file under ~/.config/pingpong/api-keys/PROVIDER
+    keys_dir = os.path.join(home, '.config', 'pingpong', 'api-keys')
+    os.makedirs(keys_dir, exist_ok=True)
+    default_ds_key = os.path.join(keys_dir, 'deepseek')
+    with open(default_ds_key, 'w', encoding='utf-8') as f:
+        f.write(DS_KEY + '\n')
+    os.chmod(default_ds_key, 0o600)
+    rc, out = run(['check', '--provider', 'deepseek', '--url', base + '/v1'])
+    check(rc == 0, 'check with default key file failed: %s' % out)
+    eq(out.strip(), 'ok', 'check default key prints ok')
+    req = requests()[-1]
+    eq(req['headers'].get('authorization'), 'Bearer ' + DS_KEY, 'default key auth header')
+    eq(req['body'].get('model'), 'deepseek-chat', 'deepseek default model used')
+    not_contains(out, DS_KEY, 'deepseek key not in output')
+
+    # ask: OpenAI first and second turn keep history
+    d = os.path.join(api_root, 'oa')
+    rc, out = run(['ask', 'oa', 'hello one'])
+    check(rc == 0, 'ask oa 1 failed: %s' % out)
+    contains(out, 'openai reply: hello one', 'ask oa 1 reply printed')
+    not_contains(out, OPENAI_KEY, 'key not in ask oa output')
+    req = requests()[-1]
+    eq(req['path'], '/v1/chat/completions', 'ask oa path')
+    eq(req['headers'].get('authorization'), 'Bearer ' + OPENAI_KEY, 'ask oa auth header')
+    eq(req['body'].get('model'), 'gpt-4o-mini', 'ask oa default model')
+    eq(req['body'].get('max_tokens'), 1024, 'ask oa max_tokens')
+    msgs = req['body'].get('messages', [])
+    eq(msgs[0].get('role'), 'system', 'ask oa system message first')
+    check(bool(msgs[0].get('content')), 'ask oa system message non-empty')
+    eq(msgs[-1].get('role'), 'user', 'ask oa user message last')
+    eq(msgs[-1].get('content'), 'hello one', 'ask oa first user text')
+    hist_path = cfg_path('oa', 'history')
+    check(os.path.exists(hist_path), 'oa history exists')
+    eq(file_mode(hist_path), 0o600, 'oa history mode')
+    hist = read_json(hist_path)
+    check(isinstance(hist, list) and len(hist) == 2, 'oa history has first exchange')
+    eq(hist[0], {'role': 'user', 'content': 'hello one'}, 'oa history user entry')
+    eq(hist[1].get('role'), 'assistant', 'oa history assistant entry role')
+    contains(hist[1].get('content', ''), 'openai reply: hello one', 'oa history assistant reply')
+    not_contains(read_text(hist_path), OPENAI_KEY, 'key not in oa history')
+
+    rc, out = run(['ask', 'oa', 'hello two'])
+    check(rc == 0, 'ask oa 2 failed: %s' % out)
+    contains(out, 'openai reply: hello two', 'ask oa 2 reply printed')
+    not_contains(out, OPENAI_KEY, 'key not in ask oa 2 output')
+    req = requests()[-1]
+    msgs = req['body'].get('messages', [])
+    eq([m.get('role') for m in msgs], ['system', 'user', 'assistant', 'user'],
+       'oa second request includes earlier exchange')
+    eq(msgs[1].get('content'), 'hello one', 'oa earlier user message sent')
+    contains(msgs[2].get('content', ''), 'openai reply: hello one', 'oa earlier assistant sent')
+    eq(msgs[3].get('content'), 'hello two', 'oa newest user message sent')
+    hist = read_json(hist_path)
+    check(isinstance(hist, list) and len(hist) == 4, 'oa history grew to two exchanges')
+    not_contains(read_text(hist_path), OPENAI_KEY, 'key not in oa history after turn 2')
+
+    # ask: Anthropic first and second turn
+    d = os.path.join(api_root, 'an')
+    rc, out = run(['ask', 'an', 'anth one'])
+    check(rc == 0, 'ask an 1 failed: %s' % out)
+    contains(out, 'anthropic reply: anth one', 'ask an 1 reply printed')
+    not_contains(out, ANTH_KEY, 'anthropic key not in ask output')
+    req = requests()[-1]
+    eq(req['path'], '/v1/messages', 'ask an path')
+    eq(req['headers'].get('x-api-key'), ANTH_KEY, 'ask an x-api-key header')
+    contains(req['headers'].get('anthropic-version', ''), '2023', 'ask an version header')
+    check(not req['headers'].get('authorization'), 'ask an has no bearer header')
+    eq(req['body'].get('model'), 'claude-haiku-5-5', 'ask an default model')
+    eq(req['body'].get('max_tokens'), 1024, 'ask an max_tokens')
+    check(isinstance(req['body'].get('system'), str) and req['body'].get('system'),
+          'ask an system field present')
+    msgs = req['body'].get('messages', [])
+    eq([m.get('role') for m in msgs], ['user'], 'ask an first request messages')
+    eq(msgs[0].get('content'), 'anth one', 'ask an first user text')
+    hist_path = cfg_path('an', 'history')
+    check(os.path.exists(hist_path), 'an history exists')
+    eq(file_mode(hist_path), 0o600, 'an history mode')
+    hist = read_json(hist_path)
+    check(isinstance(hist, list) and len(hist) == 2, 'an history has first exchange')
+    eq(hist[0], {'role': 'user', 'content': 'anth one'}, 'an history user entry')
+    eq(hist[1], {'role': 'assistant', 'content': 'anthropic reply: anth one'},
+       'an history assistant joins text blocks')
+    not_contains(read_text(hist_path), ANTH_KEY, 'key not in an history')
+
+    rc, out = run(['ask', 'an', 'anth two'])
+    check(rc == 0, 'ask an 2 failed: %s' % out)
+    contains(out, 'anthropic reply: anth two', 'ask an 2 reply printed')
+    req = requests()[-1]
+    check(isinstance(req['body'].get('system'), str) and req['body'].get('system'),
+          'ask an 2 system field present')
+    msgs = req['body'].get('messages', [])
+    eq([m.get('role') for m in msgs], ['user', 'assistant', 'user'],
+       'an second request includes earlier exchange')
+    eq(msgs[0].get('content'), 'anth one', 'an earlier user message sent')
+    eq(msgs[1].get('content'), 'anthropic reply: anth one', 'an earlier assistant sent')
+    eq(msgs[2].get('content'), 'anth two', 'an newest user message sent')
+    hist = read_json(hist_path)
+    check(isinstance(hist, list) and len(hist) == 4, 'an history grew to two exchanges')
+
+    # ask: custom provider with copied env key, then stdin input
+    rc, out = run(['ask', 'cu', 'custom hi'])
+    check(rc == 0, 'ask cu failed: %s' % out)
+    contains(out, 'openai reply: custom hi', 'ask cu reply printed')
+    not_contains(out, CUSTOM_KEY, 'custom key not in ask output')
+    req = requests()[-1]
+    eq(req['path'], '/v1/chat/completions', 'ask cu path')
+    eq(req['headers'].get('authorization'), 'Bearer ' + CUSTOM_KEY, 'ask cu auth from env copy')
+    eq(req['body'].get('model'), 'custom-model', 'ask cu model override')
+    eq(req['body']['messages'][-1].get('content'), 'custom hi', 'ask cu user text')
+    hist_path = cfg_path('cu', 'history')
+    check(os.path.exists(hist_path), 'cu history exists')
+    eq(file_mode(hist_path), 0o600, 'cu history mode')
+    hist = read_json(hist_path)
+    check(isinstance(hist, list) and len(hist) == 2, 'cu history has first exchange')
+    not_contains(read_text(hist_path), CUSTOM_KEY, 'custom key not in cu history')
+    not_contains(read_text(cfg_path('cu', 'config')), CUSTOM_KEY, 'custom key not in cu config')
+
+    rc, out = run(['ask', 'cu'], input_text='custom stdin\n')
+    check(rc == 0, 'ask cu stdin failed: %s' % out)
+    contains(out, 'openai reply: custom stdin', 'ask stdin reply printed')
+    req = requests()[-1]
+    eq(req['body']['messages'][-1].get('content'), 'custom stdin', 'ask stdin user text')
+    hist = read_json(hist_path)
+    check(isinstance(hist, list) and len(hist) == 4, 'ask stdin saved to history')
+
+    # ask: history trimmed under small PINGPONG_API_HISTORY_MAX
+    trim_env = {'PINGPONG_API_HISTORY_MAX': '500'}
+    trim_hist = cfg_path('trim', 'history')
+    for i in range(1, 6):
+        msg = 'trim-%d %s' % (i, 'z' * 40)
+        rc, out = run(['ask', 'trim', msg], extra_env=trim_env)
+        check(rc == 0, 'trim ask %d failed: %s' % (i, out))
+        check(bool(out.strip()), 'trim ask %d printed reply' % i)
+        not_contains(out, TRIM_KEY, 'trim key not in ask %d output' % i)
+        size = os.path.getsize(trim_hist)
+        check(size <= 500, 'history size %d exceeds 500 after turn %d' % (size, i))
+        hist = read_json(trim_hist)
+        check(isinstance(hist, list) and len(hist) >= 2 and len(hist) % 2 == 0,
+              'trim history is a JSON array of pairs after turn %d' % i)
+        eq([m.get('role') for m in hist], ['user', 'assistant'] * (len(hist) // 2),
+           'trim history roles alternate after turn %d' % i)
+    hist = read_json(trim_hist)
+    contents = ' '.join(m.get('content', '') for m in hist)
+    not_contains(contents, 'trim-1 ', 'oldest exchange trimmed from history')
+    contains(contents, 'trim-5 ', 'newest exchange kept in history')
+    not_contains(read_text(trim_hist), TRIM_KEY, 'trim key not in trim history')
+    # a single overlong message is capped so the history stays under the limit
+    rc, out = run(['ask', 'trim', 'X' * 3000], extra_env=trim_env)
+    check(rc == 0, 'trim huge ask failed: %s' % out)
+    size = os.path.getsize(trim_hist)
+    check(size <= 500, 'history size %d exceeds 500 after huge message' % size)
+    hist = read_json(trim_hist)
+    for m in hist:
+        if m.get('role') == 'user':
+            check(m.get('content', '').count('X') <= 200, 'stored user message capped')
+    not_contains(read_text(trim_hist), TRIM_KEY, 'trim key not in history after huge message')
+
+    # stop calls pingpong kill NAME
+    rc, out = run(['stop', 'oa'])
+    check(rc == 0, 'stop oa failed: %s' % out)
+    contains(out, 'stop', 'stop output is a plain message')
+    contains(out, 'oa', 'stop output names agent')
+    not_contains(out, OPENAI_KEY, 'key not in stop output')
+    contains(stub_text(), '[kill] [oa]', 'stop calls pingpong kill oa')
+
+    # permissions on all per-agent files, and no key in config/history
+    for agent in ('oa', 'oad', 'ds', 'or', 'an', 'cu', 'trim'):
+        d = os.path.join(api_root, agent)
+        eq(file_mode(d), 0o700, '%s dir mode' % agent)
+        for fname in ('config', 'key', 'history'):
+            p = os.path.join(d, fname)
+            if os.path.exists(p):
+                eq(file_mode(p), 0o600, '%s %s mode' % (agent, fname))
+        for fname in ('config', 'history'):
+            p = os.path.join(d, fname)
+            if os.path.exists(p):
+                raw = read_text(p)
+                for label, key in (
+                    ('openai', OPENAI_KEY), ('anthropic', ANTH_KEY), ('deepseek', DS_KEY),
+                    ('openrouter', OR_KEY), ('custom', CUSTOM_KEY), ('trim', TRIM_KEY),
+                ):
+                    not_contains(raw, key, '%s key not in %s/%s' % (label, agent, fname))
+
+    # no key ever appeared in script output or the stub log
+    joined = '\n'.join(all_outputs)
+    st = stub_text()
+    for label, key in (
+        ('openai', OPENAI_KEY), ('anthropic', ANTH_KEY), ('deepseek', DS_KEY),
+        ('openrouter', OR_KEY), ('custom', CUSTOM_KEY), ('trim', TRIM_KEY),
+        ('world', WORLD_KEY),
+    ):
+        not_contains(joined, key, '%s key never in script output' % label)
+        not_contains(st, key, '%s key never in stub args' % label)
+
+    print('all tests passed (%d checks)' % checks)
+except AssertionError as e:
+    print('FAIL: %s' % e, file=sys.stderr)
+    sys.exit(1)
+finally:
+    if server is not None:
+        server.shutdown()
+        server.server_close()
+    if thread is not None:
+        thread.join(timeout=5)
+    shutil.rmtree(tmp, ignore_errors=True)
+PY

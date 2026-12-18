@@ -1,0 +1,42 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# pingpong-chat-api SYSTEM PROMPT: one reply from the Claude API (Sonnet 5.5), billed to the key in
+# ~/.config/pingpong/chat-api-key, not to the Claude Code subscription. Prints the reply's text; exit 1 on
+# any failure (the caller falls back). The last usage is written to ~/.cache/pingpong/chatbot/last-usage.
+# It may read a web page whose address is in the conversation (Anthropic's web fetch tool, run on their
+# side, at most 3 pages a reply). A reply that read a page can't tag anyone: a page is someone else's text,
+# and a tag in pingpong's chat is an order to an agent.
+set -u
+key_file=$HOME/.config/pingpong/chat-api-key
+[ -s "$key_file" ] || exit 1
+w=$(mktemp -d) || exit 1; trap 'rm -rf "$w"' EXIT
+# (the key goes to curl from a file in the private temp folder, not on its command line, where other users' ps would see it)
+umask 077; printf 'x-api-key: %s\n' "$(cat "$key_file")" > "$w/key" || exit 1
+python3 -c 'import json,sys; json.dump([{"role":"user","content":sys.argv[1]}],open(sys.argv[2],"w"))' "$2" "$w/messages" || exit 1
+for turn in 1 2 3 4; do
+  python3 -c 'import json,sys; print(json.dumps({"model":"claude-sonnet-5-5","max_tokens":6000,"fallbacks":"default","output_config":{"effort":"medium"},"system":sys.argv[1],"tools":[{"type":"web_fetch_20260209","name":"web_fetch","max_uses":3,"max_content_tokens":20000}],"messages":json.load(open(sys.argv[2]))}))' "$1" "$w/messages" > "$w/body" || exit 1
+  curl -s -m 180 https://api.anthropic.com/v1/messages \
+    -H "Content-Type: application/json" -H @"$w/key" \
+    -H "anthropic-version: 2026-10-21" -H "anthropic-beta: server-side-fallback-2026-07-01" \
+    --data-binary @"$w/body" > "$w/out" || exit 1
+  # 0: done (text printed); 3: the turn paused on the server's side, send it back to go on; 1: failed
+  python3 - "$w/out" "$w/messages" <<'PY'
+import json,sys,os,re
+d=json.load(open(sys.argv[1]))
+if d.get("type")=="error" or d.get("stop_reason")=="refusal":
+    sys.stderr.write((d.get("error") or {}).get("message") or "the model declined"); sys.exit(1)
+content=d.get("content",[])
+if d.get("stop_reason")=="pause_turn":
+    m=json.load(open(sys.argv[2])); m.append({"role":"assistant","content":content}); json.dump(m,open(sys.argv[2],"w")); sys.exit(3)
+text="".join(b.get("text","") for b in content if b.get("type")=="text").strip()
+read_a_page=any(b.get("type") in ("server_tool_use","web_fetch_tool_result") for b in content) or any(b.get("type")=="web_fetch_tool_result" for m in json.load(open(sys.argv[2])) if isinstance(m.get("content"),list) for b in m["content"])
+if read_a_page:
+    text=re.sub(r"@(?=[A-Za-z])","",text)   # no tags after reading someone else's text
+u=d.get("usage",{})
+open(os.path.expanduser("~/.cache/pingpong/chatbot/last-usage"),"w").write("%s in %s out %s stop %s%s\n"%(d.get("model"),u.get("input_tokens"),u.get("output_tokens"),d.get("stop_reason")," read-a-page" if read_a_page else ""))
+if not text: sys.exit(1)
+print(text)
+PY
+  r=$?; [ $r = 3 ] && continue; exit $r
+done
+exit 1

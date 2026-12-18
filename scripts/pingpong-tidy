@@ -1,0 +1,52 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# pingpong-tidy: clear a repository of the branches agents left behind, once they are merged.
+#   pingpong-tidy [REPO] [--base BRANCH]        list what would go and what stays, and why (nothing changes)
+#   pingpong-tidy [REPO] [--base BRANCH] --go   do it
+# A branch goes when all of it is in BRANCH (develop if there is one, else main or master); its worktree goes
+# with it. Kept: the base, main, master, the branch checked out; a worktree with uncommitted or untracked
+# files; a worktree some running program is in (an agent at work). Only git's safe forms are used
+# (worktree remove without --force, branch -d), so nothing unmerged or unsaved can go.
+set -u
+go= base= repo=.
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --go) go=1 ;;
+    --base) base=${2:?--base needs a branch}; shift ;;
+    -h|--help) sed -n 2,8p "$0"; exit 0 ;;
+    *) repo=$1 ;;
+  esac
+  shift
+done
+cd "$repo" 2>/dev/null && top=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "pingpong-tidy: $repo isn't a git repository" >&2; exit 2; }
+cd "$top" || exit 2
+if [ -z "$base" ]; then
+  for b in develop main master; do git show-ref -q --verify "refs/heads/$b" && { base=$b; break; }; done
+fi
+git show-ref -q --verify "refs/heads/$base" || { echo "pingpong-tidy: no branch '$base' here (--base BRANCH)" >&2; exit 2; }
+git worktree prune
+# every running program's folder, once: a worktree with one in it is in use
+cwds=$(for p in /proc/[0-9]*; do readlink "$p/cwd" 2>/dev/null; done | sort -u)
+here=$(git symbolic-ref -q --short HEAD)
+gone=0 kept=0
+for b in $(git for-each-ref --format='%(refname:short)' --merged "$base" refs/heads); do
+  case "$b" in "$base"|main|master|"$here") continue ;; esac
+  wt=$(git worktree list --porcelain | awk -v b="refs/heads/$b" '/^worktree /{w=substr($0,10)} $1=="branch" && $2==b {print w}')
+  why=
+  if [ -n "$wt" ]; then
+    if printf '%s\n' "$cwds" | grep -qxF -e "$wt" || printf '%s\n' "$cwds" | grep -qF -e "$wt/"; then why="a running program is in $wt"
+    elif [ -n "$(git -C "$wt" status --porcelain 2>/dev/null | head -1)" ]; then why="unsaved files in $wt"
+    fi
+  fi
+  if [ -n "$why" ]; then echo "  kept  $b: $why"; kept=$((kept + 1)); continue; fi
+  if [ -z "$go" ]; then echo "  would go  $b${wt:+  (and $wt)}"; gone=$((gone + 1)); continue; fi
+  if { [ -z "$wt" ] || git worktree remove "$wt" 2>/dev/null; } && git branch -q -d "$b" 2>/dev/null; then
+    echo "  gone  $b${wt:+  (and $wt)}"; gone=$((gone + 1))
+  else
+    echo "  kept  $b: git refused"; kept=$((kept + 1))
+  fi
+done
+left=$(git for-each-ref --format='%(refname:short)' --no-merged "$base" refs/heads | tr '\n' ' ')
+if [ -n "$go" ]; then echo "pingpong-tidy: $gone gone, $kept kept (base $base)"
+else echo "pingpong-tidy: $gone would go, $kept kept (base $base); --go does it"; fi
+[ -z "$left" ] || echo "not merged into $base, untouched: $left"

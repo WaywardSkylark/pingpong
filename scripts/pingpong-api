@@ -1,0 +1,694 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# pingpong-api: a pingpong --turns agent that answers each chat message with one API call.
+# It keeps the conversation in a per-agent history file and supports OpenAI-compatible
+# chat completions endpoints and the Anthropic messages API.
+#
+# Usage:
+#   pingpong-api start NAME [FOLDER] --provider openai|anthropic|deepseek|openrouter|custom
+#                  [--url URL] [--model MODEL] [--key-file FILE]
+#   pingpong-api ask NAME [TEXT]          (TEXT from stdin when omitted; run by pingpong turns)
+#   pingpong-api check --provider openai|anthropic|deepseek|openrouter|custom
+#                  [--url URL] [--model MODEL] [--key-file FILE]
+#   pingpong-api stop NAME
+#
+# Providers and default endpoints/models:
+#   openai      https://api.openai.com/v1/chat/completions        gpt-4o-mini
+#   deepseek    https://api.deepseek.com/v1/chat/completions      deepseek-chat
+#   openrouter  https://openrouter.ai/api/v1/chat/completions     openai/gpt-4o-mini
+#   anthropic   https://api.anthropic.com/v1/messages             claude-haiku-5-5
+#   custom      --url is required                                 default (override with --model)
+# --url accepts a base URL or a full endpoint; /chat/completions is appended for
+# OpenAI-compatible providers unless already present. --model overrides the default.
+#
+# Key resolution, in order:
+#   --key-file FILE
+#   PINGPONG_API_KEY
+#   provider key variable: OPENAI_API_KEY, ANTHROPIC_API_KEY, DEEPSEEK_API_KEY,
+#                          OPENROUTER_API_KEY (custom uses PINGPONG_API_KEY)
+#   ~/.config/pingpong/api-keys/PROVIDER
+# The key file must be non-empty and must not be world-readable. Keys are stored in
+# per-agent files under ~/.config/pingpong/api/NAME/ and are never printed.
+#
+# Environment variables:
+#   PINGPONG_API_KEY           API key fallback (and custom provider key)
+#   OPENAI_API_KEY             OpenAI provider key
+#   ANTHROPIC_API_KEY          Anthropic provider key
+#   DEEPSEEK_API_KEY           DeepSeek provider key
+#   OPENROUTER_API_KEY         OpenRouter provider key
+#   PINGPONG_API_HISTORY_MAX   maximum history file size in bytes (default 65536)
+#   PINGPONG_API_TIMEOUT       request timeout in seconds (default 60)
+#   XDG_CONFIG_HOME            config base directory (default ~/.config)
+set -u
+export PATH="$HOME/.local/bin:$PATH"
+
+CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+CONFIG_ROOT="$CONFIG_HOME/pingpong"
+API_ROOT="$CONFIG_ROOT/api"
+KEYS_ROOT="$CONFIG_ROOT/api-keys"
+ALT_KEYS_ROOT="$HOME/.config/pingpong/api-keys"
+DEFAULT_HISTORY_MAX=65536
+DEFAULT_TIMEOUT=60
+tmp=""
+
+cleanup_tmp() {
+  if [ -n "${tmp:-}" ] && [ -d "$tmp" ]; then
+    rm -rf -- "$tmp"
+  fi
+}
+trap cleanup_tmp EXIT
+
+usage() {
+  awk 'NR>2 && /^#/ {sub(/^# ?/,""); print; next} NR>2 {exit}' "$0"
+}
+
+die() {
+  printf '%s\n' "$*"
+  exit 1
+}
+
+valid_name() {
+  case "$1" in
+    ""|*/*|.|..) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+default_model() {
+  case "$1" in
+    openai) printf '%s' 'gpt-4o-mini' ;;
+    anthropic) printf '%s' 'claude-haiku-5-5' ;;
+    deepseek) printf '%s' 'deepseek-chat' ;;
+    openrouter) printf '%s' 'openai/gpt-4o-mini' ;;
+    custom) printf '%s' 'default' ;;
+    *) return 1 ;;
+  esac
+}
+
+normalize_url() { # provider url
+  local p=$1 u=${2:-}
+  if [ -z "$u" ]; then
+    case "$p" in
+      openai) u='https://api.openai.com/v1' ;;
+      deepseek) u='https://api.deepseek.com/v1' ;;
+      openrouter) u='https://openrouter.ai/api/v1' ;;
+      anthropic) u='https://api.anthropic.com/v1' ;;
+      *) return 1 ;;
+    esac
+  fi
+  while [ "${u%/}" != "$u" ]; do u=${u%/}; done
+  case "$p" in
+    anthropic)
+      case "$u" in
+        */messages) ;;
+        */v1) u="$u/messages" ;;
+        *) u="$u/v1/messages" ;;
+      esac
+      ;;
+    *)
+      case "$u" in
+        */chat/completions) ;;
+        *) u="$u/chat/completions" ;;
+      esac
+      ;;
+  esac
+  printf '%s' "$u"
+}
+
+validate_key_file() {
+  local f=$1
+  if [ ! -f "$f" ]; then
+    printf 'key file not found: %s\n' "$f"
+    return 1
+  fi
+  if [ ! -r "$f" ]; then
+    printf 'key file is not readable: %s\n' "$f"
+    return 1
+  fi
+  if python3 - "$f" <<'PY'
+import os, sys
+sys.exit(0 if (os.stat(sys.argv[1]).st_mode & 0o004) else 1)
+PY
+  then
+    printf 'refusing key file %s: it is world-readable (chmod 600)\n' "$f"
+    return 1
+  fi
+  if ! python3 - "$f" <<'PY'
+import sys
+try:
+    data = open(sys.argv[1], 'rb').read().strip()
+except Exception:
+    data = b''
+sys.exit(0 if data else 1)
+PY
+  then
+    printf 'key file is empty: %s\n' "$f"
+    return 1
+  fi
+  return 0
+}
+
+copy_key_file() { # src dest
+  python3 - "$1" "$2" <<'PY'
+import os, sys
+key = open(sys.argv[1], 'rb').read().strip()
+dest = sys.argv[2]
+fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, 'wb') as f:
+    f.write(key + b'\n')
+os.chmod(dest, 0o600)
+PY
+}
+
+write_key_env() { # env name, dest
+  python3 - "$1" "$2" <<'PY'
+import os, sys
+key = os.environ.get(sys.argv[1], '').strip().encode('utf-8')
+dest = sys.argv[2]
+fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, 'wb') as f:
+    f.write(key + b'\n')
+os.chmod(dest, 0o600)
+PY
+}
+
+resolve_key_to_file() { # provider key-file-option dest
+  local p=$1 opt=${2:-} dest=$3
+  local envname="" cand
+  if [ -n "$opt" ]; then
+    validate_key_file "$opt" || return 1
+    copy_key_file "$opt" "$dest"
+    return $?
+  fi
+  if [ -n "${PINGPONG_API_KEY:-}" ]; then
+    envname=PINGPONG_API_KEY
+  else
+    case "$p" in
+      openai) envname=OPENAI_API_KEY ;;
+      anthropic) envname=ANTHROPIC_API_KEY ;;
+      deepseek) envname=DEEPSEEK_API_KEY ;;
+      openrouter) envname=OPENROUTER_API_KEY ;;
+      custom) envname="" ;;
+    esac
+    if [ -n "$envname" ] && [ -z "${!envname:-}" ]; then
+      envname=""
+    fi
+  fi
+  if [ -n "$envname" ]; then
+    write_key_env "$envname" "$dest" || return 1
+    return 0
+  fi
+  for cand in "$KEYS_ROOT/$p" "$ALT_KEYS_ROOT/$p"; do
+    if [ -e "$cand" ]; then
+      validate_key_file "$cand" || return 1
+      copy_key_file "$cand" "$dest"
+      return $?
+    fi
+  done
+  printf 'no API key for %s: use --key-file FILE, PINGPONG_API_KEY or the provider key variable\n' "$p"
+  return 1
+}
+
+write_curl_config() { # provider keyfile endpoint dest
+  python3 - "$1" "$2" "$3" "$4" <<'PY'
+import os, sys
+provider, keyfile, endpoint, dest = sys.argv[1:5]
+key = open(keyfile, 'r', encoding='utf-8').read().strip()
+def esc(s):
+    return s.replace('\\', '\\\\').replace('"', '\\"').replace('\r', '').replace('\n', '\\n')
+lines = [
+    'url = "%s"' % esc(endpoint),
+    'header = "Content-Type: application/json"',
+]
+if provider == 'anthropic':
+    lines.append('header = "x-api-key: %s"' % esc(key))
+    lines.append('header = "anthropic-version: 2023-06-01"')
+else:
+    lines.append('header = "Authorization: Bearer %s"' % esc(key))
+fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, 'w', encoding='utf-8') as f:
+    f.write('\n'.join(lines) + '\n')
+os.chmod(dest, 0o600)
+PY
+}
+
+parse_response() { # response-file http-status provider reply-out error-out
+  python3 - "$1" "$2" "$3" "$4" "$5" <<'PY'
+import json, re, sys
+resp_path, status, provider, reply_path, err_path = sys.argv[1:6]
+raw = open(resp_path, 'rb').read()
+try:
+    status_i = int(status or 0)
+except Exception:
+    status_i = 0
+def fail(msg):
+    with open(err_path, 'w', encoding='utf-8') as f:
+        f.write(str(msg).strip().replace('\n', ' ')[:600] + '\n')
+    sys.exit(1)
+d = None
+if raw:
+    try:
+        d = json.loads(raw.decode('utf-8', 'replace'))
+    except Exception:
+        d = None
+if d is not None and not isinstance(d, dict):
+    d = None
+if status_i < 200 or status_i >= 300 or (isinstance(d, dict) and d.get('error')):
+    msg = None
+    if isinstance(d, dict):
+        e = d.get('error')
+        if isinstance(e, dict):
+            msg = e.get('message') or e.get('type') or e.get('code')
+        elif isinstance(e, str):
+            msg = e
+        if not msg:
+            msg = d.get('message')
+    if not msg:
+        body = raw.decode('utf-8', 'replace').strip()
+        msg = ('HTTP %s: %s' % (status_i, body[:300])) if body else ('HTTP %s' % status_i)
+    fail(msg)
+if d is None:
+    fail('invalid response from provider')
+if provider == 'anthropic':
+    content = d.get('content')
+    if isinstance(content, list):
+        text = ''.join(b.get('text', '') for b in content if isinstance(b, dict) and b.get('type') == 'text')
+    else:
+        text = ''
+    text = text.strip()
+else:
+    text = ''
+    try:
+        c = d['choices'][0]['message']['content']
+        if isinstance(c, list):
+            text = ''.join(b.get('text', '') for b in c if isinstance(b, dict)).strip()
+        elif isinstance(c, str):
+            text = c.strip()
+    except Exception:
+        text = ''
+if not text:
+    fail('no text in provider response')
+text = re.sub(r'@(?=[A-Za-z])', '', text)
+text = text[:4000]
+with open(reply_path, 'w', encoding='utf-8') as f:
+    f.write(text)
+PY
+}
+
+build_request() { # history provider model url system user maxhist out-file
+  python3 - "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8" <<'PY'
+import json, os, sys
+hist_path, provider, model, url, system, user, maxs, req_path = sys.argv[1:9]
+max_bytes = int(maxs)
+try:
+    data = json.load(open(hist_path, encoding='utf-8'))
+    if not isinstance(data, list):
+        data = []
+except Exception:
+    data = []
+history = []
+for m in data:
+    if isinstance(m, dict) and m.get('role') in ('user', 'assistant') and isinstance(m.get('content'), str):
+        history.append({'role': m['role'], 'content': m['content']})
+per_cap = max(1, (max_bytes - 64) // 4)
+def trunc(s, limit):
+    b = s.encode('utf-8')
+    if len(b) <= limit:
+        return s
+    if limit <= 0:
+        return ''
+    return b[:limit].decode('utf-8', 'ignore')
+user = trunc(user, per_cap)
+history.append({'role': 'user', 'content': user})
+if provider == 'anthropic':
+    body = {'model': model, 'max_tokens': 1024, 'system': system, 'messages': history}
+else:
+    body = {'model': model, 'max_tokens': 1024, 'messages': [{'role': 'system', 'content': system}] + history}
+fd = os.open(req_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, 'w', encoding='utf-8') as f:
+    json.dump(body, f, ensure_ascii=False)
+os.chmod(req_path, 0o600)
+PY
+}
+
+save_history() { # history user reply maxhist
+  python3 - "$1" "$2" "$3" "$4" <<'PY'
+import json, os, sys
+hist_path, user, reply, maxs = sys.argv[1:5]
+max_bytes = int(maxs)
+try:
+    data = json.load(open(hist_path, encoding='utf-8'))
+    if not isinstance(data, list):
+        data = []
+except Exception:
+    data = []
+def trunc(s, limit):
+    b = s.encode('utf-8')
+    if len(b) <= limit:
+        return s
+    if limit <= 0:
+        return ''
+    return b[:limit].decode('utf-8', 'ignore')
+per_cap = max(1, (max_bytes - 64) // 4)
+msgs = []
+for m in data:
+    if isinstance(m, dict) and m.get('role') in ('user', 'assistant') and isinstance(m.get('content'), str):
+        msgs.append({'role': m['role'], 'content': trunc(m['content'], per_cap)})
+msgs.append({'role': 'user', 'content': trunc(user, per_cap)})
+msgs.append({'role': 'assistant', 'content': trunc(reply, per_cap)})
+if len(msgs) % 2:
+    msgs = msgs[1:]
+def encode(ms):
+    return json.dumps(ms, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+while len(msgs) > 2 and len(encode(msgs)) > max_bytes:
+    msgs = msgs[2:]
+if len(encode(msgs)) > max_bytes:
+    lo, hi = 0, max((len(m['content'].encode('utf-8')) for m in msgs), default=0)
+    best = msgs
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        trial = [{'role': m['role'], 'content': trunc(m['content'], mid)} for m in msgs]
+        if len(encode(trial)) <= max_bytes:
+            best = trial
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    msgs = best
+if len(encode(msgs)) > max_bytes and max_bytes >= 2:
+    msgs = []
+encoded = encode(msgs)
+tmp_path = hist_path + '.tmp.%d' % os.getpid()
+fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, 'wb') as f:
+    f.write(encoded)
+os.chmod(tmp_path, 0o600)
+os.replace(tmp_path, hist_path)
+PY
+}
+
+do_start() {
+  local name="" folder="" folder_set=0 provider="" url="" model="" key_file=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --provider)
+        [ $# -ge 2 ] || die "--provider needs a value"
+        provider=$2; shift 2 ;;
+      --provider=*) provider=${1#*=}; shift ;;
+      --url)
+        [ $# -ge 2 ] || die "--url needs a value"
+        url=$2; shift 2 ;;
+      --url=*) url=${1#*=}; shift ;;
+      --model)
+        [ $# -ge 2 ] || die "--model needs a value"
+        model=$2; shift 2 ;;
+      --model=*) model=${1#*=}; shift ;;
+      --key-file)
+        [ $# -ge 2 ] || die "--key-file needs a value"
+        key_file=$2; shift 2 ;;
+      --key-file=*) key_file=${1#*=}; shift ;;
+      --*) die "unknown option: $1" ;;
+      *)
+        if [ -z "$name" ]; then
+          name=$1
+        elif [ "$folder_set" = 0 ]; then
+          folder=$1; folder_set=1
+        else
+          die "unexpected argument: $1"
+        fi
+        shift ;;
+    esac
+  done
+  [ -n "$name" ] || die "usage: pingpong-api start NAME [FOLDER] --provider ..."
+  valid_name "$name" || die "invalid agent name: $name"
+  [ "$folder_set" = 1 ] || folder=$HOME
+  [ -n "$provider" ] || provider=openai
+  case "$provider" in
+    openai|anthropic|deepseek|openrouter|custom) ;;
+    *) die "unknown provider: $provider" ;;
+  esac
+  if [ "$provider" = custom ] && [ -z "$url" ]; then
+    die "custom provider requires --url URL"
+  fi
+  local endpoint
+  endpoint=$(normalize_url "$provider" "$url") || die "custom provider requires --url URL"
+  [ -n "$model" ] || model=$(default_model "$provider") || die "unknown provider: $provider"
+  local dir="$API_ROOT/$name"
+  mkdir -p "$dir" || die "could not create config directory: $dir"
+  chmod 700 "$API_ROOT" 2>/dev/null || true
+  chmod 700 "$dir" || die "could not set permissions on $dir"
+  resolve_key_to_file "$provider" "$key_file" "$dir/key" || exit 1
+  python3 - "$dir/config" "$provider" "$model" "$endpoint" "$folder" <<'PY'
+import json, os, sys
+path, provider, model, url, folder = sys.argv[1:6]
+fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, 'w', encoding='utf-8') as f:
+    json.dump({'provider': provider, 'model': model, 'url': url, 'folder': folder}, f, ensure_ascii=False)
+    f.write('\n')
+os.chmod(path, 0o600)
+PY
+  [ $? -eq 0 ] || die "could not write config"
+  local self_dir self self_q turns out rc
+  self_dir=$(cd "$(dirname "$0")" && pwd) || die "could not locate script"
+  self="$self_dir/$(basename "$0")"
+  self_q=$(printf '%q' "$self")
+  turns="$self_q ask $(printf '%q' "$name")"
+  if ! command -v pingpong >/dev/null 2>&1; then
+    die "pingpong command not found"
+  fi
+  out=$(pingpong agent start "$name" "$folder" --turns "$turns" 2>&1)
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    printf 'could not start agent %s: %s\n' "$name" "$out"
+    exit 1
+  fi
+  printf 'started %s (%s %s)\n' "$name" "$provider" "$model"
+}
+
+do_ask() {
+  local name=${1:-}
+  [ -n "$name" ] || die "usage: pingpong-api ask NAME TEXT"
+  valid_name "$name" || die "invalid agent name: $name"
+  local text
+  if [ $# -ge 2 ]; then
+    text=$2
+  else
+    text=$(cat) || die "could not read message from stdin"
+  fi
+  local dir="$API_ROOT/$name"
+  [ -f "$dir/config" ] || die "no API agent config for $name: start it with pingpong-api start"
+  local provider="" model="" url=""
+  eval "$(python3 - "$dir/config" <<'PY'
+import json, shlex, sys
+try:
+    d = json.load(open(sys.argv[1], encoding='utf-8'))
+except Exception:
+    d = {}
+if not isinstance(d, dict):
+    d = {}
+for k in ('provider', 'model', 'url'):
+    print('%s=%s' % (k, shlex.quote(str(d.get(k, '') or ''))))
+PY
+)"
+  [ -n "$provider" ] || die "invalid config for $name"
+  [ -n "$model" ] || model=$(default_model "$provider") || die "invalid config for $name"
+  [ -n "$url" ] || die "invalid config for $name"
+  validate_key_file "$dir/key" || exit 1
+  local maxhist=${PINGPONG_API_HISTORY_MAX:-$DEFAULT_HISTORY_MAX}
+  case "$maxhist" in
+    ''|*[!0-9]*) die "PINGPONG_API_HISTORY_MAX must be a number" ;;
+  esac
+  [ "$maxhist" -ge 2 ] || maxhist=2
+  local timeout=${PINGPONG_API_TIMEOUT:-$DEFAULT_TIMEOUT}
+  case "$timeout" in
+    ''|*[!0-9]*) die "PINGPONG_API_TIMEOUT must be a number" ;;
+  esac
+  tmp=$(mktemp -d) || die "could not make a temporary directory"
+  local req="$tmp/request.json" out="$tmp/response" errfile="$tmp/curl.err"
+  local cfg="$tmp/curl.cfg" reply="$tmp/reply" errmsg="$tmp/errmsg"
+  local system="You are \"$name\", an assistant in the pingpong chat. Answer the newest message briefly in plain text, with no markdown."
+  build_request "$dir/history" "$provider" "$model" "$url" "$system" "$text" "$maxhist" "$req" \
+    || die "could not prepare request"
+  write_curl_config "$provider" "$dir/key" "$url" "$cfg" || die "could not prepare request"
+  local status rc
+  status=$(curl -sS -m "$timeout" -K "$cfg" -o "$out" -w '%{http_code}' --data-binary @"$req" 2>"$errfile")
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    python3 - "$errfile" <<'PY'
+import sys
+try:
+    e = open(sys.argv[1], encoding='utf-8', errors='replace').read().strip()
+except Exception:
+    e = ''
+msg = e.splitlines()[-1][:200] if e else 'could not reach the provider'
+print('request failed: ' + msg)
+PY
+    exit 1
+  fi
+  if ! parse_response "$out" "$status" "$provider" "$reply" "$errmsg"; then
+    if [ -s "$errmsg" ]; then
+      cat "$errmsg"
+    else
+      printf 'provider request failed\n'
+    fi
+    exit 1
+  fi
+  local reply_text
+  reply_text=$(cat "$reply")
+  save_history "$dir/history" "$text" "$reply_text" "$maxhist" \
+    || die "could not save history"
+  printf '%s\n' "$reply_text"
+}
+
+do_check() {
+  local provider="" url="" model="" key_file=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --provider)
+        [ $# -ge 2 ] || die "--provider needs a value"
+        provider=$2; shift 2 ;;
+      --provider=*) provider=${1#*=}; shift ;;
+      --url)
+        [ $# -ge 2 ] || die "--url needs a value"
+        url=$2; shift 2 ;;
+      --url=*) url=${1#*=}; shift ;;
+      --model)
+        [ $# -ge 2 ] || die "--model needs a value"
+        model=$2; shift 2 ;;
+      --model=*) model=${1#*=}; shift ;;
+      --key-file)
+        [ $# -ge 2 ] || die "--key-file needs a value"
+        key_file=$2; shift 2 ;;
+      --key-file=*) key_file=${1#*=}; shift ;;
+      --*) die "unknown option: $1" ;;
+      *) die "unexpected argument: $1" ;;
+    esac
+  done
+  [ -n "$provider" ] || provider=openai
+  case "$provider" in
+    openai|anthropic|deepseek|openrouter|custom) ;;
+    *) die "unknown provider: $provider" ;;
+  esac
+  if [ "$provider" = custom ] && [ -z "$url" ]; then
+    die "custom provider requires --url URL"
+  fi
+  local endpoint
+  endpoint=$(normalize_url "$provider" "$url") || die "custom provider requires --url URL"
+  [ -n "$model" ] || model=$(default_model "$provider") || die "unknown provider: $provider"
+  local timeout=${PINGPONG_API_TIMEOUT:-$DEFAULT_TIMEOUT}
+  case "$timeout" in
+    ''|*[!0-9]*) die "PINGPONG_API_TIMEOUT must be a number" ;;
+  esac
+  tmp=$(mktemp -d) || die "could not make a temporary directory"
+  local keyfile="$tmp/key" req="$tmp/request.json" out="$tmp/response"
+  local cfg="$tmp/curl.cfg" errfile="$tmp/curl.err"
+  resolve_key_to_file "$provider" "$key_file" "$keyfile" || exit 1
+  python3 - "$req" "$model" <<'PY'
+import json, os, sys
+path, model = sys.argv[1:3]
+body = {'model': model, 'max_tokens': 8, 'messages': [{'role': 'user', 'content': 'ping'}]}
+fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, 'w', encoding='utf-8') as f:
+    json.dump(body, f)
+os.chmod(path, 0o600)
+PY
+  [ $? -eq 0 ] || die "could not prepare request"
+  write_curl_config "$provider" "$keyfile" "$endpoint" "$cfg" || die "could not prepare request"
+  local status rc
+  status=$(curl -sS -m "$timeout" -K "$cfg" -o "$out" -w '%{http_code}' --data-binary @"$req" 2>"$errfile")
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    python3 - "$errfile" <<'PY'
+import sys
+try:
+    e = open(sys.argv[1], encoding='utf-8', errors='replace').read().strip()
+except Exception:
+    e = ''
+msg = e.splitlines()[-1][:200] if e else 'could not reach the provider'
+print('request failed: ' + msg)
+PY
+    exit 1
+  fi
+  if ! python3 - "$out" "$status" "$provider" <<'PY'
+import json, sys
+resp_path, status, provider = sys.argv[1:4]
+raw = open(resp_path, 'rb').read()
+try:
+    status_i = int(status or 0)
+except Exception:
+    status_i = 0
+def fail(msg):
+    print(str(msg).strip().replace('\n', ' ')[:600])
+    sys.exit(1)
+d = None
+if raw:
+    try:
+        d = json.loads(raw.decode('utf-8', 'replace'))
+    except Exception:
+        d = None
+if d is not None and not isinstance(d, dict):
+    d = None
+if status_i < 200 or status_i >= 300 or (isinstance(d, dict) and d.get('error')):
+    msg = None
+    if isinstance(d, dict):
+        e = d.get('error')
+        if isinstance(e, dict):
+            msg = e.get('message') or e.get('type') or e.get('code')
+        elif isinstance(e, str):
+            msg = e
+        if not msg:
+            msg = d.get('message')
+    if not msg:
+        body = raw.decode('utf-8', 'replace').strip()
+        msg = ('HTTP %s: %s' % (status_i, body[:300])) if body else ('HTTP %s' % status_i)
+    fail(msg)
+if d is None:
+    fail('invalid response from provider')
+if provider == 'anthropic':
+    content = d.get('content')
+    if not isinstance(content, list):
+        fail('invalid response from provider')
+    text = ''.join(b.get('text', '') for b in content if isinstance(b, dict) and b.get('type') == 'text').strip()
+else:
+    try:
+        c = d['choices'][0]['message']['content']
+        if isinstance(c, list):
+            text = ''.join(b.get('text', '') for b in c if isinstance(b, dict)).strip()
+        else:
+            text = str(c or '').strip()
+    except Exception:
+        fail('invalid response from provider')
+if not text:
+    fail('no text in provider response')
+print('ok')
+PY
+  then
+    exit 1
+  fi
+}
+
+do_stop() {
+  local name=${1:-}
+  [ -n "$name" ] || die "usage: pingpong-api stop NAME"
+  if ! command -v pingpong >/dev/null 2>&1; then
+    printf 'pingpong command not found\n'
+    exit 1
+  fi
+  local out rc
+  out=$(pingpong kill "$name" 2>&1)
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    printf 'could not stop agent %s: %s\n' "$name" "$out"
+    exit 1
+  fi
+  printf 'stopped %s\n' "$name"
+}
+
+cmd=${1:-}
+case "$cmd" in
+  start) shift; do_start "$@" ;;
+  ask) shift; do_ask "$@" ;;
+  check) shift; do_check "$@" ;;
+  stop) shift; do_stop "$@" ;;
+  ''|-h|--help|help) usage; exit 0 ;;
+  *) usage; exit 1 ;;
+esac
