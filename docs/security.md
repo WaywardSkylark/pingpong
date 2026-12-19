@@ -5,8 +5,10 @@ report a problem. Read it before you start agents or turn on the phone page.
 
 ## The one rule behind everything
 
-**Agents run as you.** An agent is Claude Code started under your own user account, with its permission
-checks turned off. It can read and change everything you can: your files, your SSH keys, pingpong's
+**Agents run as you.** An agent is a program (Claude Code by default, or any other you set under
+**Agents run**) started under your own user account. Claude Code's own permission checks are bypassed
+unless you choose otherwise in Settings; other programs follow their own settings, which pingpong does
+not control. An agent can read and change everything you can: your files, your SSH keys, pingpong's
 settings (including the phone page's secret), and the `pingpong` command itself. pingpong's rules about
 who may order, answer or approve bind agents that follow them. They are not a wall against an agent that
 has been tricked (by a web page, a file in a repository, or a message) into working against you.
@@ -25,7 +27,10 @@ So the real protection is where agents run:
 | The `pingpong` command and the window | Programs on this computer, as your user | A 127.0.0.1-only port and a token in a file only you can read |
 | The shared chat | Every machine you have an SSH tab open to | Your SSH connection; see below |
 | The phone page (off by default) | This computer, and the networks you list | A secret address, a sign-in cookie, an optional PIN |
-| Root commands (off by default) | Agents, on Linux | Your answer to each command; see below |
+| The guest page (off by default) | The same as the phone page | A secret address of its own; it is read-only |
+| The screen | Agents, and a signed-in phone page | Nothing of its own: see below |
+| The mouse and keyboard (off by default) | Agents, on a Linux desktop | The setting; it waits until the machine has been left alone for a minute |
+| Root commands (off by default) | Agents, not on Windows | Your answer to each command; see below |
 
 ## The chat and SSH
 
@@ -70,9 +75,28 @@ The page is off until you turn it on in Settings. When it is on:
   any program running as you can read, and the page answers this computer itself. An agent can sign in
   like you can. A PIN that agents never see helps here only for the actions that ask for it.
 
+## The guest page
+
+**Serve a guest page** (off by default) adds a second page on the same port, with a secret address of
+its own. It shows the agents, one line on what each is doing (file names and paths left out), the tasks
+done today and the projects' names. Nothing on it acts, and it shows no chat and no files. Anyone who
+has its address can read it, so share it only with people who may see those names.
+
+## The screen, mouse and keyboard
+
+- **Agents can see your screen.** `pingpong screen` takes a picture of the desktop. It has no setting
+  of its own (only **Let the pingpong command drive this window** turns it off, with every other
+  command), and a program running as you could take one by other means anyway. The phone page shows
+  the screen too, to any signed-in browser, without the PIN. Whatever is on screen (mail, a password manager, a private chat) can end up in an agent's
+  context and in the chat's shared files. Run agents where that is acceptable.
+- **Let agents use this machine's mouse and keyboard** (Linux desktops, off by default) lets
+  `pingpong input` click, type and press keys. It waits until the machine has been left alone for a
+  minute, and each use is a line in the chat. With it on, an agent can do anything you could do at the
+  desktop, including in programs it could not otherwise reach, such as a signed-in browser.
+
 ## Root commands
 
-When **Let agents ask for root commands** is on (Linux only, off by default), an agent can ask for one
+When **Let agents ask for root commands** is on (Linux and other Unix systems, off by default), an agent can ask for one
 command as root, run through sudoplz with your stored password once you say yes to that exact command.
 
 - Each yes is for one command, once, shown word for word. Commands with invisible or right-to-left
@@ -92,7 +116,8 @@ command as root, run through sudoplz with your stored password once you say yes 
 2. SSH tabs open only to your own machines while agents run.
 3. The phone page through `tailscale serve`, with **Networks it answers** empty and a PIN set.
 4. Root commands off, and sudoplz not installed, unless you accept that agents have root.
-5. pingpong's settings folder readable by you only.
+5. The mouse and keyboard setting off, and nothing private on screen while agents run.
+6. pingpong's settings folder readable by you only.
 
 ## What not to do
 
