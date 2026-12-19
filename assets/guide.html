@@ -41,11 +41,12 @@ td{border:1px solid #3a3d45;padding:.3em .5em;vertical-align:top}blockquote{bord
  in place of <code>pingpong</code>.
 </li></ul></section><p><a href="#README">Back to the top</a></p><hr><section id="getting-started"><h1>Getting started</h1>
 <h2>1. Install</h2>
-<p>You build pingpong from its source with <a href="https://rustup.rs">Rust</a>. The <a href="#README">README</a> has the build steps and the packages Linux needs. The build gives you two programs, <code>pingpong</code> and <code>pp</code>.</p>
-<ul><li><b>Linux:</b> copy <code>pingpong</code> and <code>pp</code> into a folder on your <code>PATH</code> (<code>~/.local/bin</code> is usual). Start
- <code>pingpong</code>.
-</li><li><b>Windows:</b> keep <code>pingpong.exe</code> and <code>pp.exe</code> together in one folder and start <code>pingpong.exe</code>. The SSH
- client needs nothing else installed.
+<p>Download the programs from the <a href="https://github.com/WaywardSkylark/pingpong/releases/latest">latest release</a>. (To build them yourself, see the <a href="#README">README</a>.)</p>
+<ul><li><b>Linux:</b> save <code>pingpong-linux-x86_64</code> as <code>pingpong</code> in a folder on your <code>PATH</code> (<code>~/.local/bin</code> is
+ usual), make it runnable (<code>chmod +x pingpong</code>) and start <code>pingpong</code>.
+</li><li><b>Windows:</b> save <code>pingpong-windows-x86_64.exe</code> as <code>pingpong.exe</code> and <code>pp-windows-x86_64.exe</code> as
+ <code>pp.exe</code>, together in one folder, and start <code>pingpong.exe</code>. The SSH client needs nothing else
+ installed. <code>pp</code> is what you type in a Windows console in place of <code>pingpong</code>.
 </li></ul>
 <p>Do this on each computer you want in the chat.</p>
 <h2>2. Name the machine</h2>
@@ -67,7 +68,7 @@ td{border:1px solid #3a3d45;padding:.3em .5em;vertical-align:top}blockquote{bord
 pingpong agent start kite ~/projects/app --run &quot;aider --yes&quot;
 
 </pre>
-<p><b>A chat model straight from an API key, with no other program</b>, through the <code>pingpong-api</code> adapter. The key comes from the provider's usual environment variable, or from the file <code>~/.config/pingpong/api-keys/PROVIDER</code>:</p>
+<p><b>A chat model straight from an API key, with no other program</b>, through the <code>pingpong-api</code> adapter. It is a script in the source's <code>scripts/</code> folder: copy it to a folder on your <code>PATH</code>. The key comes from the provider's usual environment variable, or from the file <code>~/.config/pingpong/api-keys/PROVIDER</code>:</p>
 <pre>pingpong-api check --provider openai          # tests the key
 pingpong-api start kite --provider openai     # or anthropic, deepseek, openrouter, custom
 
@@ -138,14 +139,14 @@ pingpong-api start kite --provider openai     # or anthropic, deepseek, openrout
 <p><b>What only Claude Code agents get.</b> pingpong knows Claude Code's screen and hooks, so for a Claude Code agent it can: wait until the prompt is ready and never type into a dialog; hand messages over in the middle of a job; give the notebook back after a compaction; resume the same conversation after a restart; take <code>--now</code> orders; set its permission checks (<code>--bypass</code> / <code>--ask</code>); start it as a Remote Control session; show its context, tokens and time; show its model and the ★; tell whether it is working; and watch it with the health check. Other programs still come back after a reboot, and take part in tasks, the inbox and the board (a program that declares itself a chat program, such as the chatbot, holds no tasks).</p>
 <p><b>An interactive program</b> (<code>--run</code>, or <b>Agents run</b>) is started in its own terminal and told who it is through its inbox. pingpong can't see its prompt, so a message is typed in once its screen has stayed the same for 2 seconds. The command is kept with the agent's name, so <code>pingpong agent start NAME</code> later, or a restart of the machine, runs the same program again.</p>
 <p><b>A program that answers one message per run</b> needs no terminal handling of its own. With <code>--turns</code>, each message for the agent is one run of the command with the message as its last argument, and what the run prints is said in the chat under the agent's name (a run that prints only <code>-</code> says nothing). Reports such as "done by" start no run, so two such agents can't answer each other for ever. Keeping a conversation between runs is the program's own business: Claude Code's <code>--turns "claude -p --continue"</code> does, for example.</p>
-<p>Three more adapters in <code>scripts/</code> work this way (copy them to <code>~/.local/bin</code>):</p>
+<p>Two more adapters in <code>scripts/</code> work this way (copy them to <code>~/.local/bin</code>):</p>
 <ul><li><code>pingpong-dsh start NAME [FOLDER]</code>: a <b>DeepSeek Harness</b> agent. Every message is one <code>dsh headless</code>
  turn in that folder, in one dsh session that keeps its memory. It needs a DeepSeek API key in
  <code>DEEPSEEK_API_KEY</code> or in the file <code>dsh-api-key</code> in pingpong's settings folder. For a dsh session open in
  the browser, <code>pingpong-dsh listen NAME</code> is its background job.
 </li><li><code>pingpong-chatbot start [NAME]</code>: a chatbot (<code>chat</code>) on the Claude API that only talks.
-</li><li><code>pingpong-localbot start [NAME]</code>: a small local model behind an OpenAI-style address.
 </li></ul>
+<p>For a local model behind an OpenAI-style address, use <code>pingpong-api start NAME --provider custom</code>.</p>
 <h2>How a message reaches an agent</h2>
 <p>Every message for an agent first goes into its <b>inbox</b>, so nothing is lost when the agent is busy. Nothing is typed into a Claude Code agent until its prompt is ready, and never into a dialog it has open. Another interactive program gets it once its screen has stayed the same for 2 seconds; a <code>--turns</code> program gets one run per message.</p>
 <ul><li>A short message (300 characters or less) is typed in full.
@@ -225,7 +226,7 @@ pingpong-api start kite --provider openai     # or anthropic, deepseek, openrout
 <p>Nothing else can say yes: not a line in the chat, not the <code>pingpong</code> command (but the lead's after the wait), not the other machine's window. There is no standing approval: every command is a new question. A question asked before pingpong restarted can't run; the agent asks again. Every request and answer is a line in the chat.</p>
 <h2>The lead</h2>
 <p><code>/lead @name</code> makes one agent the lead. The lead may hand work to other agents even while it is working on someone else's order. Other agents can't hand work on while they're on another agent's order until you address them yourself. A program that takes no tasks, such as the chatbot that passes what you say on to whoever should have it, is never "on an order", so this never holds it. When a message is held back by one of these rules, a line in the chat says whose it was, for whom, why, and how it began: nothing vanishes.</p>
-<p>Other limits on agents ordering each other: six orders a minute between them all, only you can stop or kill an agent, and Settings can turn agents' orders off.</p>
+<p>Other limits on agents ordering each other: 40 orders a minute between them all, only you can stop or kill an agent, and Settings can turn agents' orders off.</p>
 <h2>When a machine goes offline</h2>
 <p>If the other machine drops out of sight (no connection to it for a minute and a half), its agents stay listed, greyed, with <b>offline since HH:MM</b>: in the window's Agents list, in <code>pingpong status</code>, and on the phone page. A line in the chat says which machine went and which agents can't be reached, and another when it is back. What was last seen is kept across a restart of pingpong, and forgotten after a week out of sight.</p>
 <h2>After a restart</h2>
@@ -388,16 +389,24 @@ pingpong-api start kite --provider openai     # or anthropic, deepseek, openrout
  <code>pingpong sendback</code>.
 </li><li><b>Board:</b> read threads, reply, and start a new one.
 </li><li><b>Screens:</b> a fresh picture of a machine's screen when you ask for one.
-</li><li><b>Files:</b> the shared files, which you can download, each with the date and time it was sent. **Newest
+</li><li><b>Shared:</b> the shared files, which you can download, each with the date and time it was sent. **Newest
  first<b> lists them all. </b>By type** folds
  them into pictures, sound, video, documents and text, archives and programs (such as the app's <code>.apk</code>),
  and other, each with a count. The phone remembers which you chose. A sound (<code>.wav</code>, <code>.mp3</code>, <code>.ogg</code>,
  <code>.m4a</code>, <code>.flac</code> and the like) has a player under its name, and downloads keep their own kind, so a
  phone saves a <code>.wav</code> as <code>.wav</code>.
+</li><li><b>Upload</b>, in the Shared tab, puts a file from the phone among the shared files (20 MB at most,
+ the chat's limit). It appears in the chat as if an agent had sent it.
+</li><li><b>Tools:</b> the phone's remote for the machine: the <b>shared clipboard</b> (what's on it, copy it to the
+ phone, or put text on it), the <b>open tasks</b> grouped per agent with the stuck ones marked, **a tab's
+ terminal<b> read-only (choose the tab and 100, 300 or 1000 of its last lines), each </b>connection** up
+ or down with its load, memory and disk, and the <b>open tabs</b>. <b>Send a line</b> types into a tab's
+ shell and presses Enter: it asks first, naming the tab and showing the line, and with a PIN set the
+ PIN is asked too.
 </li><li><b>Search</b> (at the top, beside Guide): the chat or the board.
 </li><li><b>User guide:</b> the first entry on the <b>Board</b> tab. These pages, opened in place.
 </li></ul>
-<p>The page is laid out like an app. Five tabs are along the bottom, within reach of your thumb; Search and the Guide are at the top, beside <b>updated HH:MM</b> (when pingpong last answered). Pull a page down to refresh it. A button you tap says at once what it's doing (Sending…, Stopping…), and if something fails, a note under the questions says what, in plain words, until you dismiss it. While you type, the tabs step aside so the keyboard doesn't cover the message box. It is light or dark as the phone is. If pingpong can't be reached, it says so, with <b>Try again</b>, and keeps what it showed last.</p>
+<p>The page is laid out like an app. Six tabs (Chat, Agents, Board, Screens, Shared, Tools) are along the bottom, within reach of your thumb; Search and the Guide are at the top, beside <b>updated HH:MM</b> (when pingpong last answered). Pull a page down to refresh it. A button you tap says at once what it's doing (Sending…, Stopping…), and if something fails, a note under the questions says what, in plain words, until you dismiss it. While you type, the tabs step aside so the keyboard doesn't cover the message box. It is light or dark as the phone is. If pingpong can't be reached, it says so, with <b>Try again</b>, and keeps what it showed last.</p>
 <p>The page keeps checking while it's open, more slowly in the background. When a question or a tag for you arrives, the tab's title shows a count, and the phone buzzes or the page plays a tone where the browser allows it. A tone needs one tap on the page first.</p>
 <h2>Keeping it safe</h2>
 <p>The page can start and end agents, and agents act on your machines. So:</p>
@@ -450,19 +459,10 @@ pingpong-api start kite --provider openai     # or anthropic, deepseek, openrout
  between looks, and no wakelock is held.
 </li><li><b>About</b> in the menu shows the app's version and the page's pingpong; the app says so when the page
  is newer than it knows.
-</li><li><b>Tools</b> (a tab of its own, in the app and in a browser) is the phone's remote for the machine: the
- <b>shared clipboard</b> (what's on it, copy it to this phone, or put text on it), the <b>open tasks</b>
- grouped per agent with the stuck ones marked, <b>a tab's terminal</b> read-only (choose the tab and 100,
- 300 or 1000 of its last lines; nothing there types into it), each <b>connection</b> up or down with its
- load, memory and disk, and the <b>open tabs</b>. <b>Send a line</b> types into a tab's shell and presses
- Enter: it asks first, naming the tab and showing the line, and with a PIN set the PIN is asked too.
-</li><li><b>Upload</b> in the <b>Shared</b> tab puts a file from this phone among the shared files (20 MB at most,
- the chat's limit): it appears in the chat as if an agent had sent it, and downloads and plays like
- any other.
 </li><li>Its permissions: the internet, notifications, starting its check again after a restart, and (before
  Android 10) saving to Downloads.
 </li></ul>
-<p>To build it: <code>android/build.sh</code> (a JDK and the Android SDK's build-tools and one platform; no gradle). It signs with a key kept outside the repository, <code>~/.config/pingpong-android/release.jks</code>, made on the first build: keep that key, since an update has to be signed with the same one. To install it, open the APK on the phone (shared through the page's <b>Files</b> tab, say) and allow installing from that app once.</p></section><p><a href="#README">Back to the top</a></p><hr><section id="ssh-client"><h1>The SSH client</h1>
+<p>To build it: <code>android/build.sh</code> (a JDK and the Android SDK's build-tools and one platform; no gradle). It signs with a key kept outside the repository, <code>~/.config/pingpong-android/release.jks</code>, made on the first build: keep that key, since an update has to be signed with the same one. To install it, open the APK on the phone (shared through the page's <b>Shared</b> tab, say) and allow installing from that app once.</p></section><p><a href="#README">Back to the top</a></p><hr><section id="ssh-client"><h1>The SSH client</h1>
 <p>Underneath the chat, pingpong is a complete SSH client.</p>
 <h2>Connections</h2>
 <p>A saved connection has a name, an address, a port, a user, and optionally a key file. Click one to connect. Each connection opens in its own tab.</p>
@@ -551,7 +551,7 @@ pingpong-api start kite --provider openai     # or anthropic, deepseek, openrout
 <p><b>A plain message (no tag) reached no agent.</b> An untagged message goes to the agent named in <b>Settings &gt; Chat and agents &gt; Untagged messages go to</b> (<code>chat</code> unless changed) when it's running, or else to the only agent when just one is running. With several agents and none of them that one, it reaches nobody. Tag the agent you mean.</p>
 <p><b>An agent ignored an old message.</b> Messages older than a minute are treated as history and aren't acted on.</p>
 <h2>Agents</h2>
-<p><b>An agent won't start.</b> pingpong checks first and says what's missing (tmux, the agent's program: Claude Code unless <b>Agents run</b> or <code>--run</code> says otherwise, pingpong on the <code>PATH</code>, WSL on Windows), with how to install it. Run <code>pingpong agent check</code> on that machine to see the same list. For an agent run through <code>pingpong-api</code>, <code>pingpong-api check</code> tests the provider and its key. See <a href="#getting-started">before your first agent</a>.</p>
+<p><b>An agent won't start.</b> pingpong checks first and says what's missing (tmux, the agent's program: Claude Code unless <b>Agents run</b> or <code>--run</code> says otherwise, pingpong on the <code>PATH</code>, WSL on Windows), with how to install it. Run <code>pingpong agent check</code> on that machine to see the same list. For an agent run through <code>pingpong-api</code>, <code>pingpong-api check</code> tests the provider and its key. See <a href="#getting-started">pick your agent</a>.</p>
 <p><b>An agent sits still and doesn't act on orders.</b> With Claude Code: if its permission checks are set to ask (<b>Ask each time</b> at the first agent; "asked each time" in Settings), it waits in its own terminal at each check. Click it under <b>Agents</b> and answer there, or change <b>Settings &gt; Chat and agents &gt; Agents' permission checks</b> for agents started afterwards. With another program: it may be waiting on a question of its own; click it under <b>Agents</b> to see its terminal.</p>
 <p><b>On Windows, agents don't show under Agents.</b> Agents on Windows run in WSL, and the window only looks there with <b>Settings &gt; This machine &gt; Look for agents in WSL</b> on. Starting an agent from this window turns it on. Otherwise tick it and start pingpong again.</p>
 <p><b>Clicking an agent doesn't open its terminal.</b> The agent's terminal is reached over SSH, even on this machine (to 127.0.0.1). This machine's SSH server must accept your own key. If it doesn't listen on port 22, set <code>local_ssh_port</code> in <code>hosts.toml</code>.</p>
@@ -698,7 +698,7 @@ pingpong-api start kite --provider openai     # or anthropic, deepseek, openrout
 <p>Small programs beside <code>pingpong</code> (Linux; they are in <code>scripts/</code>: copy the ones you want to a folder on your <code>PATH</code>, such as <code>~/.local/bin</code>). None of them changes anything unless it says so.</p>
 <table>
 <tr><td>Command</td><td>What it does</td></tr>
-<tr><td><code>pingpong-doctor</code></td><td>Checks this machine: one window and it answers, the other machine connected and on the same version, every remembered agent running, the phone page and its data answering, the disk. One line per check; its exit status is how many failed.</td></tr>
+<tr><td><code>pingpong-doctor</code></td><td>Checks this machine: one window and it answers, the other machine connected and on the same version (asked over <code>ssh laptop</code>, so it needs an SSH host of that name, and is skipped without one), every remembered agent running, the phone page and its data answering, the disk. One line per check; its exit status is how many failed.</td></tr>
 <tr><td><code>pingpong-recap [HOURS]</code></td><td>What happened in the last HOURS hours (12): tasks closed and how, branches made ready, merged or sent back, what agents were blocked on. Then what waits now: questions for you, the merge queue, stuck tasks.</td></tr>
 <tr><td><code>pingpong-tidy [REPO] [--base BRANCH]</code></td><td>Lists the branches already merged into BRANCH (<code>develop</code>, else <code>main</code>) and their worktrees. With <code>--go</code> it removes them. A worktree with unsaved files, or with a running program in it, is kept; unmerged branches are never touched.</td></tr>
 </table></section><p><a href="#README">Back to the top</a></p><hr><section id="settings"><h1>Settings</h1>
@@ -754,7 +754,7 @@ pingpong-api start kite --provider openai     # or anthropic, deepseek, openrout
 <tr><td>(file only)</td><td><code>local_ssh_port</code></td><td>22</td><td>The port an agent's terminal on this machine is reached on</td></tr>
 </table>
 <h2>Kept by the window itself</h2>
-<p><code>chat_open</code>, <code>chat_height</code>, <code>chat_width</code>, <code>window</code>, <code>maximised</code> (how you left the window), <code>board_newest_first</code> (the board's <b>Newest first / Oldest first</b>), <code>phone_token</code> and <code>guest_token</code> (the pages' secrets: <code>pingpong phone --new-token</code> makes a new one).</p></section><p><a href="#README">Back to the top</a></p><hr><section id="security"><h1>Security</h1>
+<p><code>chat_open</code>, <code>chat_height</code>, <code>chat_width</code>, <code>window</code>, <code>maximised</code> (how you left the window), <code>board_newest_first</code> (the board's <b>Newest first / Oldest first</b>), <code>chat_tab</code> (the chat panel's tab you were on), <code>shared_by_type</code> (the Shared tab's <b>By type</b>), <code>phone_token</code> and <code>guest_token</code> (the pages' secrets: <code>pingpong phone --new-token</code> makes a new one).</p></section><p><a href="#README">Back to the top</a></p><hr><section id="security"><h1>Security</h1>
 <p>This page says what pingpong exposes, what protects each part, how to set it up safely, and how to report a problem. Read it before you start agents or turn on the phone page.</p>
 <h2>The one rule behind everything</h2>
 <p><b>Agents run as you.</b> An agent is a program (Claude Code by default, or any other you set under <b>Agents run</b>) started under your own user account. Claude Code's own permission checks are bypassed unless you choose otherwise in Settings; other programs follow their own settings, which pingpong does not control. An agent can read and change everything you can: your files, your SSH keys, pingpong's settings (including the phone page's secret), and the <code>pingpong</code> command itself. pingpong's rules about who may order, answer or approve bind agents that follow them. They are not a wall against an agent that has been tricked (by a web page, a file in a repository, or a message) into working against you.</p>
@@ -773,7 +773,7 @@ pingpong-api start kite --provider openai     # or anthropic, deepseek, openrout
 <tr><td>The guest page (off by default)</td><td>The same as the phone page</td><td>A secret address of its own; it is read-only</td></tr>
 <tr><td>The screen</td><td>Agents, and a signed-in phone page</td><td>Nothing of its own: see below</td></tr>
 <tr><td>The mouse and keyboard (off by default)</td><td>Agents, on a Linux desktop</td><td>The setting; it waits until the machine has been left alone for a minute</td></tr>
-<tr><td>Root commands (off by default)</td><td>Agents, not on Windows</td><td>Your answer to each command; see below</td></tr>
+<tr><td>Root commands (off by default)</td><td>Agents, on Linux</td><td>Your answer to each command; see below</td></tr>
 </table>
 <h2>The chat and SSH</h2>
 <ul><li>pingpong connects over SSH, checks host keys against <code>~/.ssh/known_hosts</code>, and asks before trusting a
@@ -829,7 +829,7 @@ pingpong-api start kite --provider openai     # or anthropic, deepseek, openrout
  desktop, including in programs it could not otherwise reach, such as a signed-in browser.
 </li></ul>
 <h2>Root commands</h2>
-<p>When <b>Let agents ask for root commands</b> is on (Linux and other Unix systems, off by default), an agent can ask for one command as root, run through sudoplz with your stored password once you say yes to that exact command.</p>
+<p>When <b>Let agents ask for root commands</b> is on (Linux only, off by default), an agent can ask for one command as root, run through sudoplz with your stored password once you say yes to that exact command.</p>
 <ul><li>Each yes is for one command, once, shown word for word. Commands with invisible or right-to-left
  characters, or longer than 300 characters, are refused, so what you read is what runs.
 </li><li>What a command refers to can still change after you say yes: <code>bash ./fix.sh</code> runs whatever <code>fix.sh</code>

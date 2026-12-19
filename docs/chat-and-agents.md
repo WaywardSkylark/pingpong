@@ -83,14 +83,15 @@ as "done by" start no run, so two such agents can't answer each other for ever. 
 between runs is the program's own business: Claude Code's `--turns "claude -p --continue"` does, for
 example.
 
-Three more adapters in `scripts/` work this way (copy them to `~/.local/bin`):
+Two more adapters in `scripts/` work this way (copy them to `~/.local/bin`):
 
 - `pingpong-dsh start NAME [FOLDER]`: a **DeepSeek Harness** agent. Every message is one `dsh headless`
   turn in that folder, in one dsh session that keeps its memory. It needs a DeepSeek API key in
   `DEEPSEEK_API_KEY` or in the file `dsh-api-key` in pingpong's settings folder. For a dsh session open in
   the browser, `pingpong-dsh listen NAME` is its background job.
 - `pingpong-chatbot start [NAME]`: a chatbot (`chat`) on the Claude API that only talks.
-- `pingpong-localbot start [NAME]`: a small local model behind an OpenAI-style address.
+
+For a local model behind an OpenAI-style address, use `pingpong-api start NAME --provider custom`.
 
 ## How a message reaches an agent
 
@@ -283,7 +284,7 @@ whoever should have it, is never "on an order", so this never holds it. When a m
 one of these rules, a line in the chat says whose it was, for whom, why, and how it began: nothing
 vanishes.
 
-Other limits on agents ordering each other: six orders a minute between them all, only you can stop or kill
+Other limits on agents ordering each other: 40 orders a minute between them all, only you can stop or kill
 an agent, and Settings can turn agents' orders off.
 
 ## When a machine goes offline

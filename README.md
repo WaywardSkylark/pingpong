@@ -73,12 +73,13 @@ The user guide is in [docs/](docs/README.md):
 
 ## Install
 
-Build it (below), then put the two programs where your shell finds them:
+Download the programs from the [latest release](https://github.com/WaywardSkylark/pingpong/releases/latest), or build them (below).
 
-- **Linux:** copy `target/release/pingpong` and `target/release/pp` into a folder on your `PATH`
-  (`~/.local/bin` is usual). Start `pingpong`.
-- **Windows:** keep `pingpong.exe` and `pp.exe` together in one folder and start `pingpong.exe`. Nothing else
-  needs installing for the SSH client.
+- **Linux:** save `pingpong-linux-x86_64` as `pingpong` in a folder on your `PATH` (`~/.local/bin` is
+  usual), make it runnable (`chmod +x pingpong`) and start `pingpong`.
+- **Windows:** save `pingpong-windows-x86_64.exe` as `pingpong.exe` and `pp-windows-x86_64.exe` as
+  `pp.exe`, together in one folder, and start `pingpong.exe`. `pp` is the `pingpong` command for a
+  Windows console. Nothing else needs installing for the SSH client.
 
 Do the same on each computer you want in the chat, give each a name in Settings (**Chat and agents > This
 machine's name in the chat**), and save a connection from one to the other. The chat follows the connection.
@@ -108,7 +109,8 @@ There are three ways to run an agent:
 - **A program that answers one message per run:** `pingpong agent start NAME [DIR] --turns "COMMAND"`.
   Each message is one run of the command, and what it prints is said in the chat.
 
-The `pingpong-api` adapter runs a chat model straight from an API key:
+The `pingpong-api` adapter (in `scripts/`; copy it to a folder on your `PATH`) runs a chat model
+straight from an API key:
 `pingpong-api start NAME --provider openai|anthropic|deepseek|openrouter|custom` (the key comes from the
 provider's usual environment variable or `~/.config/pingpong/api-keys/PROVIDER`; `pingpong-api check`
 tests it). See [Getting started](docs/getting-started.md).
@@ -166,7 +168,7 @@ updated, each agent is sent what changed, once, through its inbox.
 You need [Rust](https://rustup.rs).
 
 ```sh
-cargo build --release        # the program is target/release/pingpong (pingpong.exe on Windows)
+cargo build --release        # the programs are target/release/pingpong and pp (.exe on Windows)
 ```
 
 **Arch:** `sudo pacman -S --needed rust libxkbcommon mesa xdg-desktop-portal`, plus a portal for
@@ -176,11 +178,13 @@ opens the "choose a file" windows.
 **Windows from Linux:**
 
 ```sh
-rustup target add x86_64-pc-windows-gnu      # and install mingw-w64-gcc
-cargo build --release --target x86_64-pc-windows-gnu
+rustup target add x86_64-pc-windows-gnullvm
+cargo build --release --target x86_64-pc-windows-gnullvm
 ```
 
-The exe needs nothing installed beside it.
+This needs the [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) toolchain, with its
+`x86_64-w64-mingw32-clang` set as the target's linker in `~/.cargo/config.toml`. The exe needs nothing
+installed beside it. The released Windows programs are built on Windows itself.
 
 **Trying a build first: the staging window.** `PINGPONG_STAGING=1 target/debug/pingpong` opens a second
 pingpong that can't be mistaken for the real one: its title and a magenta bar across the top say STAGING,
@@ -247,6 +251,8 @@ agents' inboxes in `inbox`, and remembered agents in `agents`.
 - `src/terminal.rs`: the terminal. [vt100] keeps the screen; this draws it and turns keys into bytes.
 - `src/app.rs`: the window, with [egui]. Its state sits behind a lock and is looked after a few
   times a second whether or not the window is drawn (reconnecting, logs, the command).
+- `src/chat.rs`: the chat, tasks, the board, agents and their inboxes.
+- `src/phone.rs`: the phone page and the guest page.
 - `src/config.rs`: the saved connections, the settings and the colour themes.
 - `src/control.rs`: the `pingpong` command, and the window's side of it.
 - `src/instructions.rs`: what agents are told when they start.

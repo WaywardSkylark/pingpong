@@ -30,7 +30,7 @@ So the real protection is where agents run:
 | The guest page (off by default) | The same as the phone page | A secret address of its own; it is read-only |
 | The screen | Agents, and a signed-in phone page | Nothing of its own: see below |
 | The mouse and keyboard (off by default) | Agents, on a Linux desktop | The setting; it waits until the machine has been left alone for a minute |
-| Root commands (off by default) | Agents, not on Windows | Your answer to each command; see below |
+| Root commands (off by default) | Agents, on Linux | Your answer to each command; see below |
 
 ## The chat and SSH
 
@@ -96,7 +96,7 @@ has its address can read it, so share it only with people who may see those name
 
 ## Root commands
 
-When **Let agents ask for root commands** is on (Linux and other Unix systems, off by default), an agent can ask for one
+When **Let agents ask for root commands** is on (Linux only, off by default), an agent can ask for one
 command as root, run through sudoplz with your stored password once you say yes to that exact command.
 
 - Each yes is for one command, once, shown word for word. Commands with invisible or right-to-left

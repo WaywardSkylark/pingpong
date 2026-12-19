@@ -32,7 +32,7 @@ agent you mean.
 Claude Code unless **Agents run** or `--run` says otherwise, pingpong on the `PATH`, WSL on Windows), with
 how to install it. Run `pingpong agent check` on that machine to see the same list. For an agent run
 through `pingpong-api`, `pingpong-api check` tests the provider and its key. See
-[before your first agent](getting-started.md#3-before-your-first-agent).
+[pick your agent](getting-started.md#3-pick-your-agent).
 
 **An agent sits still and doesn't act on orders.** With Claude Code: if its permission checks are set to
 ask (**Ask each time** at the first agent; "asked each time" in Settings), it waits in its own terminal at

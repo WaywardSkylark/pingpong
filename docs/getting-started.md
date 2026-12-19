@@ -2,14 +2,14 @@
 
 ## 1. Install
 
-You build pingpong from its source with [Rust](https://rustup.rs). The
-[README](../README.md#build) has the build steps and the packages Linux needs. The build gives you two
-programs, `pingpong` and `pp`.
+Download the programs from the [latest release](https://github.com/WaywardSkylark/pingpong/releases/latest). (To build them yourself, see the
+[README](../README.md#build).)
 
-- **Linux:** copy `pingpong` and `pp` into a folder on your `PATH` (`~/.local/bin` is usual). Start
-  `pingpong`.
-- **Windows:** keep `pingpong.exe` and `pp.exe` together in one folder and start `pingpong.exe`. The SSH
-  client needs nothing else installed.
+- **Linux:** save `pingpong-linux-x86_64` as `pingpong` in a folder on your `PATH` (`~/.local/bin` is
+  usual), make it runnable (`chmod +x pingpong`) and start `pingpong`.
+- **Windows:** save `pingpong-windows-x86_64.exe` as `pingpong.exe` and `pp-windows-x86_64.exe` as
+  `pp.exe`, together in one folder, and start `pingpong.exe`. The SSH client needs nothing else
+  installed. `pp` is what you type in a Windows console in place of `pingpong`.
 
 Do this on each computer you want in the chat.
 
@@ -41,8 +41,8 @@ it with its command:
     export OPENAI_API_KEY=...          # or whatever the program reads
     pingpong agent start kite ~/projects/app --run "aider --yes"
 
-**A chat model straight from an API key, with no other program**, through the `pingpong-api` adapter. The
-key comes from the provider's usual environment variable, or from the file
+**A chat model straight from an API key, with no other program**, through the `pingpong-api` adapter. It is a
+script in the source's `scripts/` folder: copy it to a folder on your `PATH`. The key comes from the provider's usual environment variable, or from the file
 `~/.config/pingpong/api-keys/PROVIDER`:
 
     pingpong-api check --provider openai          # tests the key

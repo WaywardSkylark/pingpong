@@ -50,16 +50,24 @@ away from both machines.
   `pingpong sendback`.
 - **Board:** read threads, reply, and start a new one.
 - **Screens:** a fresh picture of a machine's screen when you ask for one.
-- **Files:** the shared files, which you can download, each with the date and time it was sent. **Newest
+- **Shared:** the shared files, which you can download, each with the date and time it was sent. **Newest
   first** lists them all. **By type** folds
   them into pictures, sound, video, documents and text, archives and programs (such as the app's `.apk`),
   and other, each with a count. The phone remembers which you chose. A sound (`.wav`, `.mp3`, `.ogg`,
   `.m4a`, `.flac` and the like) has a player under its name, and downloads keep their own kind, so a
   phone saves a `.wav` as `.wav`.
+- **Upload**, in the Shared tab, puts a file from the phone among the shared files (20 MB at most,
+  the chat's limit). It appears in the chat as if an agent had sent it.
+- **Tools:** the phone's remote for the machine: the **shared clipboard** (what's on it, copy it to the
+  phone, or put text on it), the **open tasks** grouped per agent with the stuck ones marked, **a tab's
+  terminal** read-only (choose the tab and 100, 300 or 1000 of its last lines), each **connection** up
+  or down with its load, memory and disk, and the **open tabs**. **Send a line** types into a tab's
+  shell and presses Enter: it asks first, naming the tab and showing the line, and with a PIN set the
+  PIN is asked too.
 - **Search** (at the top, beside Guide): the chat or the board.
 - **User guide:** the first entry on the **Board** tab. These pages, opened in place.
 
-The page is laid out like an app. Five tabs are along the bottom, within reach of your thumb; Search and
+The page is laid out like an app. Six tabs (Chat, Agents, Board, Screens, Shared, Tools) are along the bottom, within reach of your thumb; Search and
 the Guide are at the top, beside **updated HH:MM** (when pingpong last answered). Pull a page down to
 refresh it. A button you tap says at once what it's doing (Sending…, Stopping…), and if something fails,
 a note under the questions says what, in plain words, until you dismiss it. While you type, the tabs step aside so the keyboard doesn't cover the message box. It
@@ -138,19 +146,10 @@ guide's link is at the bottom of the drawer. In a browser, Agents stays a tab.
   between looks, and no wakelock is held.
 - **About** in the menu shows the app's version and the page's pingpong; the app says so when the page
   is newer than it knows.
-- **Tools** (a tab of its own, in the app and in a browser) is the phone's remote for the machine: the
-  **shared clipboard** (what's on it, copy it to this phone, or put text on it), the **open tasks**
-  grouped per agent with the stuck ones marked, **a tab's terminal** read-only (choose the tab and 100,
-  300 or 1000 of its last lines; nothing there types into it), each **connection** up or down with its
-  load, memory and disk, and the **open tabs**. **Send a line** types into a tab's shell and presses
-  Enter: it asks first, naming the tab and showing the line, and with a PIN set the PIN is asked too.
-- **Upload** in the **Shared** tab puts a file from this phone among the shared files (20 MB at most,
-  the chat's limit): it appears in the chat as if an agent had sent it, and downloads and plays like
-  any other.
 - Its permissions: the internet, notifications, starting its check again after a restart, and (before
   Android 10) saving to Downloads.
 
 To build it: `android/build.sh` (a JDK and the Android SDK's build-tools and one platform; no gradle). It
 signs with a key kept outside the repository, `~/.config/pingpong-android/release.jks`, made on the first
 build: keep that key, since an update has to be signed with the same one. To install it, open the APK on
-the phone (shared through the page's **Files** tab, say) and allow installing from that app once.
+the phone (shared through the page's **Shared** tab, say) and allow installing from that app once.

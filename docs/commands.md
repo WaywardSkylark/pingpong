@@ -132,6 +132,6 @@ changes anything unless it says so.
 
 | Command | What it does |
 |---|---|
-| `pingpong-doctor` | Checks this machine: one window and it answers, the other machine connected and on the same version, every remembered agent running, the phone page and its data answering, the disk. One line per check; its exit status is how many failed. |
+| `pingpong-doctor` | Checks this machine: one window and it answers, the other machine connected and on the same version (asked over `ssh laptop`, so it needs an SSH host of that name, and is skipped without one), every remembered agent running, the phone page and its data answering, the disk. One line per check; its exit status is how many failed. |
 | `pingpong-recap [HOURS]` | What happened in the last HOURS hours (12): tasks closed and how, branches made ready, merged or sent back, what agents were blocked on. Then what waits now: questions for you, the merge queue, stuck tasks. |
 | `pingpong-tidy [REPO] [--base BRANCH]` | Lists the branches already merged into BRANCH (`develop`, else `main`) and their worktrees. With `--go` it removes them. A worktree with unsaved files, or with a running program in it, is kept; unmerged branches are never touched. |

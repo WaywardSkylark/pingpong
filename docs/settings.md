@@ -63,5 +63,6 @@ always in view.
 ## Kept by the window itself
 
 `chat_open`, `chat_height`, `chat_width`, `window`, `maximised` (how you left the window),
-`board_newest_first` (the board's **Newest first / Oldest first**), `phone_token` and `guest_token` (the
+`board_newest_first` (the board's **Newest first / Oldest first**), `chat_tab` (the chat panel's tab you
+were on), `shared_by_type` (the Shared tab's **By type**), `phone_token` and `guest_token` (the
 pages' secrets: `pingpong phone --new-token` makes a new one).
