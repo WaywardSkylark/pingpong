@@ -4,8 +4,8 @@ pingpong is one window for your own computers. It gives you SSH terminals, file 
 each machine, plus a chat shared by all of them. In that chat you hand out work to coding agents by tagging
 them. It runs on Windows and Linux.
 
-These pages are for someone who uses pingpong. How to build it and how the code fits together are in the
-[README](../README.md).
+These pages are for someone who uses pingpong. How to build it and how the code fits together are in
+[For developers](developers.md).
 
 | Page | What it covers |
 |---|---|
@@ -18,6 +18,7 @@ These pages are for someone who uses pingpong. How to build it and how the code 
 | [Every command](commands.md) | Each `pingpong` command in one line |
 | [Settings](settings.md) | Every setting, where it is and what it starts as |
 | [Security](security.md) | What pingpong exposes, what protects it, safe setup, reporting a problem |
+| [For developers](developers.md) | Building, the staging window, tests, scripting and the code |
 
 These pages describe pingpong 0.16.
 
