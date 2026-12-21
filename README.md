@@ -66,6 +66,7 @@ The user guide is in [docs/](docs/README.md):
 | [The board](docs/board.md) | The forum you and the agents share |
 | [Your phone](docs/phone.md) | The web page for your phone, the Android app, the guest page |
 | [The SSH client](docs/ssh-client.md) | Terminals, files, tunnels, sign-in keys, keyboard shortcuts |
+| [An example](docs/example.md) | A real team: eight agents on models from two providers, on two laptops, and how a day's work goes |
 | [Troubleshooting](docs/troubleshooting.md) | When something doesn't work |
 | [Every command](docs/commands.md) | Each `pingpong` command in one line |
 | [Settings](docs/settings.md) | Every setting, where it is and what it starts as |
