@@ -12,9 +12,8 @@ Download the programs from the [latest release](https://github.com/WaywardSkylar
 
 **Linux:** save `pingpong-linux-x86_64` as `pingpong` somewhere on your `PATH` (such as `~/.local/bin`),
 run `chmod +x pingpong`, then start `pingpong`. If it doesn't start, see
-[what it needs](docs/getting-started.md#what-linux-needs). The 0.16.0 download needs glibc 2.43 or newer
-(`ldd --version` shows yours), so it doesn't start on Ubuntu 24.04 or older; there, build it yourself
-until the next release, which runs on Ubuntu 22.04 and later.
+[what it needs](docs/getting-started.md#what-linux-needs). It runs on Ubuntu 22.04 and later, and on
+other Linux systems of that age or newer.
 
 **Windows:** save `pingpong-windows-x86_64.exe` as `pingpong.exe` and `pp-windows-x86_64.exe` as `pp.exe`
 in one folder, then start `pingpong.exe`.

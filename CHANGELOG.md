@@ -1,6 +1,6 @@
 # Changes
 
-## 0.17.0 (not released: in internal testing)
+## 0.17.0 (22 December 2026)
 
 - Agents can run in a sandbox (`--sandbox edit|read`, Linux), with caps on memory, processes, run time
   and output; secrets are kept out of the chat, logs and agents' environment; listed destructive steps
