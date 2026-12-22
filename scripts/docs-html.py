@@ -3,7 +3,7 @@
 """Turn docs/*.md into one phone-sized HTML page: scripts/docs-html.py OUT.html
 shortcut: handles only the Markdown the docs use (headings, lists, tables, quotes, indented code); use a real converter if they outgrow it."""
 import os,re,html,sys
-order=['README','getting-started','chat-and-agents','board','phone','ssh-client','troubleshooting','commands','settings','security']
+order=['README','getting-started','chat-and-agents','agents-any-program','board','phone','ssh-client','troubleshooting','commands','settings','security']
 def inline(s):
     s=html.escape(s,quote=False)
     s=re.sub(r'`([^`]+)`',r'<code>\1</code>',s)
@@ -29,7 +29,10 @@ def conv(t):
             flush()
             if mode[0]!='table': close(); mode[0]='table'; out.append('<table>')
             if not re.match(r'\|[\s|:-]+$',l):
-                out.append('<tr>'+''.join(f'<td>{inline(c.strip())}</td>' for c in l.strip().strip('|').split('|'))+'</tr>')
+                cells=[c.strip().replace('\\|','|') for c in re.split(r'(?<!\\)\|',l.strip()[1:-1])]
+                if out[-1]=='<table>': cols=len(cells)
+                assert len(cells)==cols,f'{len(cells)} cells, not {cols}: {l}'
+                out.append('<tr>'+''.join(f'<td>{inline(c)}</td>' for c in cells)+'</tr>')
             continue
         if l.startswith('>'):
             flush()

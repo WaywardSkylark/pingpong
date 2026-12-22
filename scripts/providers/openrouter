@@ -1,0 +1,5 @@
+# OpenRouter. What each line means: pingpong-api help
+url=https://openrouter.ai/api/v1
+model=openai/gpt-4o-mini
+key=OPENROUTER_API_KEY
+format=openai

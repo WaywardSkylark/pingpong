@@ -1,0 +1,8 @@
+# OpenAI. What each line means: pingpong-api help
+url=https://api.openai.com/v1
+model=gpt-6-luna
+key=OPENAI_API_KEY
+format=openai
+# (its thinking models refuse max_tokens, and what they think counts too: OpenAI advises 25,000 for both.
+# How much to think isn't set here: each model takes other values)
+body={"max_tokens": null, "max_completion_tokens": 25000}

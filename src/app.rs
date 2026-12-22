@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! The window: saved connections on the left, a tab for each open one, and in each tab the
 //! terminal with a file panel beside it.
+use crate::adapter::{self, Adapter, Listen};
 use crate::config::{self, CUSTOM_THEME, Config, Forward, ForwardKind, Host, SavedCommand, Settings, THEMES};
 use crate::chat;
 use crate::clip;
 use crate::control;
 use crate::plain::Plain;
 use crate::running;
+use crate::schedule;
 use crate::shot;
 use crate::ssh::{self, Answer, Cmd, Conn, Entry, Event};
 use crate::sshconfig;
@@ -670,6 +672,19 @@ fn from_elsewhere(l: &chat::Line, here: &str) -> bool {
     here.is_empty() || (!l.id.starts_with(&format!("{here}-")) && l.from != format!("you@{here}"))
 }
 
+/// What a tab knows of the log of the pingpong at the other end.
+enum FarLog {
+    /// Nothing yet: the first swap only asks.
+    Unknown,
+    /// An older pingpong: lines are swapped by their index.
+    Index,
+    /// Its id, how far it has ours, and how far its lines have come here (the model keeps that on disk
+    /// once they're in the chat: some may still wait for a file).
+    Known { log: String, has: u64, got: u64 },
+    /// The same, met for the first time: the lines it has (see chat::Chat::meet).
+    Met { log: String, list: String },
+}
+
 /// What an answer from the server (`Event::Reply`) is for.
 enum Waiting {
     Stats,
@@ -682,8 +697,9 @@ enum Waiting {
     HelperTask,
     /// "Deploy agent": the pingpong there was asked to start one; with its name.
     Deploy(String),
-    /// The chat's lines were swapped with the pingpong there; with how many of ours went.
-    Chat(usize),
+    /// The chat's lines were swapped with the pingpong there; with how many of ours went, and those
+    /// that went ahead of their turn.
+    Chat(usize, Vec<String>),
     /// A shared file was carried there, or fetched from there; with its stored name.
     FilePut(String),
     FileGet(String),
@@ -884,8 +900,12 @@ struct Tab {
     want_far_agent: bool,
     /// The chat, swapped with the pingpong on the other end: how many of our lines it has, how many
     /// of its lines we have, when that was last done, and lines that came (for the model to take).
+    /// (With an older pingpong there. One that numbers its lines says so in its first answer: chat_far.)
     chat_sent: usize,
     chat_got: usize,
+    chat_far: FarLog,
+    /// Lines of ours that needn't be sent there: it has them, or they're old talk (see chat::Chat::meet).
+    chat_skip: HashSet<String>,
     chat_at: Option<Instant>,
     chat_in: Vec<chat::Line>,
     /// The machine at the other end, by its name in the chat, and the agents running there.
@@ -1026,6 +1046,15 @@ thread_local! {
     static FRAME_TIMES: std::cell::RefCell<(Option<Instant>, Vec<f32>)> = const { std::cell::RefCell::new((None, Vec::new())) };
 }
 
+/// How a chat line comes to be acted on: just come in; an order whose task to wait on is done; or an
+/// order that waited its turn and has a slot now.
+#[derive(Clone, Copy, PartialEq)]
+enum Go {
+    New,
+    Freed,
+    Slot,
+}
+
 /// Whether a saved connection's machine answers, as last checked.
 #[derive(Clone, Copy, PartialEq)]
 enum Reach {
@@ -1042,6 +1071,9 @@ pub struct Model {
     /// Whether each saved connection's address answers on its port (by "address:port"), and when
     /// that was last asked.
     reach: HashMap<String, Reach>,
+    /// Agents whose model was switched, or what the chat is told instead (from threads: it can take minutes).
+    model_tx: std::sync::mpsc::Sender<(String, Result<String, String>)>,
+    model_rx: std::sync::mpsc::Receiver<(String, Result<String, String>)>,
     reach_tx: std::sync::mpsc::Sender<(String, bool)>,
     reach_rx: std::sync::mpsc::Receiver<(String, bool)>,
     reach_at: Option<Instant>,
@@ -1067,7 +1099,12 @@ pub struct Model {
     /// only in this window (an ask from before a restart can't run: the agent asks again); the asks
     /// already acted on; and what came of each run (agent, ask id, the command as shown, the result).
     root_pending: HashMap<String, Vec<String>>,
+    /// Whose yes a rule wants for one of those (by the ask's id); none: as Settings have it.
+    root_who: HashMap<String, crate::rules::Who>,
     root_ran: HashSet<String>,
+    /// Agents' steps waiting for the person's yes (approve.rs), by their ask's id; answered only by
+    /// this window's own click or the phone page. None: a last run's asks haven't been closed yet.
+    steps: Option<HashMap<String, crate::approve::Step>>,
     root_done: (std::sync::mpsc::Sender<(String, String, String, Result<(i32, String, bool), String>)>, std::sync::mpsc::Receiver<(String, String, String, Result<(i32, String, bool), String>)>),
     /// The terminal's font and colours, made from the settings.
     style: Style,
@@ -1104,6 +1141,13 @@ pub struct Model {
     board_shown: bool,
     /// The chat panel shows the Shared view (the shared files) in place of the chat.
     shared_shown: bool,
+    /// The chat panel shows how the work went (see stats) in place of the chat: for which period, by what.
+    stats_shown: bool,
+    stats_of: (u64, crate::stats::By),
+    /// What it shows, as last worked out: when, from how many lines and which read of the costs (again
+    /// after a minute, ten seconds when there are new lines, or at once for new costs).
+    stats_seen: Option<(Instant, usize, u64, crate::stats::Stats)>,
+    costs: crate::stats::Costs,
     /// The Shared view folds its files by type (else: one list, newest first).
     shared_by_type: bool,
     /// The shared files as last read from the folder, and when (read again every two seconds).
@@ -1142,7 +1186,7 @@ pub struct Model {
     asks_dismissed: HashSet<String>,
     /// The agents running on this machine, as a background thread finds them.
     agents: Vec<String>,
-    agents_rx: std::sync::mpsc::Receiver<(Vec<String>, Vec<String>, Vec<String>, Vec<String>)>,
+    agents_rx: std::sync::mpsc::Receiver<AgentsSeen>,
     /// "Start an agent" was pressed (the chat's strip, the empty window, or Deploy agent > On this machine).
     want_start_agent: bool,
     /// pingpong input acted on this machine within LOCK_SECONDS: clicks and keys are dropped.
@@ -1157,10 +1201,14 @@ pub struct Model {
     /// Which of this machine's agents are in the middle of something; and the same as the machines
     /// connected here last said of theirs.
     busy: Vec<String>,
-    /// This machine's agents waiting at a dialog, the ones that aren't Claude Code (not watched), and
-    /// when the health check last looked.
+    /// Agents here given an order a moment ago (see schedule.rs), and when the queue was last looked at.
+    starting: schedule::Starting,
+    scheduled: Instant,
+    /// This machine's agents waiting at a dialog, and the kind of each.
     at_dialog: Vec<String>,
-    not_claude: Vec<String>,
+    kinds: HashMap<String, &'static dyn Adapter>,
+    /// The model each Claude Code agent last answered with, as its transcript had it when last looked at.
+    models: HashMap<String, String>,
     /// Names taking part through `pingpong listen` (a session pingpong didn't start: no tmux session),
     /// and when each last asked: while one asks now and then, it counts as an agent here, and what's
     /// for it waits in its inbox.
@@ -1171,10 +1219,18 @@ pub struct Model {
     open_seen: Option<(Instant, usize, Vec<chat::OpenTask>)>,
     /// What the chat panel works out from the conversation (see Derived).
     derived: Arc<Derived>,
-    /// The watcher's own last report of the tmux agents and those without a Claude Code prompt
-    /// (agents and not_claude are these plus the listeners).
-    tmux_agents: (Vec<String>, Vec<String>),
+    /// The watcher's own last report of the tmux agents and their kinds (agents and kinds are these
+    /// plus the listeners).
+    tmux_agents: Vec<(String, &'static dyn Adapter)>,
+    /// When the health check last looked.
     health_checked: Instant,
+    /// The agents with a task that aren't running anywhere this window can see, each since when (see
+    /// chat::free_tasks); when that was last looked at, and when what's old was last expired.
+    gone: HashMap<String, u64>,
+    gone_checked: Instant,
+    expiry_checked: Instant,
+    /// When this window started.
+    up_since: Instant,
     callers_busy: HashMap<String, Vec<String>>,
     /// This machine's Claude Code agents' figures (context, tokens out, time worked: see usage), and
     /// the same as the machines that call here last said of theirs.
@@ -1402,7 +1458,10 @@ const NO_TAB: u64 = u64::MAX;
 /// What starting an agent here does, said where it's offered.
 const START_AGENT_HOVER: &str = "Start an agent (Claude Code, or the program set in Settings) on this computer, in your home folder, which you give work to from the chat (@name). The first time, you're asked how its permission checks go. It needs tmux and the agent's program here (and WSL on Windows): what's missing is named.";
 
-fn watch_agents(ctx: egui::Context, look: bool) -> std::sync::mpsc::Receiver<(Vec<String>, Vec<String>, Vec<String>, Vec<String>)> {
+/// What the watcher reports: chat::agents_and_busy.
+type AgentsSeen = (Vec<String>, Vec<String>, Vec<String>, Vec<(String, &'static dyn Adapter)>);
+
+fn watch_agents(ctx: egui::Context, look: bool, said: std::sync::mpsc::Sender<(String, Result<String, String>)>) -> std::sync::mpsc::Receiver<AgentsSeen> {
     let (tx, rx) = std::sync::mpsc::channel();
     if look {
         // a window that's covered or minimised isn't asked to draw, and its timers stop with it:
@@ -1421,9 +1480,8 @@ fn watch_agents(ctx: egui::Context, look: bool) -> std::sync::mpsc::Receiver<(Ve
             let (boot, seen) = (chat::boot_id(), config::path().with_file_name("agents-boot"));
             let acts = chat::may_act_for_agents(config::staging(), chat::chat_isolated().is_some(), chat::duplicate_window());
             if acts && !boot.is_empty() && std::fs::read_to_string(&seen).unwrap_or_default().trim() != boot {
-                let running = chat::agents();
-                for agent in chat::remembered().into_iter().filter(|a| !running.contains(&a.name)) {
-                    let _ = chat::start(&agent.name, &agent.dir);
+                for (name, why) in chat::bring_back() {
+                    let _ = said.send((name, Err(why)));
                 }
                 let _ = std::fs::write(&seen, &boot);
             }
@@ -1437,11 +1495,19 @@ fn watch_agents(ctx: egui::Context, look: bool) -> std::sync::mpsc::Receiver<(Ve
                 let found = chat::agents_and_busy();
                 if !found.0.is_empty() {
                     chat::keep_wsl_awake(); // (nothing to do except on Windows; asked again each time: only one stays)
+                    if cfg!(windows) {
+                        schedule::look_in_wsl();
+                    }
                 }
                 // what waits in an inbox is typed (or a note of it) once that agent's prompt is ready
                 let dir = chat::inbox_dir();
                 for name in &found.0 {
                     chat::pump(&dir, name);
+                }
+                for (name, kind) in &found.3 {
+                    if let Some(note) = kind.refused(name) {
+                        let _ = said.send((name.clone(), Err(note)));
+                    }
                 }
                 if last.as_ref() != Some(&found) {
                     if tx.send(found.clone()).is_err() {
@@ -1639,6 +1705,8 @@ impl Model {
             let _ = cfg.save();
         }
         let (reach_tx, reach_rx) = std::sync::mpsc::channel();
+        let (model_tx, model_rx) = std::sync::mpsc::channel();
+        let refused_tx = model_tx.clone();
         let wsl_agents = cfg.settings.wsl_agents;
         let chat_open = cfg.settings.chat_open;
         // (the chat panel opens as it was left)
@@ -1649,6 +1717,8 @@ impl Model {
             focused: true,
             split: None,
             reach: HashMap::new(),
+            model_tx,
+            model_rx,
             reach_tx,
             reach_rx,
             reach_at: None,
@@ -1668,7 +1738,9 @@ impl Model {
             deploy_failed: std::sync::mpsc::channel(),
             briefs: std::sync::mpsc::channel(),
             root_pending: HashMap::new(),
+            root_who: HashMap::new(),
             root_ran: HashSet::new(),
+            steps: None,
             root_done: std::sync::mpsc::channel(),
             // (a staging window can open with Settings showing, for the smoke test's fit check)
             settings_before: show_settings,
@@ -1700,6 +1772,10 @@ impl Model {
             chat_read: usize::MAX,
             board_shown: chat_tab == "board",
             shared_shown: chat_tab == "shared",
+            stats_shown: chat_tab == "stats",
+            stats_of: (crate::stats::PERIOD, Default::default()),
+            stats_seen: None,
+            costs: Default::default(),
             shared_by_type,
             shared_seen: None,
             find: None,
@@ -1725,14 +1801,21 @@ impl Model {
             far_offline: Default::default(),
             far_saved: 0,
             busy: Vec::new(),
+            starting: Default::default(),
+            scheduled: Instant::now(),
             at_dialog: Vec::new(),
-            not_claude: Vec::new(),
+            kinds: HashMap::new(),
+            models: HashMap::new(),
             listeners: HashMap::new(),
             reminded: Instant::now(),
             open_seen: None,
             derived: Default::default(),
-            tmux_agents: (Vec::new(), Vec::new()),
+            tmux_agents: Vec::new(),
             health_checked: Instant::now(),
+            gone: HashMap::new(),
+            gone_checked: Instant::now(),
+            expiry_checked: Instant::now(),
+            up_since: Instant::now(),
             callers_busy: HashMap::new(),
             usage: Default::default(),
             callers_usage: HashMap::new(),
@@ -1745,7 +1828,7 @@ impl Model {
             clip_watch,
             opened: HashSet::new(),
             // (never in a unit test: its thread restarts remembered agents and tells real ones of new instructions)
-            agents_rx: watch_agents(cc.egui_ctx.clone(), (!cfg!(windows) || wsl_agents) && !cfg!(test)),
+            agents_rx: watch_agents(cc.egui_ctx.clone(), (!cfg!(windows) || wsl_agents) && !cfg!(test), refused_tx),
             want_start_agent: false,
             input_locked: false,
             progress: None,
@@ -1883,14 +1966,23 @@ impl Model {
         // (this machine's Claude Code agents' transcripts: what they gained, every half minute at most)
         if self.usage.due() {
             let known = chat::remembered();
-            let claude: Vec<(String, String)> = self.agents.iter().filter(|a| !self.not_claude.contains(a)).filter_map(|a| known.iter().find(|r| &r.name == a && r.command.is_empty()).map(|r| (a.clone(), r.session.clone()))).collect();
+            // (the model each last used is kept for its next start: a change made in its own terminal too.
+            // One set just now has no reply yet, so what the transcript has is only news when it changes)
+            for (name, model) in self.usage.models() {
+                let kept = known.iter().find(|r| r.name == name).map_or("", |r| r.extra("model"));
+                let before = self.models.insert(name.clone(), model.clone());
+                if kept != model && before.map_or(kept.is_empty(), |b| b != model) {
+                    chat::remember_extra(&name, "model", &model);
+                }
+            }
+            let claude: Vec<(String, String)> = known.iter().filter_map(|r| Some((r.name.clone(), self.kinds.get(&r.name)?.transcript(r)?))).collect();
             self.usage.start(claude, self.cfg.settings.context_limit);
         }
         let mut finished = Vec::new();
         for t in &mut self.tabs {
             t.keep_log(settings.log_sessions);
             finished.extend(t.pump(&ctx).into_iter().map(|f| (t.id, f)));
-            t.housekeeping(now, &self.chat.lines, &me);
+            t.housekeeping(now, &self.chat, &me);
         }
         self.callers.retain(|_, (_, at)| now.duration_since(*at) < Duration::from_secs(20));
         self.watch_far_machines();
@@ -1902,11 +1994,27 @@ impl Model {
         for l in came {
             let _ = self.chat_post(l);
         }
-        while let Ok((found, busy, dialog, plain)) = self.agents_rx.try_recv() {
+        // (how far the other machine's log is had: kept once its lines are in the chat, not before)
+        for t in &self.tabs {
+            if let (FarLog::Known { log, got, .. }, true) = (&t.chat_far, t.chat_held.is_empty()) {
+                self.chat.took(log, 0, *got);
+            }
+        }
+        while let Ok((_, busy, dialog, kinds)) = self.agents_rx.try_recv() {
             (self.busy, self.at_dialog) = (busy, dialog);
-            self.tmux_agents = (found, plain);
+            self.tmux_agents = kinds;
             self.add_listeners();
             self.mark_programs();
+        }
+        while let Ok((name, switched)) = self.model_rx.try_recv() {
+            match switched {
+                Ok(model) => {
+                    let m = self.machine();
+                    let l = self.chat.line(&m, &name, false, chat::Kind::Model, &name, &model);
+                    let _ = self.chat_post(l);
+                }
+                Err(said) => self.chat_note(&said),
+            }
         }
         // a listener that hasn't asked for a long while has gone
         let before = self.listeners.len();
@@ -1919,9 +2027,25 @@ impl Model {
             self.reminders_tick();
             self.every_tick();
         }
+        if now.duration_since(self.scheduled) >= Duration::from_secs(1) {
+            self.scheduled = now;
+            self.schedule_tick();
+        }
         if settings.health_watch && !config::staging() && now.duration_since(self.health_checked) >= Duration::from_secs(30) {
             self.health_checked = now;
             self.health_check();
+        }
+        // (a minute after the start, so the agents and what other machines have to say are in)
+        if !config::staging() && now.duration_since(self.gone_checked) >= Duration::from_secs(60) {
+            self.gone_checked = now;
+            self.watch_gone(chat::now());
+            self.write_caps();
+        }
+        // (then again once other machines' lines are this window's to expire too, and every ten minutes)
+        let settling = now.duration_since(self.up_since).as_secs() < chat::OTHERS_WAIT_SECS + 60;
+        if !config::staging() && now.duration_since(self.expiry_checked) >= Duration::from_secs(if settling { 60 } else { 600 }) {
+            self.expiry_checked = now;
+            self.expire(chat::now());
         }
         for (tab, f) in finished {
             self.relay_step(tab, f);
@@ -2063,10 +2187,8 @@ impl Model {
     /// in its name that both machines read (chat::programs). Back to Claude Code: said again.
     fn mark_programs(&mut self) {
         let keeper = self.cfg.settings.untagged_to.trim().to_lowercase();
-        if keeper.is_empty() || !self.tmux_agents.0.contains(&keeper) {
-            return;
-        }
-        let program = self.tmux_agents.1.contains(&keeper);
+        let Some((_, kind)) = self.tmux_agents.iter().find(|(name, _)| *name == keeper) else { return };
+        let program = !kind.mid_job();
         if program != chat::is_program(&self.chat.lines, &keeper) && (program || self.chat.lines.iter().any(|l| l.kind == chat::Kind::Model && l.from == keeper)) {
             let m = self.machine();
             let l = self.chat.line(&m, &keeper, false, chat::Kind::Model, &keeper, if program { chat::PROGRAM_MODEL } else { "Claude Code" });
@@ -2075,16 +2197,9 @@ impl Model {
     }
 
     fn add_listeners(&mut self) {
-        let (found, plain) = &self.tmux_agents;
-        let (mut agents, mut not_claude) = (found.clone(), plain.clone());
-        for name in self.listeners.keys() {
-            if !agents.contains(name) {
-                agents.push(name.clone());
-                not_claude.push(name.clone());
-            }
-        }
-        agents.sort();
-        (self.agents, self.not_claude) = (agents, not_claude);
+        self.kinds = self.listeners.keys().map(|name| (name.clone(), &Listen as &dyn Adapter)).chain(self.tmux_agents.iter().cloned()).collect();
+        self.agents = self.kinds.keys().cloned().collect();
+        self.agents.sort();
     }
 
     /// The agents on the other machines, as (machine, agent): from the tabs connected there, and
@@ -2175,7 +2290,77 @@ impl Model {
         let working = self.working();
         let mut open = chat::open_tasks(&self.chat.lines, chat::now(), &running, &working, self.cfg.settings.health_minutes.max(1) * 60);
         open.retain(|o| !answered_long_ago(o, chat::now()));
+        open.extend(chat::free_tasks(&self.chat.lines, chat::now(), &self.gone, self.cfg.settings.health_minutes.max(1) * 60));
         open
+    }
+
+    /// Whether an agent runs nowhere: not here, nor on a machine in sight, nor (as far as this
+    /// machine knows) on one out of sight.
+    fn is_gone(&self, agent: &str) -> bool {
+        !self.all_agents().iter().any(|(_, a)| a == agent) && !self.far_seen.iter().any(|(_, (agents, t))| agents.iter().any(|a| chat::current_name(&self.chat.lines, a, *t) == agent))
+    }
+
+    /// Keeps up `gone`, and tells whoever gave a task made here that it has become free.
+    fn watch_gone(&mut self, now: u64) {
+        let agents: HashSet<String> = chat::tasks(&self.chat.lines).into_iter().filter(|t| matches!(t.state, chat::TaskState::Taken | chat::TaskState::Blocked(..))).map(|t| t.agent).collect();
+        let was = std::mem::take(&mut self.gone);
+        self.gone = agents.into_iter().filter(|a| self.is_gone(a)).map(|a| { let since = was.get(&a).copied().unwrap_or(now); (a, since) }).collect();
+        if !self.cfg.settings.health_watch {
+            return;
+        }
+        let m = self.machine();
+        for o in chat::free_tasks(&self.chat.lines, now, &self.gone, self.cfg.settings.health_minutes.max(1) * 60) {
+            if let Some(text) = chat::free_note(&self.chat.lines, &o.task).filter(|_| o.task.id.starts_with(&format!("{m}-"))) {
+                let l = self.chat.line(&m, "pingpong", false, chat::Kind::Blocked, &o.task.from, &chat::blocked_text(&o.task.id, &text));
+                let _ = self.chat_post(l);
+            }
+        }
+    }
+
+    /// Writes into the chat what this machine knows of its agents (see caps::facts), where that has changed.
+    fn write_caps(&mut self) {
+        let (m, far) = (self.machine(), self.far_agents());
+        let (known, figures) = (chat::remembered(), self.usage.figures());
+        // (a name in use on both machines is left alone: each would undo what the other wrote)
+        for name in self.agents.clone().into_iter().filter(|a| !far.iter().any(|(_, f)| f == a)) {
+            let Some(kind) = self.kinds.get(&name).copied() else { continue };
+            let window = figures.iter().find(|(n, _)| *n == name).map(|(_, u)| u.limit);
+            let facts = crate::caps::facts(kind, known.iter().find(|r| r.name == name), window, &self.cfg.settings);
+            if let Some(text) = crate::caps::facts_text(&self.chat.lines, &name, facts) {
+                let l = self.chat.line(&m, "pingpong", false, chat::Kind::Got, &name, &text);
+                let _ = self.chat_post(l);
+            }
+        }
+    }
+
+    /// Closes what has had nothing on it for days (see chat::due_to_expire), and says so.
+    fn expire(&mut self, now: u64) {
+        let (task_days, queue_days, m) = (self.cfg.settings.task_days, self.cfg.settings.queue_days, self.machine());
+        let away: Vec<(String, u64)> = self.offline_agents().into_iter().map(|(_, a, since)| (a, since)).collect();
+        let (tasks, queue) = chat::due_to_expire(&self.chat.lines, now, task_days, queue_days, &chat::Around { machine: &m, settled: self.up_since.elapsed().as_secs() >= chat::OTHERS_WAIT_SECS, working: &self.working(), away: &away });
+        let ids: Vec<String> = tasks.iter().map(|t| t.id.clone()).chain(queue.iter().map(|r| r.id.clone())).collect();
+        if ids.is_empty() {
+            return;
+        }
+        for text in chat::expired_texts(&ids) {
+            let l = self.chat.line(&m, "pingpong", false, chat::Kind::Got, "", &text);
+            let _ = self.chat_post(l);
+        }
+        match chat::expired_words(&tasks, &queue, task_days, queue_days) {
+            Err(all) => self.chat_note(&all),
+            Ok(each) => {
+                for (to, id, words) in each {
+                    // (the person reads it in the chat: a task days old is no reason for the yellow bar)
+                    if to.contains('@') {
+                        self.chat_note(&words);
+                    } else {
+                        let l = self.chat.line(&m, "pingpong", false, chat::Kind::Blocked, &to, &chat::blocked_text(&id, &format!("[chat] {words}")));
+                        let _ = self.chat_post(l);
+                    }
+                    self.after_closed(&id, true);
+                }
+            }
+        }
     }
 
     /// The work chat or the lead has handed out and nobody has closed (see tools::in_hand), newest first.
@@ -2245,20 +2430,43 @@ impl Model {
         let flag = |w: &str| words.iter().any(|x| x == w);
         match verb {
             "claim" => {
-                let words: Vec<String> = words.iter().filter(|w| *w != "--anyway").cloned().collect();
-                let Some(area) = words.first().map(|a| chat::claim_area(a)).filter(|a| !a.is_empty()) else {
-                    return Err("pingpong claim PATH-or-AREA [NOTE] (--anyway: even though someone else holds it)".into());
+                let mut words: Vec<String> = words.iter().filter(|w| *w != "--anyway").cloned().collect();
+                // (how many of the words are areas, and their repository: the pingpong command says)
+                let (files, repo) = match words.first().and_then(|w| w.strip_prefix("@files=")).and_then(|w| w.split_once(':')) {
+                    Some((n, repo)) => {
+                        let found = (n.parse::<usize>().unwrap_or(1).max(1), Some(repo.to_string()));
+                        words.remove(0);
+                        found
+                    }
+                    None => (1, None),
                 };
+                let areas: Vec<String> = words.iter().take(files).map(|a| chat::claim_area(a)).filter(|a| !a.is_empty()).collect();
+                if areas.is_empty() {
+                    return Err("pingpong claim PATH-or-AREA... [NOTE] (--anyway: even though someone else holds it)".into());
+                }
+                let area = areas.join(", ");
                 let held = chat::claims(&self.chat.lines, now);
-                let others = chat::claimed_by_others(&held, &who, &area);
+                let mut others: Vec<&chat::Claim> = Vec::new();
+                for c in areas.iter().flat_map(|a| chat::claimed_by_others(&held, &who, a)) {
+                    if !others.contains(&c) {
+                        others.push(c);
+                    }
+                }
                 if !others.is_empty() && !flag("--anyway") {
                     return Err(format!("{area} is claimed already: {}. Nothing was claimed: ask them, or pingpong claim {area} --anyway", others.iter().map(|c| format!("{} by {}, {} ago{}", c.area, c.agent, chat::age(now.saturating_sub(c.time)), if c.note.is_empty() { String::new() } else { format!(" ({})", c.note) })).collect::<Vec<_>>().join("; ")));
                 }
-                let note = words.iter().skip(1).cloned().collect::<Vec<_>>().join(" ");
-                let l = self.chat.line(&m, &who, human, chat::Kind::Claim, "", &chat::claim_text(true, &area, &note));
-                self.chat_post(l)?;
+                let note = words.iter().skip(files).cloned().collect::<Vec<_>>().join(" ");
+                for a in &areas {
+                    if let Some(repo) = &repo {
+                        let l = self.chat.line(&m, "pingpong", false, chat::Kind::Got, &who, &crate::claims_files::claimed_text(a, repo));
+                        self.chat_post(l)?;
+                    }
+                    let l = self.chat.line(&m, &who, human, chat::Kind::Claim, "", &chat::claim_text(true, a, &note));
+                    self.chat_post(l)?;
+                }
                 let shared = if others.is_empty() { String::new() } else { format!(" (shared with {})", others.iter().map(|c| c.agent.as_str()).collect::<Vec<_>>().join(", ")) };
-                Ok(format!("claimed {area} for {}{shared}; pingpong unclaim {area} lets it go\n", chat::age(chat::CLAIM_SECS)))
+                let undo = if areas.len() == 1 { format!("pingpong unclaim {area} lets it go") } else { "pingpong unclaim FILE lets one go".into() };
+                Ok(format!("claimed {area} for {}{shared}, or until the task you're on closes; {undo}\n", chat::age(chat::CLAIM_SECS)))
             }
             "unclaim" => {
                 let area = words.first().map(|a| chat::claim_area(a)).unwrap_or_default();
@@ -2274,7 +2482,7 @@ impl Model {
             "claims" => {
                 let held = self.in_hand_now();
                 let work = if held.is_empty() { String::new() } else { format!("work in hand (handed out by chat or the lead, not closed): {}\n", crate::tools::in_hand_shown(&held.iter().collect::<Vec<_>>(), now, 20)) };
-                Ok(chat::claims_shown(&chat::claims(&self.chat.lines, now), now) + &work)
+                Ok(chat::claims_shown(&chat::claims(&self.chat.lines, now), now) + &work + &crate::claims_files::overlaps_shown(&crate::claims_files::overlaps(&self.chat.lines)))
             }
             "ready" => {
                 if words.len() < 3 {
@@ -2418,7 +2626,75 @@ impl Model {
                 self.chat_post(l)?;
                 Ok(format!("dismissed {} ({} was told): {}\n", task.id, task.agent, chat::task_gist(&task.text, 80)))
             }
+            "reassign" => {
+                let (Some(id), Some(to)) = (words.first(), words.get(1).map(|n| n.trim_start_matches('@').to_lowercase())) else {
+                    return Err("pingpong reassign TASK-ID NAME: gives the task of an agent that has gone to another".into());
+                };
+                let task = chat::task_to_reassign(&self.chat.lines, &who, human, id, &|a| self.is_gone(a))?;
+                if !self.all_agents().iter().any(|(_, a)| *a == to) {
+                    return Err(format!("there's no agent called {to} running: nothing was changed"));
+                }
+                // (ordered first: if that's refused, the task stays as it is. It's then taken back in the
+                // words every version knows, so the agent that had it hears so if it comes back)
+                let order = self.chat.line(&m, &who, human, chat::Kind::Order, &to, &task.text);
+                let new = order.id.clone();
+                self.chat_post(order)?;
+                let why = format!("reassigned to {to}");
+                let text = if task.from == who { chat::drop_text(&task.id, &why) } else { chat::dismiss_text(&task.id, &why) };
+                let l = self.chat.line(&m, &who, human, chat::Kind::Done, &task.agent, &text);
+                self.chat_post(l)?;
+                Ok(format!("{to} has it now, as {new} ({} was {}'s): {}\n", task.id, task.agent, chat::task_gist(&task.text, 80)))
+            }
             _ => Err(format!("no such command: {verb}")),
+        }
+    }
+
+    /// `agent`, one of this machine's, wrote a file: that's kept, and whoever else is on it is told
+    /// (see claims_files::met).
+    fn file_written(&mut self, agent: &str, task: &str, at: crate::claims_files::Place) -> Result<(), String> {
+        use crate::claims_files as files;
+        let m = self.machine();
+        let at = files::Place { copy: format!("{m}:{}", at.copy), ..at };
+        let new = files::Change { agent: agent.into(), task: task.into(), at };
+        let met = files::met(&self.chat.lines, chat::now(), &new);
+        if new.task != "-" && !files::changes(&self.chat.lines).contains(&new) {
+            let l = self.chat.line(&m, "pingpong", false, chat::Kind::Got, agent, &files::wrote_text(&new));
+            self.chat_post(l)?;
+        }
+        for one in met {
+            let l = self.chat.line(&m, "pingpong", false, chat::Kind::Got, "", &files::met_text(&one.key));
+            self.chat_post(l)?;
+            // (in the chat once, for the person; to each agent through its inbox, on another machine by a line of its own)
+            self.chat_note(&one.words);
+            for name in &one.to {
+                self.tell_agent(name, "files", &one.words, &one.task)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A note of pingpong's for one agent, mid-job, through its inbox; on another machine by a line of its own.
+    fn tell_agent(&mut self, name: &str, about: &str, words: &str, task: &str) -> Result<(), String> {
+        let m = self.machine();
+        if !self.agents.iter().any(|a| a == name) {
+            let l = self.chat.line(&m, "pingpong", false, chat::Kind::Blocked, name, &chat::blocked_text(task, words));
+            return self.chat_post(l).map(|_| ());
+        }
+        let id = format!("{m}-{about}-{}-{name}", self.chat.lines.len());
+        let held = chat::Line { id, time: chat::now(), from: "pingpong".into(), human: false, kind: chat::Kind::Say, to: name.into(), text: format!("[{about}] {words}") };
+        if chat::inbox_add(&chat::inbox_dir(), name, &held).is_ok() {
+            let name = name.to_string();
+            std::thread::spawn(move || chat::pump(&chat::inbox_dir(), &name));
+        }
+        Ok(())
+    }
+
+    /// Something `asker` waits for that a rule leaves to the lead: the lead is told, if it's an agent
+    /// that runs here (it's answered on this machine) and not the asker.
+    fn tell_lead(&mut self, asker: &str, words: &str) {
+        let lead = self.derived().lead.clone();
+        if lead != asker && self.agents.contains(&lead) {
+            let _ = self.tell_agent(&lead, "step", words, "-");
         }
     }
 
@@ -2459,7 +2735,7 @@ impl Model {
         let (failed, briefs, ctx) = (self.deploy_failed.0.clone(), self.briefs.0.clone(), self.ctx.clone());
         std::thread::spawn(move || {
             let (asked, command) = chat::role_launch(&role, &name);
-            match chat::start_as(&name, &role.dir, asked.as_deref(), command.as_deref()) {
+            match chat::start_as(&name, &role.dir, asked.as_deref(), command.as_deref(), None, None, Default::default()) {
                 Ok(()) if !role.brief.is_empty() => {
                     let _ = briefs.send((name, role.brief));
                 }
@@ -2554,8 +2830,8 @@ impl Model {
         let (now, quiet, m) = (chat::now(), self.cfg.settings.health_minutes.max(1) * 60, self.machine());
         let all = chat::tasks(&self.chat.lines);
         let last = chat::last_words(&self.chat.lines);
-        // (an agent that isn't Claude Code, like the chatbot, can't be told working from idle: not watched)
-        for agent in self.agents.iter().filter(|a| !self.not_claude.contains(a)).cloned().collect::<Vec<_>>() {
+        // (an agent that can't be told working from idle, like the chatbot, isn't watched)
+        for agent in self.agents.iter().filter(|a| self.kinds.get(*a).is_some_and(|k| k.watched())).cloned().collect::<Vec<_>>() {
             // (told three times about messages it hasn't read: the person hears it once, not nobody)
             if let Some(n) = chat::unread_ignored(&agent) {
                 self.chat_note(&format!("{agent} has {n} unread message{} and hasn't read them after {} notes: look at its terminal (it may be at a dialog), or tell it yourself", if n == 1 { "" } else { "s" }, chat::TELL_TRIES));
@@ -2651,11 +2927,50 @@ impl Model {
         });
     }
 
+    /// The person's answer to a step, from this window's click or the phone page: kept for its hook.
+    fn step_answered(&mut self, id: &str, choice: &str, by: &str) {
+        match self.steps.as_mut().and_then(|s| s.get_mut(id)).filter(|s| s.verdict.is_none()) {
+            Some(s) => s.verdict = Some(if choice == chat::ROOT_RUN { Ok(()) } else { Err(format!("{by} refused it")) }),
+            None => self.chat_note("that step wasn't waiting any more: nothing was run"),
+        }
+    }
+
+    /// Closes the steps that wait for nobody: out of time, their agent stopped, or left from before
+    /// this window started. Each is refused, with a line in the chat for the first two.
+    fn steps_over(&mut self) {
+        let mut over: Vec<(String, String)> = Vec::new();
+        if self.steps.is_none() {
+            self.steps = Some(HashMap::new());
+            let here = format!("{}-", self.machine());
+            over.extend(chat::open_asks(&self.chat.lines).into_iter().filter(|l| chat::is_step_ask(l) && l.id.starts_with(&here)).map(|l| (l.id.clone(), l.from.clone())));
+        }
+        let now = Instant::now();
+        let mut notes = Vec::new();
+        let steps = self.steps.get_or_insert_default();
+        // (an answer its hook never came for)
+        steps.retain(|_, s| s.verdict.is_none() || now.duration_since(s.polled).as_secs() < crate::approve::GONE_SECS);
+        for (id, s) in steps.iter_mut() {
+            if let Some(why) = s.over(now) {
+                notes.push(format!("{}'s step was refused, {why}: {}", s.agent, s.shown));
+                over.push((id.clone(), s.agent.clone()));
+                s.verdict = Some(Err(why));
+            }
+        }
+        let m = self.machine();
+        for (id, who) in over {
+            let l = self.chat.line(&m, "pingpong", false, chat::Kind::Answer, &who, &chat::answer_text(&id, chat::ROOT_REFUSE));
+            let _ = self.chat_post(l);
+        }
+        for n in notes {
+            self.chat_note(&n);
+        }
+    }
+
     /// What came of a root command: said in the chat, and put in the asking agent's inbox. Long output
     /// goes in a shared file.
     fn root_finished(&mut self, agent: &str, _id: &str, shown: &str, result: Result<(i32, String, bool), String>) {
         let m = self.machine();
-        let text = match result {
+        let text = match result.map(|(code, out, taken)| (code, crate::redact::redact(&out), taken)) {
             Err(why) => format!("root on {m}, for {agent}: {shown}: not run: {why}"),
             Ok((code, out, taken)) => {
                 let how = if !taken { " (sudoplz never asked for this command, so the yes wasn't used)" } else { "" };
@@ -2666,7 +2981,7 @@ impl Model {
                 } else if out.chars().count() <= 1000 {
                     format!("{head}. It printed:\n{out}")
                 } else {
-                    match chat::store_bytes(&chat::files_dir(), "root-output.txt", out.as_bytes()) {
+                    match chat::store_text(&chat::files_dir(), "root-output.txt", out) {
                         Ok((stored, _)) => chat::report_text(&format!("{head}. What it printed is in a file."), out, &stored),
                         Err(_) => format!("{head}. It printed (the start):\n{}", out.chars().take(1000).collect::<String>()),
                     }
@@ -2789,7 +3104,7 @@ impl Model {
         if cfg!(windows) && !self.cfg.settings.wsl_agents {
             self.cfg.settings.wsl_agents = true;
             let _ = self.cfg.save();
-            self.agents_rx = watch_agents(self.ctx.clone(), true);
+            self.agents_rx = watch_agents(self.ctx.clone(), true, self.model_tx.clone());
         }
         let name = chat::free_name(&self.machine(), &self.names_in_use());
         self.chat_note(&format!("starting {name} on this machine: it says hello here when it's ready, then @{name} gives it work"));
@@ -3010,24 +3325,42 @@ impl Model {
     /// (it isn't); and if it was the last open part of a request, the request's giver is told. (What's
     /// told is said once, where the close was written.)
     fn after_done(&mut self, line: &chat::Line) {
-        let Some((id, _, _)) = chat::read_done(&line.text) else { return };
+        if let Some((id, _, _)) = chat::read_done(&line.text) {
+            self.after_closed(&id, line.id.starts_with(&format!("{}-", self.machine())));
+        }
+    }
+
+    /// `after_done`, for task `id`; `here`: the close was written on this machine.
+    fn after_closed(&mut self, id: &str, here: bool) {
         let all = chat::tasks(&self.chat.lines);
-        let (free, held) = chat::after_close(&all, &id);
+        let (free, held) = chat::after_close(&all, id);
         // (an agent of this machine's that's down just now gets it in its inbox, as any order)
         let remembered = chat::remembered();
         let orders: Vec<chat::Line> = free.iter().filter(|t| self.agents.contains(&t.agent) || remembered.iter().any(|r| r.name == t.agent)).filter_map(|t| self.chat.lines.iter().find(|l| l.id == t.id).cloned()).collect();
         let mut told: Vec<(String, String)> = Vec::new();
-        if line.id.starts_with(&format!("{}-", self.machine())) {
-            told.extend(held.iter().map(|t| (t.from.clone(), chat::held_words(&all, &id, t))));
-            told.extend(chat::request_finished(&all, &id).map(|(top, words)| (top.from.clone(), words)));
+        if here {
+            told.extend(held.iter().map(|t| (t.from.clone(), chat::held_words(&all, id, t))));
+            told.extend(chat::request_finished(&all, id).map(|(top, words)| (top.from.clone(), words)));
+            // what was claimed for it is let go
+            if let Some((agent, areas)) = crate::claims_files::let_go(&self.chat.lines, &all, id, chat::now()) {
+                for area in if areas.is_empty() { vec![String::new()] } else { areas } {
+                    let l = self.chat.line(&self.machine(), &agent, false, chat::Kind::Claim, "", &chat::claim_text(false, &area, ""));
+                    let _ = self.chat_post(l);
+                }
+            }
         }
         for order in orders {
-            let _ = self.chat_act(order, true);
+            let _ = self.chat_act(order, Go::Freed);
         }
         let m = self.machine();
         for (to, words) in told {
-            // (a note on the closed task, as the health check's are: it reaches an agent giver's inbox)
-            let l = self.chat.line(&m, "pingpong", false, chat::Kind::Blocked, &to, &chat::blocked_text(&id, &words));
+            // (a note on the closed task, as the health check's are: it reaches an agent giver's inbox;
+            // said already, when the close comes in a second time)
+            let note = chat::blocked_text(id, &words);
+            if self.chat.lines.iter().any(|l| l.kind == chat::Kind::Blocked && l.to == to && l.text == note) {
+                continue;
+            }
+            let l = self.chat.line(&m, "pingpong", false, chat::Kind::Blocked, &to, &note);
             let _ = self.chat_post(l);
         }
     }
@@ -3064,13 +3397,14 @@ impl Model {
         if !self.chat.add(line.clone()) {
             return Ok(());
         }
-        self.chat_act(line, false)
+        self.chat_act(line, Go::New)
     }
 
-    /// What a line new in the chat does here. `released`: an order that waited on another task
+    /// What a line new in the chat does here. `go`: an order that waited on another task
     /// (pingpong order --after), handed over now that it's done, however long ago it was given.
-    fn chat_act(&mut self, line: chat::Line, released: bool) -> Result<(), String> {
+    fn chat_act(&mut self, line: chat::Line, go: Go) -> Result<(), String> {
         use chat::Kind;
+        let released = go != Go::New;
         self.ctx.request_repaint();
         // an agent that tags @you needs the user: a sound, and a bar across the window until it's seen
         let fresh = chat::now().saturating_sub(line.time) <= chat::FRESH_SECS;
@@ -3140,14 +3474,18 @@ impl Model {
         // (and the merge queue's lines: to the lead, and back to whoever said it was ready)
         let handed_over = matches!(line.kind, Kind::Order | Kind::Answer | Kind::Done | Kind::Blocked | Kind::Queue);
         let limit = if handed_over { chat::ORDER_FRESH_SECS } else { chat::FRESH_SECS };
-        let handed = handed_over && self.chat.lines.iter().any(|l| l.kind == Kind::Got && l.text == line.id);
+        // (its agent here has had it, whatever this chat's log still knows: a replay)
+        let had = handed_over && chat::good_name(&line.to) && chat::inbox_had(&chat::inbox_dir(), &line.to, &line.id);
+        let handed = had || (handed_over && self.chat.lines.iter().any(|l| l.kind == Kind::Got && l.text == line.id));
         // (an order for an agent here that comes in late, its machine out of reach for hours: still
         // handed over, marked late, and its giver told; see chat::late_order)
         let late = !released && !handed && self.agents.contains(&line.to) && chat::late_order(&self.chat.lines, &line, chat::now());
-        if line.kind == Kind::Done && chat::now().saturating_sub(line.time) <= limit {
+        if line.kind == Kind::Done && !had && chat::now().saturating_sub(line.time) <= limit {
             self.after_done(&line);
         }
-        if matches!(line.kind, Kind::Say | Kind::Model | Kind::Board | Kind::Got | Kind::Read | Kind::Lead | Kind::Ask | Kind::Category | Kind::Topic | Kind::Post | Kind::Mark | Kind::Edit | Kind::File | Kind::Claim | Kind::Remind | Kind::Every) || handed || (chat::now().saturating_sub(line.time) > limit && !late && !released) {
+        // (a step's answer goes to the hook that waits for it, not to the agent's inbox)
+        let step_answer = line.kind == Kind::Answer && chat::read_answer(&line.text).is_some_and(|(id, _)| self.chat.lines.iter().any(|l| l.id == id && chat::is_step_ask(l)));
+        if (line.kind == Kind::Model && !line.human) || matches!(line.kind, Kind::Say | Kind::Board | Kind::Got | Kind::Read | Kind::Lead | Kind::Ask | Kind::Category | Kind::Topic | Kind::Post | Kind::Mark | Kind::Edit | Kind::File | Kind::Claim | Kind::Remind | Kind::Every) || handed || step_answer || (chat::now().saturating_sub(line.time) > limit && !late && !released) {
             return Ok(());
         }
         let from_here = line.id.starts_with(&format!("{}-", self.machine()));
@@ -3194,11 +3532,20 @@ impl Model {
             let all: Vec<String> = self.agents.iter().cloned().chain(self.far_agents().into_iter().map(|(m, a)| format!("{a} (on {m})"))).collect();
             self.chat_note(&format!("there's no agent called {}: nothing was done. {}", line.to, if all.is_empty() { "No agents are running.".to_string() } else { format!("Running: {}", all.join(", ")) }));
         }
-        let targets: Vec<String> = self.agents.iter().filter(|a| (line.to == "all" || **a == line.to) && **a != line.from).cloned().collect();
+        // (one that a message to all also names has a line of its own from it: see chat_say)
+        let named = if line.kind == Kind::Order && line.to == "all" { chat::mentions(&line.text) } else { Vec::new() };
+        let targets: Vec<String> = self.agents.iter().filter(|a| (line.to == "all" || **a == line.to) && **a != line.from && !named.contains(a)).cloned().collect();
         // a stop to all: each machine stops its own; the one it was written on says who, once
         if line.kind == Kind::Stop && line.to == "all" && from_here {
             let far = self.far_agents().into_iter().filter(|(_, a)| *a != line.from).map(|(m, a)| format!("{a} (on {m})"));
             self.chat_note(&chat::stopped_all(&line.from, &targets.iter().cloned().chain(far).collect::<Vec<_>>()));
+        }
+        // over what this machine may run at once, or short of memory: it waits (see schedule_tick)
+        if line.kind == Kind::Order && line.to != "all" && !targets.is_empty() {
+            if go != Go::Slot && !chat::is_urgent(&line) && self.held_back(&line) {
+                return Ok(());
+            }
+            self.starting.handed(&line.to, chat::now());
         }
         // the one who gave the order sees that it arrived
         if handed_over && !targets.is_empty() {
@@ -3245,7 +3592,7 @@ impl Model {
         }
         let new_name = line.text.to_lowercase();
         for name in targets {
-            let (kind, new_name) = (line.kind, new_name.clone());
+            let (kind, new_name, model, switched) = (line.kind, new_name.clone(), line.text.clone(), self.model_tx.clone());
             // (tmux is asked on a thread of its own: the window doesn't wait for it)
             std::thread::spawn(move || {
                 let _ = match kind {
@@ -3253,15 +3600,106 @@ impl Model {
                         chat::pump(&chat::inbox_dir(), &name);
                         Ok(())
                     }
-                    Kind::Stop => chat::stop(&name),
-                    Kind::Kill => chat::kill(&name).map(|_| chat::forget(&name)),
+                    Kind::Stop => adapter::of(&name).stop(&name),
+                    Kind::Kill => adapter::of(&name).kill(&name).map(|_| chat::forget(&name)),
                     // (it's brought back after a restart under its new name, with the same session)
                     Kind::Rename => chat::rename(&name, &new_name).map(|_| chat::remember_rename(&name, &new_name)),
-                    Kind::Clip | Kind::Open | Kind::Say | Kind::Model | Kind::Board | Kind::Got | Kind::Read | Kind::Lead | Kind::Ask | Kind::Category | Kind::Topic | Kind::Post | Kind::Mark | Kind::Edit | Kind::File | Kind::Claim | Kind::Remind | Kind::Every => Ok(()),
+                    Kind::Model => {
+                        let _ = switched.send((name.clone(), adapter::of(&name).set_model(&name, &model).map_err(|why| format!("{name}'s model wasn't switched: {why}"))));
+                        Ok(())
+                    }
+                    Kind::Clip | Kind::Open | Kind::Say | Kind::Board | Kind::Got | Kind::Read | Kind::Lead | Kind::Ask | Kind::Category | Kind::Topic | Kind::Post | Kind::Mark | Kind::Edit | Kind::File | Kind::Claim | Kind::Remind | Kind::Every => Ok(()),
                 };
             });
         }
         Ok(())
+    }
+
+    /// An order as schedule.rs weighs it.
+    fn want(&self, line: &chat::Line) -> schedule::Want {
+        schedule::Want { id: line.id.clone(), to: line.to.clone(), provider: self.provider_of(&line.to), priority: schedule::Priority::of(&line.text), time: line.time }
+    }
+
+    /// Whose model an agent runs on, where that's known (looked up only when a limit counts it).
+    fn provider_of(&self, name: &str) -> Option<String> {
+        if self.cfg.settings.provider_most == 0 { None } else { crate::caps::of(&self.chat.lines, name).provider.value }
+    }
+
+    /// What this machine has room for now.
+    fn room(&mut self) -> schedule::Room {
+        let mut names = self.working();
+        let starting = self.starting.still(&self.busy, chat::now());
+        names.extend(starting.into_iter().filter(|n| !self.busy.contains(n)));
+        let s = &self.cfg.settings;
+        let working = names.into_iter().map(|name| schedule::AtWork { provider: self.provider_of(&name), here: self.agents.contains(&name), name }).collect();
+        schedule::Room { working, per_machine: s.working_most, per_provider: s.provider_most, free_mb: if s.headroom_mb > 0 { schedule::free_mb() } else { None }, headroom_mb: s.headroom_mb }
+    }
+
+    /// The orders waiting for a slot here, to the names their agents go by now, and what was said of why.
+    fn queued_here(&self) -> Vec<(chat::Line, String)> {
+        let queued = schedule::queued(&self.chat.lines);
+        if queued.is_empty() {
+            return Vec::new();
+        }
+        queued.into_iter().map(|(l, why)| (chat::Line { to: chat::current_name(&self.chat.lines, &l.to, l.time), ..l.clone() }, why.to_string())).filter(|(l, _)| self.agents.contains(&l.to)).collect()
+    }
+
+    /// Whether an order just come must wait, behind those that wait already; marked so when it must.
+    fn held_back(&mut self, line: &chat::Line) -> bool {
+        let mut wants: Vec<schedule::Want> = self.queued_here().iter().filter(|(l, _)| l.id != line.id).map(|(l, _)| self.want(l)).collect();
+        wants.push(self.want(line));
+        let room = self.room();
+        let free = room.free_mb;
+        let why = schedule::decide(wants, room).into_iter().find(|(id, _)| *id == line.id).and_then(|(_, why)| why);
+        if let Some(why) = &why {
+            self.mark_queued(line, why, free);
+        }
+        why.is_some()
+    }
+
+    /// Notes in the chat's log that an order waits and why; the first time it's for memory, the chat says so.
+    fn mark_queued(&mut self, line: &chat::Line, why: &schedule::Why, free: Option<u64>) {
+        let m = self.machine();
+        if let (schedule::Why::Memory(keep), false) = (why, schedule::told_of_memory(&self.chat.lines, &line.id)) {
+            self.chat_note(&format!("{}'s order for {} waits: {m} has {} MB of memory free, and {keep} MB is to stay free (Settings > Chat and agents). It's handed over once there's room; an urgent one (!@{} TEXT) doesn't wait", line.from, line.to, free.unwrap_or(0), line.to));
+        }
+        let mark = self.chat.line(&m, "pingpong", false, chat::Kind::Got, "", &schedule::mark_text(&line.id, why));
+        self.chat.add(mark);
+    }
+
+    /// Hands over the orders there's a slot for now, and keeps up why the others wait.
+    fn schedule_tick(&mut self) {
+        let queued = self.queued_here();
+        if queued.is_empty() {
+            return;
+        }
+        let wants = queued.iter().map(|(l, _)| self.want(l)).collect();
+        let room = self.room();
+        let free = room.free_mb;
+        for (id, why) in schedule::decide(wants, room) {
+            let Some((line, said)) = queued.iter().find(|(l, _)| l.id == id) else { continue };
+            match why {
+                None => {
+                    let _ = self.chat_act(line.clone(), Go::Slot);
+                }
+                Some(why) if why.words() != *said => self.mark_queued(line, &why, free),
+                Some(_) => {}
+            }
+        }
+    }
+
+    /// `pingpong order any --needs ...`: the least busy running agent that can, but for the one asking.
+    fn pick_agent(&mut self, needs: &str, from: &str) -> Result<String, String> {
+        let needs = schedule::read_needs(needs)?;
+        let working = self.room().working;
+        let tasks = chat::tasks(&self.chat.lines);
+        let all: Vec<schedule::Candidate> = self.running_names().into_iter().filter(|n| n != from).map(|name| schedule::Candidate {
+            caps: crate::caps::of(&self.chat.lines, &name),
+            working: working.iter().any(|a| a.name == name),
+            open: tasks.iter().filter(|t| t.agent == name && t.state.open()).count(),
+            name,
+        }).collect();
+        schedule::pick(&all, &needs).map(str::to_string).ok_or_else(|| format!("no running agent is known to have all of {}: nothing was sent. pingpong caps says what's known of each", needs.join(", ")))
     }
 
     /// What's been read on the board, saved.
@@ -3281,7 +3719,7 @@ impl Model {
             return Err(format!("a thread's title is {} characters at most", chat::TITLE_MAX));
         }
         if body.chars().count() > chat::POST_MAX {
-            let (stored, _) = chat::store_bytes(&chat::files_dir(), "post.md", body.as_bytes())?;
+            let (stored, _) = chat::store_text(&chat::files_dir(), "post.md", &body)?;
             body = chat::report_text("", &body, &stored);
         }
         let text = if kind == chat::Kind::Topic { chat::topic_text(title, &body) } else { body };
@@ -3632,6 +4070,7 @@ impl Model {
                                 chat::TaskState::Done(summary, _) => (format!("done: {summary}"), Some(GOOD())),
                                 chat::TaskState::Failed(why, _) => (format!("failed: {why}"), Some(WARN())),
                                 chat::TaskState::Waiting(on) => (format!("waiting on {on}"), None),
+                                chat::TaskState::Queued(why) => (format!("queued: {why}"), None),
                             };
                             let waiting = match chat::parts_open(&all, t) {
                                 0 => String::new(),
@@ -4046,14 +4485,19 @@ impl Model {
     fn answer_ask(&mut self, id: &str, who: &str, choice: &str) {
         let m = self.machine();
         let root = self.chat.lines.iter().find(|l| l.id == id).is_some_and(chat::is_root_ask);
-        if root && !id.starts_with(&format!("{m}-")) {
+        let step = self.chat.lines.iter().find(|l| l.id == id).is_some_and(chat::is_step_ask);
+        if (root || step) && !id.starts_with(&format!("{m}-")) {
             let there = id.split('-').next().unwrap_or("its machine").to_string();
-            self.chat_error = Some(format!("A root command is answered on the machine it would run on: in {there}'s pingpong window, or its phone page."));
+            self.chat_error = Some(format!("A {} is answered on the machine it would run on: in {there}'s pingpong window, or its phone page.", if root { "root command" } else { "step" }));
             return;
         }
         let l = self.chat.line(&m, &format!("you@{m}"), true, chat::Kind::Answer, who, &chat::answer_text(id, choice));
-        if self.chat_post(l).is_ok() && root {
-            self.root_answered(id, choice);
+        if self.chat_post(l).is_ok() {
+            if root {
+                self.root_answered(id, choice);
+            } else if step {
+                self.step_answered(id, choice, "the user");
+            }
         }
     }
 
@@ -4104,6 +4548,56 @@ impl Model {
         }
     }
 
+    /// How the work went (pingpong stats): the period, what the rows are, and the tables.
+    fn stats_ui(&mut self, ui: &mut egui::Ui) {
+        let mut asked = self.stats_of;
+        ui.horizontal_wrapped(|ui| {
+            for (since, text) in crate::stats::PERIODS {
+                if toggle(ui, asked.0 == since, text).clicked() {
+                    asked.0 = since;
+                }
+            }
+            ui.separator();
+            for (by, text) in crate::stats::By::ALL {
+                if toggle(ui, asked.1 == by, format!("By {text}")).clicked() {
+                    asked.1 = by;
+                }
+            }
+        });
+        let ctx = self.ctx.clone();
+        let (cost, read) = self.costs.of(asked.0, move || ctx.request_repaint());
+        let lines = self.chat.lines.len();
+        if asked != self.stats_of || self.stats_seen.as_ref().is_none_or(|(at, len, of, _)| *of != read || at.elapsed().as_secs() >= if *len == lines { 60 } else { 10 }) {
+            self.stats_of = asked;
+            self.stats_seen = Some((Instant::now(), lines, read, crate::stats::of(&self.chat.lines, asked.0, asked.1, chat::now(), cost)));
+        }
+        let Some((.., stats)) = &self.stats_seen else { return };
+        egui::ScrollArea::both().id_salt("stats-scroll").auto_shrink([false, false]).show(ui, |ui| {
+            if stats.rows.is_empty() {
+                ui.label(RichText::new("no tasks in this period").small().weak());
+                return;
+            }
+            for table in stats.tables() {
+                ui.add_space(8.0);
+                ui.label(RichText::new(table.title).color(accent()));
+                egui::Grid::new(("stats", table.title)).striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
+                    for c in &table.columns {
+                        ui.label(RichText::new(*c).small().weak());
+                    }
+                    ui.end_row();
+                    for row in &table.rows {
+                        for cell in row {
+                            ui.label(RichText::new(cell).small());
+                        }
+                        ui.end_row();
+                    }
+                });
+            }
+            ui.add_space(8.0);
+            ui.label(RichText::new(&stats.note).small().weak());
+        });
+    }
+
     /// What's in the chat: who's here, the conversation, the box to type in.
     fn chat_body(&mut self, ui: &mut egui::Ui) {
         // two tabs: the chat, and the board (with its new posts counted)
@@ -4114,25 +4608,35 @@ impl Model {
         // (and a third: the files shared in the chat, apart from a tab's own file browser)
         let shared_count = self.shared_files_now().len();
         ui.horizontal(|ui| {
-            if toggle(ui, !self.board_shown && !self.shared_shown, "Chat").clicked() {
+            if toggle(ui, !self.board_shown && !self.shared_shown && !self.stats_shown, "Chat").clicked() {
                 self.board_shown = false;
                 self.shared_shown = false;
+                self.stats_shown = false;
             }
             let board = if new_posts > 0 { format!("Board ({new_posts} new)") } else { "Board".to_string() };
-            if toggle(ui, self.board_shown && !self.shared_shown, board).on_hover_text("A forum shared by you and every agent: categories, threads, posts").clicked() {
+            if toggle(ui, self.board_shown && !self.shared_shown && !self.stats_shown, board).on_hover_text("A forum shared by you and every agent: categories, threads, posts").clicked() {
                 self.board_shown = true;
                 self.shared_shown = false;
+                self.stats_shown = false;
             }
             let shared = if shared_count > 0 { format!("Shared ({shared_count})") } else { "Shared".to_string() };
-            if toggle(ui, self.shared_shown, shared).on_hover_text("The files shared in the chat (pingpong send), screenshots and downloads: open them, save a copy, open one on the other machine").clicked() {
+            if toggle(ui, self.shared_shown && !self.stats_shown, shared).on_hover_text("The files shared in the chat (pingpong send), screenshots and downloads: open them, save a copy, open one on the other machine").clicked() {
                 self.shared_shown = true;
+                self.stats_shown = false;
+            }
+            if toggle(ui, self.stats_shown, "Stats").on_hover_text("How the work went: how tasks ended, how long they took, what waited, and what needed you").clicked() {
+                self.stats_shown = true;
             }
         });
         // (kept, so the window opens as it was left)
-        let tab = if self.shared_shown { "shared" } else if self.board_shown { "board" } else { "chat" };
+        let tab = if self.stats_shown { "stats" } else if self.shared_shown { "shared" } else if self.board_shown { "board" } else { "chat" };
         if self.cfg.settings.chat_tab != tab || self.cfg.settings.shared_by_type != self.shared_by_type {
             (self.cfg.settings.chat_tab, self.cfg.settings.shared_by_type) = (tab.to_string(), self.shared_by_type);
             self.save();
+        }
+        if self.stats_shown {
+            self.stats_ui(ui);
+            return;
         }
         if self.shared_shown {
             self.shared_ui(ui);
@@ -4274,6 +4778,7 @@ impl Model {
                 let rich = if mine.iter().any(|o| o.stuck.is_some()) { rich.color(WARN()) } else { rich };
                 let far_m = (*m != here).then(|| m.clone());
                 ui.menu_button(rich, |ui| {
+                    ui.label(RichText::new(crate::caps::short(&crate::caps::of(&self.chat.lines, a))).small().weak()).on_hover_text(format!("What it can do, as far as that's known: pingpong caps {a} says how"));
                     if btn(ui, format!("Write to @{a}")).on_hover_text("Put @name in the message box below").clicked() {
                         write_to = Some(a.clone());
                         ui.close();
@@ -4842,7 +5347,23 @@ impl Model {
                     };
                     out += &format!("{}  {}\n", h.title(), line);
                 }
-                Ok(out + &chat::status_shown(&rows, &open, chat::now(), false))
+                Ok(out + &chat::status_shown(&rows, &open, chat::now(), false) + &schedule::shown(&schedule::queued(&self.chat.lines), chat::now()))
+            }
+            // pingpong stats (tab: json, page or nothing, or cost: whether that has been read; arg: the period and what the rows are, a line each, as given)
+            "stats" => {
+                let arg = String::from_utf8_lossy(arg);
+                let (since, by) = arg.split_once('\n').unwrap_or((&arg, ""));
+                let (since, by) = crate::stats::asked(since, by)?;
+                let (cost, _) = self.costs.of(since, || {});
+                if tab == "cost" {
+                    return Ok(if cost.is_some() { "read" } else { "reading" }.into());
+                }
+                let s = crate::stats::of(&self.chat.lines, since, by, chat::now(), cost);
+                Ok(match tab {
+                    "json" => s.json(),
+                    "page" => s.page(),
+                    _ => s.shown(),
+                })
             }
             // pingpong tasks: arg is a word a line (json, stuck, agent NAME)
             "tasks" => {
@@ -4852,6 +5373,9 @@ impl Model {
                 let all = chat::tasks(&self.chat.lines);
                 if has("trees") {
                     return Ok(chat::requests_json(&all, chat::now()));
+                }
+                if has("times") {
+                    return Ok(crate::cost::tasks_json(&all));
                 }
                 if let Some(id) = words.lines().find_map(|l| l.strip_prefix("request ")) {
                     return chat::request_shown(&all, id.trim(), chat::now());
@@ -4879,6 +5403,13 @@ impl Model {
                 }
                 self.tools_verb(tab, &who, words, &repo)
             }
+            // which task that would close (arg: as close-task's): its id
+            "task-to-close" => {
+                let text = String::from_utf8_lossy(arg).to_string();
+                let (who, rest) = text.split_once('\n').unwrap_or((text.as_str(), ""));
+                chat::task_to_close(&self.chat.lines, &who.trim().to_lowercase(), rest, chat::now()).map(|(task, _)| task.id)
+            }
+            // (done: the points of its report may follow, a line each)
             "close-task" => {
                 let text = String::from_utf8_lossy(arg).to_string();
                 let (who, rest) = text.split_once('\n').unwrap_or((text.as_str(), ""));
@@ -4886,6 +5417,7 @@ impl Model {
                 if !chat::good_name(&who) {
                     return Err(format!("pingpong {tab} is for an agent: whose task? (--from NAME)"));
                 }
+                let (rest, points) = if tab == "done" { rest.split_once('\n').unwrap_or((rest, "")) } else { (rest, "") };
                 let (task, summary) = chat::task_to_close(&self.chat.lines, &who, rest, chat::now())?;
                 if summary.is_empty() {
                     return Err(format!("say what was done, or why it failed or is stuck: pingpong {tab} \"...\""));
@@ -4894,6 +5426,10 @@ impl Model {
                 if tab == "blocked" {
                     let l = self.chat.line(&m, &who, false, chat::Kind::Blocked, &task.from, &chat::blocked_text(&task.id, &summary));
                     return self.chat_post(l).map(|_| format!("marked {} blocked (it stays open; done, failed or anything you say clears it): {}\n", task.id, task.text.chars().take(80).collect::<String>()));
+                }
+                if let Some(report) = crate::report::kept_text(&task.id, points, &crate::report::others(&self.chat.lines, &task.id)) {
+                    let l = self.chat.line(&m, &who, false, chat::Kind::Got, "", &report);
+                    self.chat_post(l)?;
                 }
                 let l = self.chat.line(&m, &who, false, chat::Kind::Done, &task.from, &chat::done_text(&task.id, tab == "done", &summary));
                 self.chat_post(l).map(|_| format!("{} {}: {}\n", if tab == "done" { "closed" } else { "closed as failed" }, task.id, task.text.chars().take(80).collect::<String>()))
@@ -5024,6 +5560,21 @@ impl Model {
                     let id = l.id.clone();
                     return self.chat_post(l).map(|_| format!("{id}\n"));
                 }
+                // (order any --needs: the agent is picked here, and the answer says which)
+                let picked = match to.strip_prefix("any ").filter(|_| kind == chat::Kind::Order) {
+                    Some(needs) => Some(self.pick_agent(needs, from)?),
+                    None => None,
+                };
+                let to = picked.clone().unwrap_or(to);
+                // (an agent's message, not the person's: past the cap it's cut, and says so; secrets go first,
+                // or half of one could be left at the cut)
+                let capped;
+                let text = if !from.is_empty() && matches!(kind, chat::Kind::Say | chat::Kind::Order) {
+                    capped = crate::limits::cut(&crate::redact::redact(text), self.cfg.settings.message_kb as usize * 1024);
+                    capped.as_str()
+                } else {
+                    text
+                };
                 if kind == chat::Kind::Board && text.len() > chat::BOARD_MAX {
                     return Err(format!("the board holds {} bytes at most, and that's {}: nothing was changed", chat::BOARD_MAX, text.len()));
                 }
@@ -5037,8 +5588,8 @@ impl Model {
                 let who = if from.is_empty() { format!("you@{m}") } else { from.to_string() };
                 // a long say goes as a report: its first sentence here, all of it in a shared file
                 if kind == chat::Kind::Say && text.chars().count() > chat::SAY_MAX {
-                    let (stored, _) = chat::store_bytes(&chat::files_dir(), "message.txt", text.as_bytes())?;
-                    let short = chat::report_text("", text, &stored);
+                    let (stored, _) = chat::store_text(&chat::files_dir(), "message.txt", text)?;
+                    let short = chat::report_text("", &crate::redact::redact(text), &stored);
                     let l = self.chat.line(&m, &who, from.is_empty(), chat::Kind::File, "", &chat::file_text(&stored, text.len() as u64, "the whole message"));
                     self.chat_post(l)?;
                     return self.chat_say(&who, from.is_empty(), &to, &short).map(|_| format!("That was over {} characters: the chat has its first sentence, and the whole of it is in a file.\n", chat::SAY_MAX));
@@ -5048,8 +5599,12 @@ impl Model {
                     let all: Vec<String> = self.agents.iter().cloned().chain(self.far_agents().into_iter().map(|(m, a)| format!("{a} (on {m})"))).collect();
                     if all.is_empty() { "No agents are running.".to_string() } else { format!("Running: {}", all.join(", ")) }
                 };
-                // (an order, a stop or an end for nobody: refused, and said so to whoever asked)
-                if matches!(kind, chat::Kind::Order | chat::Kind::Stop | chat::Kind::Kill) {
+                // (from the person, it's a switch: see Kind::Model)
+                if kind == chat::Kind::Model && from.is_empty() && !chat::good_model(text) {
+                    return Err("pingpong agent model NAME MODEL: the model's name as the agent's program knows it, in one word".into());
+                }
+                // (an order, a stop, an end or a switch for nobody: refused, and said so to whoever asked)
+                if matches!(kind, chat::Kind::Order | chat::Kind::Stop | chat::Kind::Kill) || (kind == chat::Kind::Model && from.is_empty()) {
                     let name = to.trim().trim_start_matches('@').to_lowercase();
                     if !known(&name) {
                         return Err(format!("there's no agent called {name}: nothing was {}. {}", if kind == chat::Kind::Order { "sent" } else { "done" }, running()));
@@ -5077,7 +5632,7 @@ impl Model {
                     } else {
                         String::new()
                     };
-                    return self.chat_say(&who, from.is_empty(), &to, text).map(|_| first + &warn + &urgent);
+                    return self.chat_say(&who, from.is_empty(), &to, text).map(|_| picked.map(|name| format!("Given to {name}.\n")).unwrap_or_default() + &first + &warn + &urgent);
                 }
                 let l = self.chat.line(&m, &who, from.is_empty(), kind, &to, text);
                 self.chat_post(l).map(|_| String::new())
@@ -5088,7 +5643,12 @@ impl Model {
                 let mut parts = text.splitn(3, '\n');
                 let (from, path, words) = (parts.next().unwrap_or("").trim().to_string(), parts.next().unwrap_or("").trim().to_string(), parts.next().unwrap_or("").trim().to_string());
                 let source = PathBuf::from(&path);
-                let (stored, size) = chat::store_file(&chat::files_dir(), &source)?;
+                // (a report's text goes without its secrets; a file is shared as it is)
+                let body = if verb == "report" { std::fs::read_to_string(&source).ok().map(|t| crate::redact::redact(&t)) } else { None };
+                let (stored, size) = match &body {
+                    Some(t) => chat::store_text(&chat::files_dir(), &source.file_name().unwrap_or_default().to_string_lossy(), t)?,
+                    None => chat::store_file(&chat::files_dir(), &source)?,
+                };
                 let m = self.machine();
                 let who = if from.is_empty() { format!("you@{m}") } else { from };
                 if verb == "file" {
@@ -5097,7 +5657,7 @@ impl Model {
                     return Ok(format!("Shared {} ({}): pingpong files shows where it is.\n", chat::original_name(&stored), chat::file_size(size)));
                 }
                 // a report: the file, then its summary (or its first line) as the message, naming the file
-                let body = String::from_utf8_lossy(&std::fs::read(&source).unwrap_or_default()).to_string();
+                let body = body.unwrap_or_else(|| String::from_utf8_lossy(&std::fs::read(&source).unwrap_or_default()).to_string());
                 let l = self.chat.line(&m, &who, who.starts_with("you@"), chat::Kind::File, "", &chat::file_text(&stored, size, "the full report"));
                 self.chat_post(l)?;
                 let short = chat::report_text(&words, &body, &stored);
@@ -5166,6 +5726,35 @@ impl Model {
                 let l = self.chat.line(&m, &who, human, chat::Kind::Open, &machine, &clip::open_text(&target));
                 self.chat_post(l)?;
                 Ok(if human { format!("Opening it on {machine}.\n") } else { format!("Asked {machine} to open it: it opens when the person there presses Open in the chat.\n") })
+            }
+            // pingpong caps (tab: empty; NAME or nothing, then "json" or nothing); pingpong caps set (tab: the agent, its words checked)
+            "caps" if !tab.is_empty() => {
+                let (name, text) = (tab.trim().to_lowercase(), String::from_utf8_lossy(arg).into_owned());
+                if !chat::good_name(&name) {
+                    return Err("pingpong caps set is for an agent (--from NAME)".into());
+                }
+                let words: Vec<String> = text.lines().skip(1).map(String::from).collect();
+                let l = self.chat.line(&self.machine(), &name, false, chat::Kind::Got, "", &crate::caps::declared_text(&words)?);
+                self.chat_post(l)?;
+                if !config::staging() {
+                    self.write_caps();
+                }
+                Ok(crate::caps::shown(&name, &self.machine(), &crate::caps::of(&self.chat.lines, &name)))
+            }
+            "caps" => {
+                let arg = String::from_utf8_lossy(arg);
+                let (name, json) = arg.split_once('\n').unwrap_or((&arg, ""));
+                if !config::staging() {
+                    self.write_caps();
+                }
+                let all: Vec<_> = self.all_agents().into_iter().filter(|(_, a)| name.is_empty() || a == name).map(|(m, a)| { let c = crate::caps::of(&self.chat.lines, &a); (a, m, c) }).collect();
+                match all.as_slice() {
+                    [] if !name.is_empty() => Err(format!("there's no agent called {name} running (pingpong status shows them)")),
+                    _ if json == "json" => Ok(crate::caps::json(&all)),
+                    [(a, m, c)] if !name.is_empty() => Ok(crate::caps::shown(a, m, c)),
+                    [] => Ok("No agents are running.\n".into()),
+                    _ => Ok(all.iter().map(|(a, m, c)| format!("{a} (on {m}): {}\n", crate::caps::short(c))).collect()),
+                }
             }
             // pingpong listen NAME, asked every second and a half: NAME counts as an agent here while it
             // asks; what's waiting for it is taken (empty: nothing yet). First time on an older
@@ -5418,17 +6007,122 @@ impl Model {
                     return Err("root commands are turned off here (Settings > This machine > Let agents ask for root commands): nothing was asked".into());
                 }
                 let words: Vec<String> = String::from_utf8_lossy(arg).split('\n').map(str::to_string).collect();
-                let words: Vec<String> = if words.len() == 1 && words[0].is_empty() { Vec::new() } else { words };
+                let mut words: Vec<String> = if words.len() == 1 && words[0].is_empty() { Vec::new() } else { words };
+                // (whose yes the asker's rules want: see control.rs)
+                let rule = match words.first().map(String::as_str) {
+                    Some("--lead") => Some(crate::rules::Who::Lead),
+                    Some("--person") => Some(crate::rules::Who::Person),
+                    _ => None,
+                };
+                if rule.is_some() {
+                    words.remove(0);
+                }
                 chat::root_words(&words)?;
+                // (what's shown is what runs: a command that can't be shown whole isn't asked)
+                let whole = words.join(" ");
+                if crate::redact::redact(&whole) != whole {
+                    return Err("that command holds what looks like a password or a key, which the chat doesn't show: put it in a file only you can read, and name the file".into());
+                }
                 if chat::root_program().is_none() {
                     return Err("sudoplz isn't on this machine's PATH or in ~/.local/bin: pingpong root runs commands through it".into());
                 }
                 let m = self.machine();
                 let l = self.chat.line(&m, &who, false, chat::Kind::Ask, chat::ROOT_TO, &chat::root_ask_text(&m, &words));
                 let id = l.id.clone();
+                let shown = chat::root_shown(&words);
                 self.root_pending.insert(id.clone(), words);
                 self.chat_post(l)?;
+                if let Some(rule) = rule {
+                    self.root_who.insert(id.clone(), rule);
+                }
+                if rule == Some(crate::rules::Who::Lead) {
+                    self.tell_lead(&who, &format!("{who} asks to run as root on {m}: {shown}. On {m}: pingpong root-answer {id} run|refuse \"why\""));
+                }
                 Ok(format!("{id}\nasked the user. Their answer comes to you like any answer; on a yes the command runs once, and what it printed follows.\n"))
+            }
+            // an agent's shell command is on the list (tab: who; arg: the rule, the folder, then the
+            // command): the person is asked, and its hook comes back for the answer (approve-state)
+            "approve" => {
+                let who = tab.trim().to_lowercase();
+                let text = String::from_utf8_lossy(arg).to_string();
+                let mut parts = text.splitn(3, '\n');
+                let (rule, cwd, command) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+                if who.is_empty() || command.trim().is_empty() {
+                    return Err("a step is an agent's command".into());
+                }
+                let m = self.machine();
+                let (lead, rule) = rule.strip_prefix(crate::approve::LEAD).map_or((false, rule), |r| (true, r));
+                let shown = crate::approve::question(&m, rule, cwd, command)?;
+                let l = self.chat.line(&m, &who, false, chat::Kind::Ask, chat::STEP_TO, &chat::ask_text(&shown, &[chat::ROOT_RUN.to_string(), chat::ROOT_REFUSE.to_string()]));
+                let id = l.id.clone();
+                self.steps_over(); // (a last run's are closed first)
+                self.steps.get_or_insert_default().insert(id.clone(), crate::approve::Step { lead, ..crate::approve::Step::new(&who, &shown) });
+                self.chat_post(l)?;
+                if lead {
+                    self.tell_lead(&who, &format!("{who} asks: {shown}. A rule leaves it to you, or the user: pingpong approve {id} run|refuse \"why\""));
+                }
+                Ok(id)
+            }
+            // the lead answers a step a rule leaves to it (tab: the step; arg: who, the choice, why)
+            "step-lead" => {
+                let text = String::from_utf8_lossy(arg).to_string();
+                let mut parts = text.splitn(3, '\n').map(str::trim);
+                let (from, choice, why) = (parts.next().unwrap_or("").to_lowercase(), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+                let (id, m) = (tab.trim().to_string(), self.machine());
+                let Some(ask) = chat::open_asks(&self.chat.lines).into_iter().find(|l| l.id == id && chat::is_step_ask(l)).map(|l| l.from.clone()) else {
+                    return Err(format!("no step {id} is waiting for an answer"));
+                };
+                if !id.starts_with(&format!("{m}-")) {
+                    let there = id.split('-').next().unwrap_or_default().to_string();
+                    return Err(format!("a step is answered on the machine it would run on: {there}"));
+                }
+                self.steps_over();
+                let lead = self.derived().lead.clone();
+                if !self.agents.contains(&from) {
+                    return Err(format!("{from} isn't running on {m}"));
+                }
+                let step = self.steps.get_or_insert_default().get(&id).ok_or("that step isn't waiting any more")?;
+                let may = crate::approve::lead_may(step, &lead, &from, choice, why);
+                crate::phone::record(&from, &format!("approve {id}"), &may.as_ref().map_or_else(|e| format!("refused: {e}"), |_| format!("{choice}: {why}")));
+                may?;
+                let l = self.chat.line(&m, &from, false, chat::Kind::Answer, &ask, &chat::answer_text(&id, choice));
+                self.chat.add(l);
+                self.chat_note(&format!("the lead, {from}, answered {ask}'s step, as the rules let it: {choice}. Why: {why}"));
+                self.step_answered(&id, choice, &format!("the lead, {from},"));
+                Ok(format!("answered {id}: {choice}\n"))
+            }
+            // whether another agent is on a file (tab: who asks; arg: the repository, the copy, the path)
+            "others-on" => {
+                let text = String::from_utf8_lossy(arg).into_owned();
+                let p: Vec<&str> = text.splitn(3, '\n').collect();
+                let [repo, copy, path] = p[..] else { return Err("a file is: repository, copy, path".into()) };
+                let at = crate::claims_files::Place { repo: repo.into(), copy: format!("{}:{copy}", self.machine()), path: crate::redact::redact(path) };
+                Ok(crate::claims_files::others(&self.chat.lines, chat::now(), &tab.trim().to_lowercase(), &at).unwrap_or_default())
+            }
+            // an agent's tool wrote a file (tab: who; arg: its task or "-", the repository, the copy, the path)
+            "wrote" => {
+                let (who, text) = (tab.trim().to_lowercase(), String::from_utf8_lossy(arg).into_owned());
+                let p: Vec<&str> = text.splitn(4, '\n').collect();
+                let [task, repo, copy, path] = p[..] else { return Err("a file written is: task, repository, copy, path".into()) };
+                if !chat::good_name(&who) || path.is_empty() || path.contains('\n') {
+                    return Err("whose file, and which?".into());
+                }
+                self.file_written(&who, task, crate::claims_files::Place { repo: repo.into(), copy: copy.into(), path: crate::redact::redact(path) }).map(|_| String::new())
+            }
+            "lead-name" => Ok(self.derived().lead.clone()),
+            "approve-state" => {
+                self.steps_over();
+                let steps = self.steps.get_or_insert_default();
+                let Some(s) = steps.get_mut(tab.trim()) else { return Ok("pingpong was started again before the user answered: run it again to ask again".into()) };
+                s.polled = Instant::now();
+                Ok(match &s.verdict {
+                    None => "wait".to_string(),
+                    Some(v) => {
+                        let v = v.clone().map(|_| "run".to_string()).unwrap_or_else(|why| why);
+                        steps.remove(tab.trim());
+                        v
+                    }
+                })
             }
             // the phone app's background check (phone.rs, GET news): arg: since (the chat's length it last saw)
             "news" => {
@@ -5474,7 +6168,11 @@ impl Model {
                     return Err(e);
                 }
                 let now = chat::now();
-                let wait = self.cfg.settings.root_lead_minutes.max(1) * 60;
+                let wait = match self.root_who.get(&ask.id) {
+                    Some(crate::rules::Who::Lead) => 0,
+                    Some(_) => return Err("the rules leave that root command to the user alone".into()),
+                    None => self.cfg.settings.root_lead_minutes.max(1) * 60,
+                };
                 let check = chat::root_lead_may(&ask, &lead, &from, &choice, &why, now, wait, &self.machine());
                 if let Err(e) = check {
                     crate::phone::record(&from, &format!("root-answer {}", ask.id), &format!("refused: {e}"));
@@ -5487,19 +6185,28 @@ impl Model {
                 self.chat.add(l.clone());
                 let held = self.as_held(&l);
                 let _ = chat::inbox_add(&chat::inbox_dir(), &ask.from, &held);
-                self.root_say(&ask.from, &format!("the lead, {from}, answered {}'s root command for the user (no answer from them in {} min): {choice}. Why: {why}", ask.from, wait / 60));
+                self.root_say(&ask.from, &format!("the lead, {from}, answered {}'s root command{}: {choice}. Why: {why}", ask.from, if wait == 0 { ", as the rules let it".to_string() } else { format!(" for the user (no answer from them in {} min)", wait / 60) }));
                 crate::phone::record(&from, &format!("root-answer {}", ask.id), &format!("{choice} for the user: {why}"));
                 self.root_answered(&ask.id, &choice);
                 Ok(format!("answered {} for the user: {choice}\n", ask.id))
             }
-            "answer" | "root-answer" => {
+            // (phone-answer: the phone page's, likewise refused by the command channel)
+            "answer" | "root-answer" | "phone-answer" => {
                 let choice = String::from_utf8_lossy(arg).trim().to_string();
                 if verb == "root-answer" && !tab.trim().starts_with(&format!("{}-", self.machine())) {
                     let there = tab.trim().split('-').next().unwrap_or("its machine").to_string();
                     return Err(format!("a root command is answered on the machine it would run on: {there}'s window or phone page"));
                 }
-                if verb == "answer" && chat::open_asks(&self.chat.lines).into_iter().any(|l| l.id == tab.trim() && chat::is_root_ask(l)) {
+                if verb != "root-answer" && chat::open_asks(&self.chat.lines).into_iter().any(|l| l.id == tab.trim() && chat::is_root_ask(l)) {
                     return Err("a root command is approved only in the pingpong window itself, or on its phone page (or by the lead after the wait: pingpong root-answer)".into());
+                }
+                let step = chat::open_asks(&self.chat.lines).into_iter().any(|l| l.id == tab.trim() && chat::is_step_ask(l));
+                if step && verb == "answer" {
+                    return Err("a step is approved only in the pingpong window itself, or on its phone page".into());
+                }
+                if step && !tab.trim().starts_with(&format!("{}-", self.machine())) {
+                    let there = tab.trim().split('-').next().unwrap_or("its machine").to_string();
+                    return Err(format!("a step is answered on the machine it would run on: {there}'s window or phone page"));
                 }
                 let ask = chat::open_asks(&self.chat.lines).into_iter().find(|l| l.id == tab.trim()).map(|l| (l.id.clone(), l.from.clone(), chat::read_ask(&l.text).1));
                 match ask {
@@ -5510,6 +6217,9 @@ impl Model {
                         // (root-answer: the phone page, by its signed-in owner; the command channel refuses it)
                         if verb == "root-answer" {
                             self.root_answered(&id, &choice);
+                        }
+                        if step {
+                            self.step_answered(&id, &choice, "the user");
                         }
                         Ok(String::new())
                     }
@@ -5628,7 +6338,13 @@ impl Model {
                     let _ = self.chat_post(l);
                 }
                 let total = self.chat.lines.len();
-                Ok(format!("{total} {} {} {} {}\n{}", self.machine(), chat::names(&self.agents), chat::names(&self.busy), crate::usage::packed(&self.usage.figures()), chat::pack(&self.chat.lines[from.min(total)..])))
+                let asked = chat::Swap::find(first);
+                let machine = first.split_whitespace().nth(1).unwrap_or("");
+                let (numbers, lines) = match asked.and_then(|a| self.chat.answer(&a, machine)) {
+                    Some((swap, lines)) => (format!(" {}", swap.write()), lines),
+                    None => (String::new(), chat::pack(&self.chat.lines[from.min(total)..])),
+                };
+                Ok(format!("{total} {} {} {} {}{numbers}\n{lines}", self.machine(), chat::names(&self.agents), chat::names(&self.busy), crate::usage::packed(&self.usage.figures())))
             }
             other => Err(format!("there's no '{other}' command")),
         }
@@ -6239,6 +6955,14 @@ impl Model {
                         ui.add(egui::DragValue::new(&mut s.health_minutes).range(1..=240).suffix(" min"));
                     });
                     ui.horizontal(|ui| {
+                        ui.label("Close open tasks with nothing on them after").on_hover_text("An open task nobody has said a word about for this long closes as expired, and whoever gave it is told. 0: never.");
+                        ui.add(egui::DragValue::new(&mut s.task_days).range(0..=365).suffix(" days"));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Drop branches waiting to be merged after").on_hover_text("A branch in the merge queue for longer than this leaves it, and the agent that said it was ready is told. 0: never.");
+                        ui.add(egui::DragValue::new(&mut s.queue_days).range(0..=365).suffix(" days"));
+                    });
+                    ui.horizontal(|ui| {
                         ui.label("Agents' context window").on_hover_text("How full an agent is (pingpong status, and Agents in the side panel) is measured against this. A session's transcript names its model but not its window, so 0 works it out: a million for a 1M session, or once one has gone past 200k; else 200k. Each figure says the window it assumed.");
                         ui.add(egui::DragValue::new(&mut s.context_limit).range(0..=10_000_000).speed(1000.0).suffix(" tokens"));
                     });
@@ -6252,6 +6976,39 @@ impl Model {
                     ui.horizontal(|ui| {
                         ui.label("Agents run").on_hover_text("Empty: Claude Code (a Remote Control session that goes on with its conversation after a restart). Or another program's command, e.g. aider or codex: it's started in the agent's terminal and told who it is through its inbox. pingpong can't see its prompt, so a message is typed in once its screen has been still for a couple of seconds. It needs pingpong on its PATH to answer.");
                         { let r = ui.add(egui::TextEdit::singleline(&mut s.agent_command).desired_width(180.0).hint_text("Claude Code")); inset(ui, r) };
+                    });
+                    ui.collapsing("Agents' steps that wait for your yes", |ui| {
+                        ui.label(RichText::new("One a line; empty: none. NAME WORD... is a command, -x an option it must have, !-x one it must not, OUTSIDE a path outside the agent's folder, A | B a pipe.").small().weak());
+                        { let r = ui.add(egui::TextEdit::multiline(&mut s.approve_steps).code_editor().desired_width(260.0).desired_rows(8)); inset(ui, r) };
+                        if small_btn(ui, "Back to the usual list").clicked() {
+                            s.approve_steps = crate::approve::DEFAULT_LIST.to_string();
+                        }
+                        ui.label(RichText::new("Who says yes, in every project. One a line: ACTION WHO, e.g. push lead. WHO: anyone, lead, person, nobody. pingpong rules lists the actions.").small().weak());
+                        { let r = ui.add(egui::TextEdit::multiline(&mut s.rules).code_editor().desired_width(260.0).desired_rows(3)); inset(ui, r) };
+                    }).header_response.on_hover_text("Before a Claude Code agent runs one of these, you're asked: run or refuse, in the yellow bar and on the phone page. No answer in 10 minutes refuses it. pingpong agent start NAME --approve off turns it off for an agent.");
+                    ui.horizontal(|ui| {
+                        ui.label("Each agent may use").on_hover_text("The most memory, and processes and threads, one agent and everything it starts may use. An agent over a cap is stopped, alone, and the chat says why. 0: no cap. Linux and WSL; agents started from now on. For one agent: pingpong agent start NAME --mem 4G --procs 512.");
+                        ui.add(egui::DragValue::new(&mut s.agent_memory_mb).range(0..=1_048_576).speed(64.0).custom_formatter(|n, _| if n == 0.0 { "any memory".into() } else { format!("{n:.0} MB") }));
+                        ui.add(egui::DragValue::new(&mut s.agent_procs).range(0..=100_000).custom_formatter(|n, _| if n == 0.0 { "any processes".into() } else { format!("{n:.0} processes") }));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("One --turns run may take").on_hover_text("For an agent that is a program run once per message (--turns): a run still going after this long is stopped, and the chat says so (0: no limit). What it prints past the second figure is cut, and marked. Agents started from now on.");
+                        ui.add(egui::DragValue::new(&mut s.turn_minutes).range(0..=10_080).custom_formatter(|n, _| if n == 0.0 { "any time".into() } else { format!("{n:.0} min") }));
+                        ui.label("and print");
+                        ui.add(egui::DragValue::new(&mut s.turn_output_kb).range(1..=100).suffix(" KB"));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("At work at once").on_hover_text("How many of this machine's agents may be working at the same time, and how many on one provider's models (on any machine). An order past that waits as queued, the highest priority first, then the oldest, and is handed over when one is done. 0: no limit. An urgent order doesn't wait, nor what's said to all.");
+                        ui.add(egui::DragValue::new(&mut s.working_most).range(0..=1000).custom_formatter(|n, _| if n == 0.0 { "any here".into() } else { format!("{n:.0} here") }));
+                        ui.add(egui::DragValue::new(&mut s.provider_most).range(0..=1000).custom_formatter(|n, _| if n == 0.0 { "any a provider".into() } else { format!("{n:.0} a provider") }));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Keep free on this machine").on_hover_text("An order to an idle agent here waits while less memory than this is free, and the chat says so. 0: never.");
+                        ui.add(egui::DragValue::new(&mut s.headroom_mb).range(0..=1_048_576).speed(16.0).custom_formatter(|n, _| if n == 0.0 { "nothing".into() } else { format!("{n:.0} MB") }));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("An agent's message is at most").on_hover_text("A message or order from an agent that's longer is cut there, and ends with how much went. Yours are never cut. (A long message is still a shared file, with its first sentence in the chat.)");
+                        ui.add(egui::DragValue::new(&mut s.message_kb).range(2..=1024).suffix(" KB"));
                     });
                     ui.checkbox(&mut s.agent_orders, "Let agents give each other orders in the chat").on_hover_text("pingpong order NAME \"a task\", run by an agent, is typed into the other agent's prompt. Off: only what you write reaches an agent. Either way, an agent working on another's order can't hand work on, and there's a limit of a few a minute.");
                 });
@@ -6584,6 +7341,8 @@ impl Tab {
             stats_at: None,
             chat_sent: 0,
             chat_got: 0,
+            chat_far: FarLog::Unknown,
+            chat_skip: HashSet::new(),
             chat_at: None,
             chat_in: Vec::new(),
             far: None,
@@ -6809,21 +7568,40 @@ impl Tab {
                     self.chat_notes.push(format!("{name} couldn't start on {}: {}", self.host.title(), text.trim()));
                 }
             }
-            Waiting::Chat(sent) => {
+            Waiting::Chat(sent, ahead) => {
                 // the answer: how many lines they have, then the ones we hadn't seen (as hex)
                 // (PowerShell can print lines of its own around it, and even into it: see sync_answer)
                 let answer = chat::sync_answer(&text);
                 let parsed = answer.as_deref().and_then(|a| a.split_once('\n')).and_then(|(first, lines)| {
                     let mut w = first.split_whitespace();
-                    Some((w.next()?.parse::<usize>().ok()?, w.next().unwrap_or("").to_string(), chat::unnames(w.next().unwrap_or("")), chat::unnames(w.next().unwrap_or("")), crate::usage::unpacked(w.next().unwrap_or("")), lines))
+                    Some((w.next()?.parse::<usize>().ok()?, w.next().unwrap_or("").to_string(), chat::unnames(w.next().unwrap_or("")), chat::unnames(w.next().unwrap_or("")), crate::usage::unpacked(w.next().unwrap_or("")), chat::Swap::find(first), lines))
                 });
                 match (ok, parsed) {
-                    (true, Some((total, machine, agents, busy, usage, lines))) => {
+                    (true, Some((total, machine, agents, busy, usage, swap, lines))) => {
                         self.far_busy = busy;
                         self.far_usage = usage;
                         self.far = (!machine.is_empty()).then_some((machine, agents));
-                        self.chat_sent = sent;
-                        self.chat_got = total;
+                        // (an older pingpong with fewer lines than it had: its log was cut short and it
+                        // started again, so its lines are asked for from the first)
+                        self.chat_got = if swap.is_none() && total >= self.chat_got { total } else { 0 };
+                        self.chat_sent = if swap.is_none() { sent } else { 0 };
+                        self.chat_skip.extend(ahead);
+                        self.chat_far = match swap {
+                            Some(s) if matches!(self.chat_far, FarLog::Unknown | FarLog::Index) && s.had == 0 => FarLog::Met { log: s.log, list: lines.to_string() },
+                            // (another log there, or an older copy of it: what's known of it here no longer holds)
+                            Some(s) if matches!(&self.chat_far, FarLog::Known { log, has, .. } if *log != s.log || s.had < *has) => FarLog::Unknown,
+                            Some(s) => {
+                                let before = match &self.chat_far {
+                                    FarLog::Known { got, .. } => *got,
+                                    _ => {
+                                        self.chat_skip.clear();
+                                        0
+                                    }
+                                };
+                                FarLog::Known { log: s.log, has: s.had, got: before.max(s.to) }
+                            }
+                            None => FarLog::Index,
+                        };
                         // (a line naming a file waits for the file: see take_held)
                         let here = self.here.clone();
                         self.chat_held.extend(lines.lines().filter_map(chat::Line::read).filter(|l| from_elsewhere(l, &here)));
@@ -7083,7 +7861,16 @@ impl Tab {
     }
 
     /// The regular look-in while connected: the machine's load, and the screen view's next picture.
-    fn housekeeping(&mut self, now: Instant, chat: &[chat::Line], me: &str) {
+    fn housekeeping(&mut self, now: Instant, all: &chat::Chat, me: &str) {
+        let chat = &all.lines[..];
+        if let FarLog::Met { log, list } = &self.chat_far {
+            let (skip, left, got) = all.meet(list, me.split_whitespace().next().unwrap_or(""), chat::now());
+            if left > 0 {
+                let there = self.far.as_ref().map_or("the other machine", |(m, _)| m.as_str());
+                self.chat_notes.push(format!("{there} is new to this chat: {left} older lines weren't sent there (the board and what still holds were)"));
+            }
+            (self.chat_skip, self.chat_far) = (skip, FarLog::Known { log: log.clone(), has: 0, got });
+        }
         if self.state != State::Connected {
             return;
         }
@@ -7099,17 +7886,23 @@ impl Tab {
         // the chat: a new line of ours goes at once, and theirs are asked for every couple of seconds
         // (lines that came from the machine at the other end needn't go back to it)
         let theirs = self.far.as_ref().map(|(m, _)| format!("{m}-"));
-        let mut from = self.chat_sent.min(chat.len());
-        while from < chat.len() && theirs.as_ref().is_some_and(|p| chat[from].id.starts_with(p)) {
+        let mut from = match &self.chat_far {
+            FarLog::Unknown | FarLog::Met { .. } => chat.len(),
+            FarLog::Index => self.chat_sent.min(chat.len()),
+            FarLog::Known { has, .. } => all.after(*has),
+        };
+        while from < chat.len() && (self.chat_skip.contains(&chat[from].id) || theirs.as_ref().is_some_and(|p| chat[from].id.starts_with(p))) {
             from += 1;
         }
-        self.chat_sent = from;
+        if matches!(self.chat_far, FarLog::Index) {
+            self.chat_sent = from;
+        }
         // (after a failure chat_at is in the future, which makes `since` zero: nothing is hurried then)
         let since = self.chat_at.map(|t| now.saturating_duration_since(t));
         let due = since.is_none_or(|d| d > Duration::from_secs(2) || (from < chat.len() && d > Duration::from_millis(150)));
         // (a staging window's, or a second window's on this computer, stays its own: see chat::isolation)
         self.here = me.to_string();
-        if self.os.is_some() && due && chat::chat_isolated().is_none() && !self.waiting.values().any(|w| matches!(w, Waiting::Chat(_))) {
+        if self.os.is_some() && due && chat::chat_isolated().is_none() && !self.waiting.values().any(|w| matches!(w, Waiting::Chat(..))) {
             self.chat_at = Some(now);
             // (a few at a time: it all has to fit on a command line)
             let mut end = from;
@@ -7119,7 +7912,25 @@ impl Tab {
             // command line: a swap carries what fits, and a line that can't fit alone is passed over
             // rather than tried, and failed, every half minute for ever)
             let limits = chat::sync_limits(self.is_windows());
+            // (what was just said goes ahead of a long backlog. Only talk: of what holds until it's changed,
+            // the last to come is what counts, so that keeps its place)
+            let mut ahead: Vec<String> = Vec::new();
+            if matches!(self.chat_far, FarLog::Known { .. }) && chat[from..].iter().map(|l| l.text.len()).sum::<usize>() > limits.0 {
+                let now = chat::now();
+                for l in chat[from..].iter().filter(|l| l.time + chat::FRESH_SECS > now && l.id.starts_with(&ours)) {
+                    let talk = matches!(l.kind, chat::Kind::Say | chat::Kind::Order | chat::Kind::Stop | chat::Kind::Kill) && chat::files_in(l).is_empty();
+                    let line = l.write() + "\n";
+                    if talk && !self.chat_skip.contains(&l.id) && chat::fit(text.len(), line.len(), limits) == chat::Fit::Add {
+                        text += &line;
+                        ahead.push(l.id.clone());
+                    }
+                }
+            }
             while end < chat.len() {
+                if self.chat_skip.contains(&chat[end].id) || ahead.contains(&chat[end].id) {
+                    end += 1;
+                    continue;
+                }
                 // a line of ours that names a shared file goes once the file is there
                 if chat[end].id.starts_with(&ours) && !chat::file_expired(&chat[end]) {
                     let dir = chat::files_dir();
@@ -7146,12 +7957,21 @@ impl Tab {
             }
             let hex = if text.is_empty() { "-".to_string() } else { chat::hex(text.as_bytes()) };
             let got = self.chat_got;
+            // (sent to an older pingpong too, which passes over the word: once it's updated, it answers it)
+            let numbers = match &self.chat_far {
+                FarLog::Known { log, has, got } => all.swap(*has, end, Some((log, all.had(log).max(*got)))),
+                _ => all.swap(0, 0, None),
+            };
+            if matches!(self.chat_far, FarLog::Unknown) {
+                end = 0;
+            }
+            let me = format!("{me} {}", numbers.write());
             let command = if self.is_windows() {
                 ssh::powershell(&format!("$p = (Get-Command pp -ErrorAction SilentlyContinue).Source; if (-not $p) {{ $p = \"$env:USERPROFILE\\pingpong\\pp.exe\" }}; & $p chat-sync {got} {hex} {me}; exit $LASTEXITCODE"))
             } else {
                 format!("PATH=\"$HOME/.local/bin:$PATH\" pingpong chat-sync {got} {hex} {me}")
             };
-            self.ask_server(Waiting::Chat(end), |id| Cmd::Exec { id, command });
+            self.ask_server(Waiting::Chat(end, ahead), |id| Cmd::Exec { id, command });
         }
         if let Some(os) = &self.os {
             let due = self.stats_at.is_none_or(|t| now.duration_since(t) > Duration::from_secs(10));
@@ -8058,6 +8878,7 @@ impl Model {
             self.chat_note(&why);
             self.notice = Some(why);
         }
+        self.steps_over();
         while let Ok((agent, id, shown, result)) = self.root_done.1.try_recv() {
             self.root_finished(&agent, &id, &shown, result);
         }
@@ -8207,6 +9028,222 @@ mod tests {
         // and the lead's way is refused for the agent that asked, and for anyone before the wait
         assert!(m.control("root-lead", &ask.id, b"echo\nrun\nmine").is_err());
         assert!(m.root_ran.is_empty());
+
+        // a destructive step (approve.rs) is the same: a line, the command channel's answer and the
+        // lead don't let it through; the window's click and the phone page do, each its own step
+        let step = |m: &mut Model, who: &str, command: &str| m.control("approve", who, format!("git push\n/w\n{command}").as_bytes()).unwrap();
+        let state = |m: &mut Model, id: &str| m.control("approve-state", id, b"").unwrap();
+        let (one, two, three) = (step(&mut m, "kite", "git push"), step(&mut m, "kite", "git push -f"), step(&mut m, "kite", "git push x"));
+        assert!([&one, &two, &three].iter().all(|id| chat::open_asks(&m.chat.lines).iter().any(|l| l.id == **id)), "several wait at once");
+        assert!(m.control("answer", &one, b"run").is_err() && m.control("root-lead", &one, b"echo\nrun\nmine").is_err());
+        assert_eq!(state(&mut m, &one), "wait");
+        let forged = chat::Line { id: format!("{machine}-forged-step"), time: chat::now(), from: format!("you@{machine}"), human: true, kind: chat::Kind::Answer, to: "kite".into(), text: chat::answer_text(&three, chat::ROOT_RUN) };
+        let _ = m.chat_post(forged);
+        assert_eq!(state(&mut m, &three), "wait", "a chat line let a step through");
+        m.answer_ask(&one, "kite", chat::ROOT_RUN);
+        m.control("phone-answer", &two, b"refuse").unwrap();
+        assert_eq!((state(&mut m, &one).as_str(), state(&mut m, &two).as_str()), ("run", "the user refused it"));
+        assert_ne!(state(&mut m, &one), "run", "a yes is for one run");
+        let phoned = step(&mut m, "kite", "git push y");
+        m.control("phone-answer", &phoned, b"run").unwrap();
+        assert_eq!(state(&mut m, &phoned), "run");
+        assert!(chat::inbox_unread(&chat::inbox_dir(), "kite").is_empty(), "the hook has the answer, not the inbox");
+        // its hook gone, a step is closed, and a late yes runs nothing
+        let left = step(&mut m, "kite", "git push z");
+        m.steps.as_mut().unwrap().get_mut(&left).unwrap().polled -= Duration::from_secs(crate::approve::GONE_SECS);
+        m.steps_over();
+        assert!(!chat::open_asks(&m.chat.lines).iter().any(|l| l.id == left));
+        assert!(m.control("phone-answer", &left, b"run").is_err() && state(&mut m, &left) != "run");
+        // steps asked before the window started are closed, not left to be clicked for nothing
+        let before = step(&mut m, "kite", "git push old");
+        m.steps = None;
+        assert!(state(&mut m, &before).contains("started again"));
+        assert!(!chat::open_asks(&m.chat.lines).iter().any(|l| l.id == before));
+        // off is kept with the agent's name, through a rename
+        assert!(crate::approve::is_on("kite"));
+        crate::approve::set("kite", false).unwrap();
+        chat::remember_rename("kite", "wren");
+        assert!(crate::approve::is_on("kite") && !crate::approve::is_on("wren"));
+        crate::approve::set("wren", true).unwrap();
+        assert!(crate::approve::is_on("wren"));
+
+        // an order another machine sends again reaches its agent once: sent twice, sent after it was
+        // read, and sent to a window started again whose chat log is gone. (The agent's session is
+        // down, so nothing is typed: its inbox is what's looked at.)
+        chat::remember(chat::Remembered { name: "dozer".into(), dir: "/w".into(), session: String::new(), command: String::new(), extra: Vec::new() });
+        let line = |n: u32| chat::Line { id: format!("laptop-18ee235d490f54cc-{n}"), time: chat::now(), from: "you@laptop".into(), human: true, kind: chat::Kind::Order, to: "dozer".into(), text: format!("job {n}") };
+        let (one, two) = (line(1), line(2));
+        for l in [&one, &one, &two, &one] {
+            m.chat_post(l.clone()).unwrap();
+        }
+        assert_eq!(chat::inbox_take(&chat::inbox_dir(), "dozer").unwrap().iter().map(|l| l.id.clone()).collect::<Vec<_>>(), [one.id.clone(), two.id.clone()]);
+        drop(m);
+        let _ = std::fs::remove_file(dir.join("chat.log"));
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let mut m = Model::new(&cc, rx);
+        assert!(m.chat.lines.iter().all(|l| l.id != one.id), "this window knows nothing of it");
+        for l in [&one, &two, &line(3)] {
+            m.chat_post(l.clone()).unwrap();
+        }
+        assert_eq!(chat::inbox_take(&chat::inbox_dir(), "dozer").unwrap().iter().map(|l| l.id.clone()).collect::<Vec<_>>(), [line(3).id], "only what's new");
+        old_tasks_go_and_a_free_one_changes_hands(&mut m);
+        what_an_agent_can_do_is_written_once_and_shown(&mut m);
+        two_agents_on_one_file_hear_of_it(&mut m);
+        the_lead_answers_only_what_a_rule_leaves_to_it(&mut m);
+    }
+
+    /// (Part of the test above too: finch is the lead, lark asks.)
+    fn the_lead_answers_only_what_a_rule_leaves_to_it(m: &mut Model) {
+        let machine = m.machine();
+        let named = m.chat.line(&machine, &format!("you@{machine}"), true, chat::Kind::Lead, "finch", "");
+        m.chat_post(named).unwrap();
+        let step = |m: &mut Model, who: &str, rule: &str, n: u32| m.control("approve", who, format!("{rule}\n/w\ngit push {n}").as_bytes()).unwrap();
+        let state = |m: &mut Model, id: &str| m.control("approve-state", id, b"").unwrap();
+        let told = |who: &str| chat::inbox_take_step(&chat::inbox_dir(), who).unwrap().iter().filter(|l| l.text.starts_with("[step]")).map(|l| l.text.clone()).collect::<Vec<_>>();
+        let mine = step(m, "lark", "git push", 1);
+        assert!(told("finch").is_empty(), "the person's alone");
+        assert!(m.control("step-lead", &mine, b"finch\nrun\nit's fine").unwrap_err().contains("waits for the user"));
+        assert_eq!(state(m, &mine), "wait");
+        let left = step(m, "lark", "lead:push, by Settings, line 1", 2);
+        let note = told("finch");
+        assert!(note.len() == 1 && note[0].contains(&left) && note[0].contains("git push 2") && !note[0].contains("lead:"), "{note:?}");
+        for (who, why) in [("lark", "mine"), ("claude", "far"), ("finch", " ")] {
+            assert!(m.control("step-lead", &left, format!("{who}\nrun\n{why}").as_bytes()).is_err(), "{who}");
+        }
+        assert_eq!(state(m, &left), "wait");
+        m.control("step-lead", &left, b"finch\nrun\nthe tests passed").unwrap();
+        assert_eq!(state(m, &left), "run");
+        assert!(m.chat.lines.iter().any(|l| l.text.contains("the lead, finch, answered lark's step") && l.text.contains("the tests passed")));
+        // the person can answer it too, and the lead can't answer its own
+        let (no, own) = (step(m, "lark", "lead:push", 3), step(m, "finch", "lead:push", 4));
+        m.control("step-lead", &no, b"finch\nrefuse\nnot yet").unwrap();
+        assert_eq!(state(m, &no), "the lead, finch, refused it");
+        assert!(m.control("step-lead", &own, b"finch\nrun\nmine").is_err());
+        m.answer_ask(&own, "finch", chat::ROOT_RUN);
+        assert_eq!(state(m, &own), "run");
+
+        // a root command: no wait where a rule says lead, never the lead's where it says person
+        m.cfg.settings.root_requests = true;
+        let root = |m: &mut Model, rule: Option<crate::rules::Who>| {
+            let words = vec!["true".to_string()];
+            let l = m.chat.line(&machine, "lark", false, chat::Kind::Ask, chat::ROOT_TO, &chat::root_ask_text(&machine, &words));
+            m.chat.add(l.clone());
+            m.root_who.extend(rule.map(|r| (l.id.clone(), r)));
+            l.id
+        };
+        let answer = |m: &mut Model, id: &str| m.control("root-lead", id, b"finch\nrefuse\nnot now");
+        let id = root(m, None);
+        assert!(answer(m, &id).unwrap_err().contains("min more"), "as it always was");
+        let id = root(m, Some(crate::rules::Who::Person));
+        assert!(answer(m, &id).unwrap_err().contains("to the user alone"));
+        let id = root(m, Some(crate::rules::Who::Lead));
+        answer(m, &id).unwrap();
+        m.cfg.settings.root_requests = false;
+    }
+
+    /// (Part of the test above too: lark and finch are this machine's, claude is on a far one.)
+    fn two_agents_on_one_file_hear_of_it(m: &mut Model) {
+        let machine = m.machine();
+        let order = |m: &mut Model, to: &str, text: &str| {
+            let l = m.chat.line(&machine, "claude", false, chat::Kind::Order, to, text);
+            m.chat.add(l.clone());
+            l.id
+        };
+        let (a, b) = (order(m, "lark", "build the page"), order(m, "finch", "fix the page"));
+        let wrote = |m: &mut Model, who: &str, task: &str, copy: &str, path: &str| m.control("wrote", who, format!("{task}\nabc\n{copy}\n{path}").as_bytes()).unwrap();
+        let inbox = |who: &str| chat::inbox_take_step(&chat::inbox_dir(), who).unwrap().iter().filter(|l| l.text.starts_with("[files]")).count();
+        let before = m.chat.lines.len();
+        wrote(m, "lark", &a, "/app", "src/page.rs");
+        wrote(m, "lark", &a, "/app", "src/page.rs");
+        assert_eq!(m.chat.lines.len(), before + 1, "kept once");
+        wrote(m, "finch", &b, "/app", "src/page.rs");
+        wrote(m, "finch", &b, "/app", "src/page.rs");
+        let new = &m.chat.lines[before..];
+        assert_eq!(new.iter().filter(|l| l.kind == chat::Kind::Say && l.text.contains("both changed src/page.rs")).count(), 1);
+        assert_eq!(new.iter().filter(|l| l.kind == chat::Kind::Blocked && l.to == "claude" && l.text.contains("both changed")).count(), 1, "on another machine");
+        assert_eq!((inbox("lark"), inbox("finch"), inbox("finch")), (1, 1, 0), "mid-job, once");
+        assert!(m.tools_verb("claims", "lark", vec![], "").unwrap().contains("src/page.rs  lark ("));
+
+        // several files claimed at once, refused whole when one is held, and let go with the task
+        let claim = |m: &mut Model, who: &str, w: &[&str]| m.tools_verb("claim", who, w.iter().map(|w| w.to_string()).collect(), "");
+        claim(m, "lark", &["@files=2:abc", "src/a.rs", "src/b.rs", "the", "look"]).unwrap();
+        let held = |m: &Model| chat::claims(&m.chat.lines, chat::now()).into_iter().filter(|c| c.agent == "lark").map(|c| (c.area, c.note)).collect::<Vec<_>>();
+        assert_eq!(held(m), [("src/a.rs".to_string(), "the look".to_string()), ("src/b.rs".into(), "the look".into())]);
+        assert!(claim(m, "finch", &["@files=2:abc", "src/c.rs", "src/b.rs"]).is_err());
+        assert!(!chat::claims(&m.chat.lines, chat::now()).iter().any(|c| c.agent == "finch"));
+        m.control("close-task", "done", format!("lark\n{a} it's built").as_bytes()).unwrap();
+        assert!(held(m).is_empty());
+        assert!(!m.tools_verb("claims", "lark", vec![], "").unwrap().contains("src/page.rs"));
+    }
+
+    /// (Part of the test above too. No session is made: the window is only told of one.)
+    fn what_an_agent_can_do_is_written_once_and_shown(m: &mut Model) {
+        chat::remember(chat::Remembered { name: "lark".into(), dir: "/w".into(), session: String::new(), command: "pingpong turns lark ./bot".into(), extra: vec![("sandbox".into(), "read".into())] });
+        m.tmux_agents = vec![("lark".into(), &adapter::Turns as &dyn Adapter)];
+        m.listeners.insert("finch".into(), Instant::now());
+        m.add_listeners();
+        let before = m.chat.lines.len();
+        let finch = m.control("caps", "finch", b"caps\nimages=yes\ncontext=200k\n").unwrap();
+        assert!(finch.contains("images     yes  (declared)") && finch.contains("kind       listen  (known)"), "{finch}");
+        m.write_caps();
+        assert_eq!(m.chat.lines.len(), before + 3, "what's known of each once, and what one declared");
+        assert!(m.chat.lines[before..].iter().all(|l| l.kind.hidden()));
+        assert!(m.control("caps", "finch", b"caps\nkind=turns\n").is_err() && m.control("caps", "", b"nobody\n").is_err());
+        let lark = m.control("caps", "", b"lark\n").unwrap();
+        assert!(lark.contains("kind       turns  (known)") && lark.contains("edits      no  (known)") && lark.contains("runs       unknown"), "{lark}");
+        let both = m.control("caps", "", b"\n").unwrap();
+        assert!(both.contains("finch (on ") && both.contains("): listen, 200k context, images\n"), "{both}");
+        assert!(serde_json::from_str::<serde_json::Value>(&m.control("caps", "", b"\njson").unwrap()).unwrap().as_array().unwrap().len() >= 2);
+    }
+
+    /// (Part of the test above: the settings folder is the whole program's. The agents are on a far
+    /// machine, so nothing here touches tmux.)
+    fn old_tasks_go_and_a_free_one_changes_hands(m: &mut Model) {
+        let (machine, now) = (m.machine(), chat::now());
+        m.callers.insert("farbox".into(), (vec!["claude".into(), "robin".into()], Instant::now()));
+        let put = |m: &mut Model, from: &str, kind: chat::Kind, to: &str, text: &str, time: u64| {
+            let mut l = m.chat.line(&machine, from, false, kind, to, text);
+            l.time = time;
+            m.chat.add(l.clone());
+            l.id
+        };
+        let day = 24 * 3600;
+        put(m, "x", chat::Kind::Done, "y", &chat::done_text("before", true, ""), now - 30 * day);
+        let old: Vec<String> = (0..8).map(|i| put(m, "claude", chat::Kind::Order, "sam", "an old one", now - 20 * day + i)).collect();
+        let taken = put(m, "claude", chat::Kind::Order, "sam", "build the page", now - 7200);
+        put(m, "pingpong", chat::Kind::Got, "sam", &taken, now - 7100);
+        let open = |m: &Model, id: &str| chat::tasks(&m.chat.lines).iter().any(|t| t.id == id && t.state.open());
+
+        let before = m.chat.lines.len();
+        m.expire(now);
+        assert!(old.iter().all(|id| !open(m, id)) && open(m, &taken));
+        assert_eq!(m.chat.lines[before..].iter().filter(|l| !l.kind.hidden()).count(), 1, "a first clean-up is one line");
+        assert!(m.chat.lines.last().unwrap().text.contains("8 open tasks"));
+        m.expire(now);
+        assert_eq!(m.chat.lines.len(), before + 2, "and said once");
+
+        // one at a time: its giver is told, once
+        let one = put(m, "claude", chat::Kind::Order, "sam", "one more", now - 4 * day);
+        m.expire(now);
+        m.expire(now);
+        let told: Vec<&chat::Line> = m.chat.lines.iter().filter(|l| l.kind == chat::Kind::Blocked && l.text.starts_with(&one)).collect();
+        assert_eq!((told.len(), told[0].to.as_str()), (1, "claude"));
+
+        // sam runs nowhere: after the health check's minutes its task is free, and claude hears it once
+        m.watch_gone(now - 600);
+        assert!(m.open_tasks().iter().any(|o| o.task.id == taken && o.stuck.as_deref().is_some_and(|s| s.starts_with("free"))));
+        m.watch_gone(now);
+        m.watch_gone(now + 60);
+        assert_eq!(m.chat.lines.iter().filter(|l| l.text.contains("pingpong reassign")).count(), 1);
+        let give = |m: &mut Model, who: &str, to: &str| m.control("tools", "reassign", format!("{who}\n{taken}\n{to}").as_bytes());
+        assert!(give(m, "robin", "robin").is_err() && give(m, "claude", "nobody").is_err() && open(m, &taken));
+        give(m, "claude", "robin").unwrap();
+        assert!(!open(m, &taken));
+        assert!(chat::tasks(&m.chat.lines).iter().any(|t| t.agent == "robin" && t.text == "build the page" && t.state.open()));
+        // back on a machine in sight: not free
+        m.callers.get_mut("farbox").unwrap().0.push("sam".into());
+        m.watch_gone(now + 120);
+        assert!(m.gone.is_empty());
     }
 
     #[test]

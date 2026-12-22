@@ -1,0 +1,3 @@
+# Any service with an OpenAI-style address, given with --url (no url and no key variable of its own). What each line means: pingpong-api help
+model=default
+format=openai

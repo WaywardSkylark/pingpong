@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! `pingpong agent start` and the start after a reboot, with a folder that isn't there. tmux is a stand-in
+//! that writes down what it's asked: no agent is started.
+#![cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::process::Command;
+
+#[test]
+fn an_agents_folder_has_to_be_there() {
+    let home = std::env::temp_dir().join(format!("pingpong-start-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    let (config, bin, asked) = (home.join("settings"), home.join("bin"), home.join("asked"));
+    for dir in [&config, &bin, &home.join("work/my app")] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    for (name, text) in [("tmux", format!("#!/bin/sh\necho \"$@\" >> '{}'\ncase \"$*\" in *list-*|*has-session*) exit 1;; esac\n", asked.display())), ("pingpong", "#!/bin/sh\n".into()), ("claude", "#!/bin/sh\n".into())] {
+        std::fs::write(bin.join(name), text).unwrap();
+        std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    // SAFETY: this file's only test, before it starts a thread
+    unsafe {
+        for name in ["PINGPONG_AGENT", "PINGPONG_STAGING", "PINGPONG_AGENT_PERMISSIONS", "TMUX", "TMUX_PANE", "XDG_CONFIG_HOME"] {
+            std::env::remove_var(name);
+        }
+        std::env::set_var("PINGPONG_CONFIG_DIR", &config);
+        std::env::set_var("HOME", &home);
+        std::env::set_var("TMUX_TMPDIR", &home);
+        std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+    }
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_pingpong")).args(["agent", "start"]).args(args).current_dir(home.join("work")).output().unwrap();
+        (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr))
+    };
+    let sessions = || std::fs::read_to_string(&asked).unwrap_or_default().lines().filter(|l| l.starts_with("new-session")).map(String::from).collect::<Vec<_>>();
+    let kept = || std::fs::read_to_string(config.join("agents")).unwrap_or_default();
+
+    std::fs::write(home.join("work/file"), "").unwrap();
+    for args in [&["kite", "/nowhere/app", "--ask"][..], &["kite", "/nowhere/app", "--bypass"], &["kite", "~/nowhere", "--turns", "cat"], &["kite", "file", "--run", "cat"]] {
+        let (ok, said) = run(args);
+        assert!(!ok && said.contains(&format!("the folder {} isn't there", args[1])) && said.contains("nothing was started"), "{args:?}: {said}");
+    }
+    assert!(sessions().is_empty() && kept().is_empty(), "{:?} {}", sessions(), kept());
+
+    // one that's there is given in full, however it was named: a restart isn't in the same place
+    for (i, dir) in ["my app", "~/work/my app", "./my app/"].into_iter().enumerate() {
+        let (ok, said) = run(&["kite", dir, "--turns", "cat"]);
+        let full = home.join("work/my app").display().to_string();
+        assert!(ok && sessions().len() == i + 1 && sessions()[i].contains(&format!("-c {full} ")) && kept().starts_with(&format!("kite\t{full}\t")), "{dir}: {said} {:?} {}", sessions(), kept());
+    }
+
+    // after a restart: the one whose folder is gone isn't started, stays remembered, and it's said why
+    let before = sessions().len();
+    std::fs::write(config.join("agents"), kept() + "wren\t/nowhere/app\t\tpingpong turns wren cat\n").unwrap();
+    let failed = pingpong::chat::bring_back();
+    assert!(failed.len() == 1 && failed[0].0 == "wren" && failed[0].1.starts_with("wren wasn't brought back after the restart: the folder /nowhere/app isn't there"), "{failed:?}");
+    assert!(sessions().len() == before + 1 && sessions()[before].contains("pp-kite") && kept().contains("wren\t/nowhere/app\t"), "{:?} {}", sessions(), kept());
+    let _ = std::fs::remove_dir_all(&home);
+}

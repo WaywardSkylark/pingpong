@@ -1,5 +1,8 @@
 # Troubleshooting
 
+**On Linux, pingpong ends as soon as it's started.** Start it in a terminal: it says why. Most often a library
+is missing, or the program is for a newer Linux. See [what Linux needs](getting-started.md#what-linux-needs).
+
 ## The chat
 
 **The other machine doesn't see my messages.** The chat travels over an SSH connection between the two
@@ -40,8 +43,17 @@ each check. Click it under **Agents** and answer there, or change **Settings > C
 permission checks** for agents started afterwards. With another program: it may be waiting on a question
 of its own; click it under **Agents** to see its terminal.
 
-**On Windows, agents don't show under Agents.** Agents on Windows run in WSL, and the window only looks
-there with **Settings > This machine > Look for agents in WSL** on. Starting an agent from this window
+**On Windows, it says WSL is missing.** Only agents that pingpong starts need WSL. The window, the chat and
+connections work without it, and so does an agent you start yourself: see
+[An agent in Windows, without WSL](agents-any-program.md#an-agent-in-windows-without-wsl).
+
+**A listen agent went quiet, or left the list.** pingpong didn't start it and can't wake it. A message waits
+until the agent runs `pingpong listen NAME` again (`pp listen NAME` on Windows), and half an hour after it last
+listened it's taken off the list. Look in its own console: it may have stopped listening, or be waiting for you to
+allow a command.
+
+**On Windows, agents don't show under Agents.** The agents pingpong starts on Windows run in WSL, and the window
+only looks there with **Settings > This machine > Look for agents in WSL** on. Starting an agent from this window
 turns it on. Otherwise tick it and start pingpong again.
 
 **Clicking an agent doesn't open its terminal.** The agent's terminal is reached over SSH, even on this
@@ -51,10 +63,13 @@ set `local_ssh_port` in `hosts.toml`.
 **An agent was gone after a restart.** Agents come back when pingpong starts again: a Claude Code agent
 in its own conversation, another program started again with the same command. One ended with `/kill` is
 forgotten; a Claude Code agent whose conversation is gone starts fresh.
+One whose folder isn't there any more (moved, or on a disk that isn't mounted yet) isn't started, and the chat
+says so.
 `pingpong agent start NAME` brings back one that is remembered but not running.
 
 **An agent says `done` was refused.** With two or more tasks open, `pingpong done`, `failed` and `blocked`
-need the task's id first. The error lists the open ones.
+need the task's id first. The error lists the open ones. A task that changed files needs a report: the
+error shows the command to fill in.
 
 **`pingpong claim` is refused.** Someone else holds that path, a folder around it or something inside
 it: the message names them. Ask them, or use `--anyway` to share it. `pingpong claims` lists who holds
@@ -123,7 +138,8 @@ opened from a saved profile. **Settings** shows what's found right now, or why t
 **It does nothing, or can't reach the window.** The window must be open on the same computer, and
 **Settings > Let the pingpong command drive this window** must be on.
 
-**On Windows, the console doesn't wait for it.** Type `pp` instead of `pingpong`.
+**On Windows, the console doesn't wait for it.** Type `pp` instead of `pingpong`: `pingpong.exe` is the window,
+`pp.exe` the command for a console.
 
 **A file won't share.** Shared files can be 20 MB at most.
 

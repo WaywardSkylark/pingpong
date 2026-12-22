@@ -5,37 +5,47 @@
 # chat completions endpoints and the Anthropic messages API.
 #
 # Usage:
-#   pingpong-api start NAME [FOLDER] --provider openai|anthropic|deepseek|openrouter|custom
+#   pingpong-api providers                (the providers it knows)
+#   pingpong-api start NAME [FOLDER] --provider PROVIDER
 #                  [--url URL] [--model MODEL] [--key-file FILE]
 #   pingpong-api ask NAME [TEXT]          (TEXT from stdin when omitted; run by pingpong turns)
-#   pingpong-api check --provider openai|anthropic|deepseek|openrouter|custom
+#   pingpong-api check --provider PROVIDER
 #                  [--url URL] [--model MODEL] [--key-file FILE]
+#   pingpong-api model NAME MODEL         (a running agent's model, from its next answer)
 #   pingpong-api stop NAME
 #
-# Providers and default endpoints/models:
-#   openai      https://api.openai.com/v1/chat/completions        gpt-4o-mini
-#   deepseek    https://api.deepseek.com/v1/chat/completions      deepseek-chat
-#   openrouter  https://openrouter.ai/api/v1/chat/completions     openai/gpt-4o-mini
-#   anthropic   https://api.anthropic.com/v1/messages             claude-haiku-5-5
-#   custom      --url is required                                 default (override with --model)
+# A provider is one small file, named as the provider (small letters, digits, . _ -), of these lines:
+#   url=https://api.example.com/v1   the address, whole or up to its version (without it, --url is required)
+#   model=some-model                 the model when --model isn't given
+#   key=EXAMPLE_API_KEY              the environment variable with the key (optional; never the key itself)
+#   format=openai                    how it's spoken to: openai (chat completions) or anthropic (messages)
+#   header=X-Title: pingpong         one more header sent with every request (optional; may come again)
+#   body={"top_p": 0.9}              fields put into every request, as JSON (optional; null takes one out,
+#                                    such as "max_tokens": null for a model that refuses it)
+# Lines starting with # are comments. The files are looked for in ~/.config/pingpong/providers (yours: they
+# win), in providers/ beside this script, and in ../share/pingpong/providers from it.
+# An agent keeps what the file said when it was started: start it again after a change. pingpong-api model
+# keeps its conversation, address and key, and reads body= anew.
+#
 # --url accepts a base URL or a full endpoint; /chat/completions is appended for
 # OpenAI-compatible providers unless already present. --model overrides the default.
 #
 # Key resolution, in order:
 #   --key-file FILE
 #   PINGPONG_API_KEY
-#   provider key variable: OPENAI_API_KEY, ANTHROPIC_API_KEY, DEEPSEEK_API_KEY,
-#                          OPENROUTER_API_KEY (custom uses PINGPONG_API_KEY)
+#   the provider's key variable (key= in its file; custom has none)
 #   ~/.config/pingpong/api-keys/PROVIDER
 # The key file must be non-empty and must not be world-readable. Keys are stored in
 # per-agent files under ~/.config/pingpong/api/NAME/ and are never printed.
 #
+# What the API said each answer used goes into api/NAME/usage, a line an answer:
+#   {"time": 1800000000, "model": "MODEL", "input": 123, "output": 45}      (tokens)
+# and, when the API says them, "cache_read" (the part of input that came from its cache) and "usd" (the
+# cost, as OpenRouter gives it). pingpong cost reads these files.
+#
 # Environment variables:
 #   PINGPONG_API_KEY           API key fallback (and custom provider key)
-#   OPENAI_API_KEY             OpenAI provider key
-#   ANTHROPIC_API_KEY          Anthropic provider key
-#   DEEPSEEK_API_KEY           DeepSeek provider key
-#   OPENROUTER_API_KEY         OpenRouter provider key
+#   the providers' key variables (pingpong-api providers shows them)
 #   PINGPONG_API_HISTORY_MAX   maximum history file size in bytes (default 65536)
 #   PINGPONG_API_TIMEOUT       request timeout in seconds (default 60)
 #   XDG_CONFIG_HOME            config base directory (default ~/.config)
@@ -74,28 +84,91 @@ valid_name() {
   esac
 }
 
-default_model() {
-  case "$1" in
-    openai) printf '%s' 'gpt-4o-mini' ;;
-    anthropic) printf '%s' 'claude-haiku-5-5' ;;
-    deepseek) printf '%s' 'deepseek-chat' ;;
-    openrouter) printf '%s' 'openai/gpt-4o-mini' ;;
-    custom) printf '%s' 'default' ;;
-    *) return 1 ;;
-  esac
+# Reads provider files (data: nothing in them is run). provider_files NAME prints its values as shell
+# assignments, p_url p_model p_key p_format p_body p_headers; without a NAME, the list of them all.
+provider_files() {
+  python3 - "$CONFIG_ROOT/providers" "$0" "$@" <<'PY'
+import json, os, re, shlex, sys
+script = os.path.dirname(os.path.realpath(sys.argv[2]))
+dirs = [sys.argv[1], os.path.join(script, 'providers'), os.path.join(script, '..', 'share', 'pingpong', 'providers')]
+good_name = re.compile(r'[a-z0-9][a-z0-9._-]*').fullmatch
+def read(path):
+    got = {'url': '', 'model': '', 'key': '', 'format': '', 'body': '', 'header': []}
+    for n, line in enumerate(open(path, encoding='utf-8').read().splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith('#'):
+            continue
+        k, eq, v = (x.strip() for x in line.partition('='))
+        if not eq or k not in got:
+            raise ValueError('line %d is not url=, model=, key=, format=, body= or header=' % n)
+        if k == 'header':
+            if not re.fullmatch(r'[A-Za-z0-9-]+:.*', v):
+                raise ValueError('line %d: a header is NAME: VALUE' % n)
+            got[k].append(v)
+        else:
+            got[k] = v
+    if got['format'] not in ('openai', 'anthropic'):
+        raise ValueError('format= must be openai or anthropic')
+    if not got['model']:
+        raise ValueError('model= is missing')
+    if got['url'] and not re.match(r'https?://[^/]', got['url']):
+        raise ValueError('url= must start with https:// or http://')
+    if got['key'] and not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', got['key']):
+        raise ValueError("key= is the name of an environment variable, not the key")
+    if got['body']:
+        try:
+            body = json.loads(got['body'])
+        except ValueError:
+            body = None
+        if not isinstance(body, dict):
+            raise ValueError('body= must be JSON in braces, such as {"top_p": 0.9}')
+        own = sorted({'model', 'messages', 'system', 'stream'} & set(body))
+        if own:
+            raise ValueError("body= can't set %s: pingpong-api does" % ', '.join(own))
+    return got
+files = {}
+for d in dirs:
+    for name in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+        if good_name(name) and os.path.isfile(os.path.join(d, name)):
+            files.setdefault(name, os.path.join(d, name))
+def fail(msg):
+    print(msg, file=sys.stderr)
+    sys.exit(1)
+if not files:
+    fail("no provider files found: copy the source's scripts/providers folder to %s" % dirs[0])
+if len(sys.argv) > 3:
+    name = sys.argv[3]
+    if name not in files:
+        fail('unknown provider: %s (pingpong-api providers lists them)' % name)
+    try:
+        got = read(files[name])
+    except (OSError, ValueError) as e:
+        fail('provider file %s: %s' % (files[name], e))
+    for k in ('url', 'model', 'key', 'format', 'body'):
+        print('p_%s=%s' % (k, shlex.quote(got[k])))
+    print('p_headers=%s' % shlex.quote('\n'.join(got['header'])))
+    sys.exit(0)
+rows = [('PROVIDER', 'FORMAT', 'MODEL', 'KEY VARIABLE', 'ADDRESS')]
+for name in sorted(files):
+    try:
+        got = read(files[name])
+        rows.append((name, got['format'], got['model'], got['key'] or '-', got['url'] or '(--url)'))
+    except (OSError, ValueError) as e:
+        rows.append((name, 'broken: %s: %s' % (files[name], e)))
+wide = [max(len(r[i]) for r in rows if len(r) == 5) for i in range(4)]
+for r in rows:
+    print('  '.join([r[0].ljust(wide[0])] + ([c.ljust(w) for c, w in zip(r[1:4], wide[1:])] + [r[4]] if len(r) == 5 else [r[1]])))
+PY
 }
 
-normalize_url() { # provider url
-  local p=$1 u=${2:-}
-  if [ -z "$u" ]; then
-    case "$p" in
-      openai) u='https://api.openai.com/v1' ;;
-      deepseek) u='https://api.deepseek.com/v1' ;;
-      openrouter) u='https://openrouter.ai/api/v1' ;;
-      anthropic) u='https://api.anthropic.com/v1' ;;
-      *) return 1 ;;
-    esac
-  fi
+load_provider() { # name; sets p_url p_model p_key p_format p_body p_headers
+  local got
+  got=$(provider_files "$1" 2>&1) || die "$got"
+  eval "$got"
+}
+
+normalize_url() { # format url
+  local p=$1 u=$2
   while [ "${u%/}" != "$u" ]; do u=${u%/}; done
   case "$p" in
     anthropic)
@@ -172,7 +245,7 @@ os.chmod(dest, 0o600)
 PY
 }
 
-resolve_key_to_file() { # provider key-file-option dest
+resolve_key_to_file() { # provider key-file-option dest (its key variable: p_key, from load_provider)
   local p=$1 opt=${2:-} dest=$3
   local envname="" cand
   if [ -n "$opt" ]; then
@@ -183,13 +256,7 @@ resolve_key_to_file() { # provider key-file-option dest
   if [ -n "${PINGPONG_API_KEY:-}" ]; then
     envname=PINGPONG_API_KEY
   else
-    case "$p" in
-      openai) envname=OPENAI_API_KEY ;;
-      anthropic) envname=ANTHROPIC_API_KEY ;;
-      deepseek) envname=DEEPSEEK_API_KEY ;;
-      openrouter) envname=OPENROUTER_API_KEY ;;
-      custom) envname="" ;;
-    esac
+    envname=$p_key
     if [ -n "$envname" ] && [ -z "${!envname:-}" ]; then
       envname=""
     fi
@@ -209,10 +276,10 @@ resolve_key_to_file() { # provider key-file-option dest
   return 1
 }
 
-write_curl_config() { # provider keyfile endpoint dest
-  python3 - "$1" "$2" "$3" "$4" <<'PY'
+write_curl_config() { # format headers keyfile endpoint dest
+  python3 - "$@" <<'PY'
 import os, sys
-provider, keyfile, endpoint, dest = sys.argv[1:5]
+fmt, headers, keyfile, endpoint, dest = sys.argv[1:6]
 key = open(keyfile, 'r', encoding='utf-8').read().strip()
 def esc(s):
     return s.replace('\\', '\\\\').replace('"', '\\"').replace('\r', '').replace('\n', '\\n')
@@ -220,11 +287,12 @@ lines = [
     'url = "%s"' % esc(endpoint),
     'header = "Content-Type: application/json"',
 ]
-if provider == 'anthropic':
+if fmt == 'anthropic':
     lines.append('header = "x-api-key: %s"' % esc(key))
     lines.append('header = "anthropic-version: 2023-06-01"')
 else:
     lines.append('header = "Authorization: Bearer %s"' % esc(key))
+lines += ['header = "%s"' % esc(h) for h in headers.splitlines()]
 fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
 with os.fdopen(fd, 'w', encoding='utf-8') as f:
     f.write('\n'.join(lines) + '\n')
@@ -232,10 +300,10 @@ os.chmod(dest, 0o600)
 PY
 }
 
-parse_response() { # response-file http-status provider reply-out error-out
-  python3 - "$1" "$2" "$3" "$4" "$5" <<'PY'
-import json, re, sys
-resp_path, status, provider, reply_path, err_path = sys.argv[1:6]
+parse_response() { # response-file http-status format reply-out error-out model usage-file
+  python3 - "$@" <<'PY'
+import json, os, re, sys, time
+resp_path, status, fmt, reply_path, err_path, model, usage_path = sys.argv[1:8]
 raw = open(resp_path, 'rb').read()
 try:
     status_i = int(status or 0)
@@ -269,7 +337,26 @@ if status_i < 200 or status_i >= 300 or (isinstance(d, dict) and d.get('error'))
     fail(msg)
 if d is None:
     fail('invalid response from provider')
-if provider == 'anthropic':
+# (noted before the text is looked at: an answer without any was used up all the same)
+used = d.get('usage') if isinstance(d.get('usage'), dict) else {}
+names = ('input_tokens', 'output_tokens') if fmt == 'anthropic' else ('prompt_tokens', 'completion_tokens')
+tokens = [used.get(n) for n in names]
+if all(type(t) is int and t >= 0 for t in tokens):
+    try:
+        # shortcut: it only grows, about 90 bytes an answer; trim it if whatever reads it gets slow
+        fd = os.open(usage_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            line = {'time': int(time.time()), 'model': model, 'input': tokens[0], 'output': tokens[1]}
+            details = used.get('prompt_tokens_details')
+            cached = details.get('cached_tokens') if isinstance(details, dict) else used.get('prompt_cache_hit_tokens')
+            if type(cached) is int and 0 < cached <= tokens[0]:
+                line['cache_read'] = cached
+            if type(used.get('cost')) in (int, float) and used['cost'] >= 0:
+                line['usd'] = used['cost']
+            f.write(json.dumps(line) + '\n')
+    except OSError:
+        pass  # (the answer matters more than its count)
+if fmt == 'anthropic':
     content = d.get('content')
     if isinstance(content, list):
         text = ''.join(b.get('text', '') for b in content if isinstance(b, dict) and b.get('type') == 'text')
@@ -287,6 +374,10 @@ else:
     except Exception:
         text = ''
 if not text:
+    choices = d.get('choices')
+    stop = d.get('stop_reason') if fmt == 'anthropic' else choices[0].get('finish_reason') if choices and isinstance(choices, list) and isinstance(choices[0], dict) else ''
+    if stop in ('length', 'max_tokens'):
+        fail('no text in provider response: the model reached its token limit before any (thinking counts too; body= in the provider file sets the limit)')
     fail('no text in provider response')
 text = re.sub(r'@(?=[A-Za-z])', '', text)
 text = text[:4000]
@@ -295,10 +386,10 @@ with open(reply_path, 'w', encoding='utf-8') as f:
 PY
 }
 
-build_request() { # history provider model url system user maxhist out-file
-  python3 - "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8" <<'PY'
+build_request() { # history format model url system user maxhist out-file body-fields
+  python3 - "$@" <<'PY'
 import json, os, sys
-hist_path, provider, model, url, system, user, maxs, req_path = sys.argv[1:9]
+hist_path, fmt, model, url, system, user, maxs, req_path, extra = sys.argv[1:10]
 max_bytes = int(maxs)
 try:
     data = json.load(open(hist_path, encoding='utf-8'))
@@ -320,10 +411,11 @@ def trunc(s, limit):
     return b[:limit].decode('utf-8', 'ignore')
 user = trunc(user, per_cap)
 history.append({'role': 'user', 'content': user})
-if provider == 'anthropic':
+if fmt == 'anthropic':
     body = {'model': model, 'max_tokens': 1024, 'system': system, 'messages': history}
 else:
     body = {'model': model, 'max_tokens': 1024, 'messages': [{'role': 'system', 'content': system}] + history}
+body = {k: v for k, v in {**body, **json.loads(extra or '{}')}.items() if v is not None}
 fd = os.open(req_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
 with os.fdopen(fd, 'w', encoding='utf-8') as f:
     json.dump(body, f, ensure_ascii=False)
@@ -422,27 +514,23 @@ do_start() {
   valid_name "$name" || die "invalid agent name: $name"
   [ "$folder_set" = 1 ] || folder=$HOME
   [ -n "$provider" ] || provider=openai
-  case "$provider" in
-    openai|anthropic|deepseek|openrouter|custom) ;;
-    *) die "unknown provider: $provider" ;;
-  esac
-  if [ "$provider" = custom ] && [ -z "$url" ]; then
-    die "custom provider requires --url URL"
-  fi
+  load_provider "$provider"
+  [ -n "$url" ] || url=$p_url
+  [ -n "$url" ] || die "$provider provider requires --url URL"
   local endpoint
-  endpoint=$(normalize_url "$provider" "$url") || die "custom provider requires --url URL"
-  [ -n "$model" ] || model=$(default_model "$provider") || die "unknown provider: $provider"
+  endpoint=$(normalize_url "$p_format" "$url")
+  [ -n "$model" ] || model=$p_model
   local dir="$API_ROOT/$name"
   mkdir -p "$dir" || die "could not create config directory: $dir"
   chmod 700 "$API_ROOT" 2>/dev/null || true
   chmod 700 "$dir" || die "could not set permissions on $dir"
   resolve_key_to_file "$provider" "$key_file" "$dir/key" || exit 1
-  python3 - "$dir/config" "$provider" "$model" "$endpoint" "$folder" <<'PY'
+  python3 - "$dir/config" "$provider" "$model" "$endpoint" "$folder" "$p_format" "$p_headers" "$p_body" <<'PY'
 import json, os, sys
-path, provider, model, url, folder = sys.argv[1:6]
+path, provider, model, url, folder, fmt, headers, body = sys.argv[1:9]
 fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
 with os.fdopen(fd, 'w', encoding='utf-8') as f:
-    json.dump({'provider': provider, 'model': model, 'url': url, 'folder': folder}, f, ensure_ascii=False)
+    json.dump({'provider': provider, 'model': model, 'url': url, 'folder': folder, 'format': fmt, 'headers': headers, 'body': body}, f, ensure_ascii=False)
     f.write('\n')
 os.chmod(path, 0o600)
 PY
@@ -476,7 +564,7 @@ do_ask() {
   fi
   local dir="$API_ROOT/$name"
   [ -f "$dir/config" ] || die "no API agent config for $name: start it with pingpong-api start"
-  local provider="" model="" url=""
+  local provider="" model="" url="" format="" headers="" body=""
   eval "$(python3 - "$dir/config" <<'PY'
 import json, shlex, sys
 try:
@@ -485,12 +573,14 @@ except Exception:
     d = {}
 if not isinstance(d, dict):
     d = {}
-for k in ('provider', 'model', 'url'):
+# (one started before the wire format was kept)
+d.setdefault('format', 'anthropic' if d.get('provider') == 'anthropic' else 'openai')
+for k in ('provider', 'model', 'url', 'format', 'headers', 'body'):
     print('%s=%s' % (k, shlex.quote(str(d.get(k, '') or ''))))
 PY
 )"
   [ -n "$provider" ] || die "invalid config for $name"
-  [ -n "$model" ] || model=$(default_model "$provider") || die "invalid config for $name"
+  [ -n "$model" ] || die "invalid config for $name"
   [ -n "$url" ] || die "invalid config for $name"
   validate_key_file "$dir/key" || exit 1
   local maxhist=${PINGPONG_API_HISTORY_MAX:-$DEFAULT_HISTORY_MAX}
@@ -506,9 +596,9 @@ PY
   local req="$tmp/request.json" out="$tmp/response" errfile="$tmp/curl.err"
   local cfg="$tmp/curl.cfg" reply="$tmp/reply" errmsg="$tmp/errmsg"
   local system="You are \"$name\", an assistant in the pingpong chat. Answer the newest message briefly in plain text, with no markdown."
-  build_request "$dir/history" "$provider" "$model" "$url" "$system" "$text" "$maxhist" "$req" \
+  build_request "$dir/history" "$format" "$model" "$url" "$system" "$text" "$maxhist" "$req" "$body" \
     || die "could not prepare request"
-  write_curl_config "$provider" "$dir/key" "$url" "$cfg" || die "could not prepare request"
+  write_curl_config "$format" "$headers" "$dir/key" "$url" "$cfg" || die "could not prepare request"
   local status rc
   status=$(curl -sS -m "$timeout" -K "$cfg" -o "$out" -w '%{http_code}' --data-binary @"$req" 2>"$errfile")
   rc=$?
@@ -524,7 +614,7 @@ print('request failed: ' + msg)
 PY
     exit 1
   fi
-  if ! parse_response "$out" "$status" "$provider" "$reply" "$errmsg"; then
+  if ! parse_response "$out" "$status" "$format" "$reply" "$errmsg" "$model" "$dir/usage"; then
     if [ -s "$errmsg" ]; then
       cat "$errmsg"
     else
@@ -564,16 +654,12 @@ do_check() {
     esac
   done
   [ -n "$provider" ] || provider=openai
-  case "$provider" in
-    openai|anthropic|deepseek|openrouter|custom) ;;
-    *) die "unknown provider: $provider" ;;
-  esac
-  if [ "$provider" = custom ] && [ -z "$url" ]; then
-    die "custom provider requires --url URL"
-  fi
+  load_provider "$provider"
+  [ -n "$url" ] || url=$p_url
+  [ -n "$url" ] || die "$provider provider requires --url URL"
   local endpoint
-  endpoint=$(normalize_url "$provider" "$url") || die "custom provider requires --url URL"
-  [ -n "$model" ] || model=$(default_model "$provider") || die "unknown provider: $provider"
+  endpoint=$(normalize_url "$p_format" "$url")
+  [ -n "$model" ] || model=$p_model
   local timeout=${PINGPONG_API_TIMEOUT:-$DEFAULT_TIMEOUT}
   case "$timeout" in
     ''|*[!0-9]*) die "PINGPONG_API_TIMEOUT must be a number" ;;
@@ -582,17 +668,18 @@ do_check() {
   local keyfile="$tmp/key" req="$tmp/request.json" out="$tmp/response"
   local cfg="$tmp/curl.cfg" errfile="$tmp/curl.err"
   resolve_key_to_file "$provider" "$key_file" "$keyfile" || exit 1
-  python3 - "$req" "$model" <<'PY'
+  python3 - "$req" "$model" "$p_body" <<'PY'
 import json, os, sys
-path, model = sys.argv[1:3]
+path, model, extra = sys.argv[1:4]
 body = {'model': model, 'max_tokens': 8, 'messages': [{'role': 'user', 'content': 'ping'}]}
+body = {k: v for k, v in {**body, **json.loads(extra or '{}')}.items() if v is not None}
 fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
 with os.fdopen(fd, 'w', encoding='utf-8') as f:
     json.dump(body, f)
 os.chmod(path, 0o600)
 PY
   [ $? -eq 0 ] || die "could not prepare request"
-  write_curl_config "$provider" "$keyfile" "$endpoint" "$cfg" || die "could not prepare request"
+  write_curl_config "$p_format" "$p_headers" "$keyfile" "$endpoint" "$cfg" || die "could not prepare request"
   local status rc
   status=$(curl -sS -m "$timeout" -K "$cfg" -o "$out" -w '%{http_code}' --data-binary @"$req" 2>"$errfile")
   rc=$?
@@ -608,9 +695,9 @@ print('request failed: ' + msg)
 PY
     exit 1
   fi
-  if ! python3 - "$out" "$status" "$provider" <<'PY'
+  if ! python3 - "$out" "$status" "$p_format" <<'PY'
 import json, sys
-resp_path, status, provider = sys.argv[1:4]
+resp_path, status, fmt = sys.argv[1:4]
 raw = open(resp_path, 'rb').read()
 try:
     status_i = int(status or 0)
@@ -643,7 +730,7 @@ if status_i < 200 or status_i >= 300 or (isinstance(d, dict) and d.get('error'))
     fail(msg)
 if d is None:
     fail('invalid response from provider')
-if provider == 'anthropic':
+if fmt == 'anthropic':
     content = d.get('content')
     if not isinstance(content, list):
         fail('invalid response from provider')
@@ -664,6 +751,33 @@ PY
   then
     exit 1
   fi
+}
+
+do_model() {
+  [ $# -eq 2 ] && [ -n "$1" ] && [ -n "$2" ] || die "usage: pingpong-api model NAME MODEL"
+  valid_name "$1" || die "invalid agent name: $1"
+  local config="$API_ROOT/$1/config" provider got p_body=""
+  [ -f "$config" ] || die "no API agent config for $1: start it with pingpong-api start"
+  provider=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["provider"])' "$config" 2>/dev/null) || die "invalid config for $1"
+  # (body= anew: an agent from before its provider's file had one may need it for the new model. The
+  # file gone or broken, the agent keeps what it has)
+  if got=$(provider_files "$provider" 2>/dev/null); then eval "$got"; else provider=""; fi
+  python3 - "$config" "$2" "$provider" "$p_body" <<'PY' || die "could not write config"
+import json, os, sys
+path, model, known, body = sys.argv[1:5]
+d = json.load(open(path, encoding='utf-8'))
+d['model'] = model
+if known:
+    d['body'] = body
+# (moved into place whole: an answer may be starting)
+new = path + '.tmp.%d' % os.getpid()
+fd = os.open(new, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, 'w', encoding='utf-8') as f:
+    json.dump(d, f, ensure_ascii=False)
+    f.write('\n')
+os.replace(new, path)
+PY
+  printf '%s answers with %s from its next message on\n' "$1" "$2"
 }
 
 do_stop() {
@@ -688,7 +802,9 @@ case "$cmd" in
   start) shift; do_start "$@" ;;
   ask) shift; do_ask "$@" ;;
   check) shift; do_check "$@" ;;
+  model) shift; do_model "$@" ;;
   stop) shift; do_stop "$@" ;;
+  providers) provider_files ;;
   ''|-h|--help|help) usage; exit 0 ;;
   *) usage; exit 1 ;;
 esac

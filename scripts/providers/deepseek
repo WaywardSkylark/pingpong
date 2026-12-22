@@ -1,0 +1,7 @@
+# DeepSeek. What each line means: pingpong-api help
+url=https://api.deepseek.com/v1
+model=deepseek-flash
+key=DEEPSEEK_API_KEY
+format=openai
+# (these models think first unless told not to, and that counts against an answer's limit)
+body={"thinking": {"type": "disabled"}}

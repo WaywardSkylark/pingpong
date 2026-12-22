@@ -1,0 +1,5 @@
+# Anthropic. What each line means: pingpong-api help
+url=https://api.anthropic.com/v1
+model=claude-haiku-5-5
+key=ANTHROPIC_API_KEY
+format=anthropic

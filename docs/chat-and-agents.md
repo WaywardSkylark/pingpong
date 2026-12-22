@@ -33,8 +33,9 @@ The same things work from a terminal: `pingpong say "text"` and `pingpong order 
 
 | In the chat box | From a terminal | What it does |
 |---|---|---|
-| `/stop @kite` | `pingpong stop kite` | Presses Esc in its session: the step it's on stops |
+| `/stop @kite` | `pingpong stop kite` | Presses Esc in its session: the step it's on stops (for a `--turns` agent, the run that's going) |
 | `/kill @kite` | `pingpong kill kite` | Ends its session. It is forgotten |
+| `/model @kite sonnet` | `pingpong agent model kite sonnet` | Switches the model it runs on, once it's idle (see below). Only you can |
 | `/rename @kite scout` | `pingpong agent rename kite scout` | Gives it a new name, and tells it so. Its open tasks and reminders go with it. A Claude Code agent's session is renamed too |
 | `/lead @kite` | | Makes it the lead (see below). `/lead` alone: no lead |
 
@@ -46,52 +47,36 @@ model it runs on (haiku, sonnet, opus and so on), and the one on the highest mod
 
 ## Which program an agent runs
 
-pingpong works with any agent program that runs in a terminal. There are four ways to run one:
+pingpong works with any agent program:
 
 - **Claude Code**, the default: `pingpong agent start NAME [FOLDER]`, or **Deploy agent** in the window.
   It needs Claude Code installed and signed in.
-- **Any interactive program**, such as aider or codex:
-  `pingpong agent start NAME [FOLDER] --run "COMMAND"`. Set its API key the way that program asks.
-  To make it the default for every agent, put its command in **Settings > Chat and agents > Agents run**.
-- **A program that answers one message per run**: `pingpong agent start NAME [FOLDER] --turns "COMMAND"`
-  (see below).
-- **A chat model from an API key**: `pingpong-api start NAME --provider openai|anthropic|deepseek|openrouter|custom`.
-  The key comes from the provider's usual environment variable or from `~/.config/pingpong/api-keys/PROVIDER`;
-  `pingpong-api check` tests it. Such a model only talks: it can't edit files or run builds. See
-  [Getting started](getting-started.md).
+- **Any interactive program**, such as aider or codex: `pingpong agent start NAME [FOLDER] --run "COMMAND"`.
+- **A program that answers one message per run**: `pingpong agent start NAME [FOLDER] --turns "COMMAND"`.
+- **A chat model from an API key**, or on your own computer: `pingpong-api start NAME --provider PROVIDER`.
+- **A session pingpong didn't start**: it runs `pingpong listen NAME`.
+
+[Any agent program](agents-any-program.md) says which to choose, how to set each one up, and what each gets
+from pingpong. `pingpong caps` lists what each agent can do.
 
 Every agent needs `pingpong` on its `PATH` to answer. `pingpong agent check` shows what an agent on this
 machine would run, and what's missing for it.
 
-**What only Claude Code agents get.** pingpong knows Claude Code's screen and hooks, so for a Claude Code
-agent it can: wait until the prompt is ready and never type into a dialog; hand messages over in the middle
-of a job; give the notebook back after a compaction; resume the same conversation after a restart; take
-`--now` orders; set its permission checks (`--bypass` / `--ask`); start it as a Remote Control session;
-show its context, tokens and time; show its model and the ★; tell whether it is working; and watch it
-with the health check. Other programs still come back after a reboot, and take part in tasks, the inbox
-and the board (a program that declares itself a chat program, such as the chatbot, holds no tasks).
+## Switching an agent's model
 
-**An interactive program** (`--run`, or **Agents run**) is started in its own terminal and told who it is
-through its inbox. pingpong can't see its prompt, so a message is typed in once its screen has stayed the
-same for 2 seconds. The command is kept with the agent's name, so `pingpong agent start NAME` later, or a
-restart of the machine, runs the same program again.
+`/model @NAME MODEL` in the chat, or `pingpong agent model NAME MODEL`, works for any agent. A working agent is
+waited for, up to 10 minutes; then the chat says which model it runs on, or why it wasn't switched.
 
-**A program that answers one message per run** needs no terminal handling of its own. With `--turns`, each
-message for the agent is one run of the command with the message as its last argument, and what the run
-prints is said in the chat under the agent's name (a run that prints only `-` says nothing). Reports such
-as "done by" start no run, so two such agents can't answer each other for ever. Keeping a conversation
-between runs is the program's own business: Claude Code's `--turns "claude -p --continue"` does, for
-example.
-
-Two more adapters in `scripts/` work this way (copy them to `~/.local/bin`):
-
-- `pingpong-dsh start NAME [FOLDER]`: a **DeepSeek Harness** agent. Every message is one `dsh headless`
-  turn in that folder, in one dsh session that keeps its memory. It needs a DeepSeek API key in
-  `DEEPSEEK_API_KEY` or in the file `dsh-api-key` in pingpong's settings folder. For a dsh session open in
-  the browser, `pingpong-dsh listen NAME` is its background job.
-- `pingpong-chatbot start [NAME]`: a chatbot (`chat`) on the Claude API that only talks.
-
-For a local model behind an OpenAI-style address, use `pingpong-api start NAME --provider custom`.
+- **Claude Code**: a model from its own `/model` list, by its name there (`sonnet`), its version or its id. It's
+  for that session only: your default for new sessions stays as it is.
+  A model it was switched to is still its model after a restart, of the agent or of pingpong, like one you chose in
+  its own terminal. If that model is refused then (it's gone, or not for your account), the agent is put on the default, and
+  the chat says so.
+- **`pingpong-api`**: any model its provider has, from its next message on.
+- **Another program**: give its command when you start it, `--model-command "COMMAND"`. The model is added at its
+  end. For a `--run` program it's typed into it (`/model`, say), again at each start, and pingpong can't tell
+  whether the program took it; for a `--turns` program it's run as a command. Without one, the chat says that the program sets its model
+  itself.
 
 ## How a message reaches an agent
 
@@ -102,6 +87,11 @@ program gets one run per message.
 
 - A short message (300 characters or less) is typed in full.
 - Anything longer, or several at once, becomes a note telling the agent to read its inbox.
+
+An agent gets each message once. pingpong keeps the ids of the last messages handed to it (2,000 at least),
+so one that comes in again, sent anew by another machine or after a restart, isn't handed over a second
+time, and a `--turns` program isn't run for it again. A message to `@all` that also names an agent reaches
+that agent once.
 
 In the chat, a ✔ after your order means it reached the agent's inbox; a second ✔ means the agent read it.
 "No answer yet" means an idle agent hasn't answered in three minutes. "To no agent" marks a message of
@@ -132,6 +122,7 @@ messages when its screen is quiet.
 Every order to one agent is a **task**. Its state is one of:
 
 - **given:** sent, not yet with the agent.
+- **waiting** on another task (`--after ID`), or **queued** for a slot (see [orders that wait for a slot](#orders-that-wait-for-a-slot)).
 - **taken:** it reached the agent, or the agent read it.
 - **done** or **failed:** the agent closed it, with a summary or a reason.
 - **blocked:** the agent can't go on without someone. It stays open until the agent says anything again.
@@ -152,9 +143,32 @@ tasks.
 
 **Stuck tasks.** An open task is stuck when it is blocked; given and not taken within 10 minutes; taken
 by an agent that is idle and has said nothing for the health check's minutes; or **abandoned**: nothing
-has happened on it for 12 hours. An abandoned task stays listed until someone closes or drops it. An
+has happened on it for 12 hours. An abandoned task stays listed until someone closes or drops it, or it
+expires. An
 agent that isn't Claude Code (the chatbot, say) can't be told idle, so its tasks are never stuck as silent
 or abandoned.
+
+**Expired tasks.** An open task with nothing on it for 3 days closes by itself as expired, and whoever gave
+it is told. For an agent's newest task, anything the agent says counts as something on it; for its older
+ones, only a line that names the task's id, or work on a part of it. A branch in the merge queue for more
+than 7 days leaves it the same way. Settings > Chat and agents changes both numbers (0: never). When more
+than five go at once, as after the first start of a version that does this, the chat has one line with
+the count. An agent can still report on an expired task: `pingpong done ID "..."`.
+
+**Reports.** When an agent closes a task it changed files for, `pingpong done` asks for a report: what
+changed, which tests ran, which passed or failed, and what couldn't be checked. Without it the task stays
+open and the agent is shown the command to fill in. pingpong adds the files that changed, and other agents'
+changes to the same files. `pingpong task ID` shows the report, and so does a click on the task in the
+window. What the agent writes in it isn't checked. The files come from `pingpong changes`, with its limits:
+an agent with two tasks open has its edits put under the newest one, so finish one task before you give the
+next where the report matters. Other agents' changes are those their edit tools made; what they changed with
+shell commands isn't seen there. Tasks that changed no files close as before, and so does `pingpong failed`.
+You can close one without a report: `pingpong done --from kite ID "..." --no-report`.
+
+**Free tasks.** When an agent isn't running any more on any machine, a task it had taken is free after
+the health check's minutes: it is listed as stuck, "free", and whoever gave it is told. `pingpong reassign
+ID NAME` gives it to another agent as a new task with the same words, and closes the old one. Whoever gave
+it, you or the lead can do that.
 
 Where to see them:
 
@@ -191,17 +205,93 @@ is reported at once. A task that hasn't reached its agent within 10 minutes is r
 gave it (only when it was given in the last hour). Every open task is watched, not only an agent's newest.
 Settings turns the check off and sets the minutes.
 
+### Orders that wait for a slot
+
+Many agents at work at once can bring a small machine to a halt. Settings > Chat and agents has two limits
+on that, both off until you set them, and a reserve of memory:
+
+- **At work at once**: how many of this machine's agents may be working, and how many agents on one
+  provider's models. The second counts agents on every connected machine; an agent whose provider isn't
+  known (`pingpong caps`) isn't counted.
+- **Keep free on this machine**: 500 MB unless changed. With less than that free, an order waits, and the
+  chat says why. On Windows, where agents run in WSL, it's the lower of WSL's free memory
+  and Windows'; on a Mac nothing waits for memory.
+
+An order that would go over is **queued**: `pingpong status` and the task list say so, and why. When there's a
+slot the highest priority goes first (`pingpong order NAME --priority high TEXT`; normal unless said), then
+the oldest. An agent already at work gets its orders as ever, since they start nothing new. (A `--run` program counts as
+working while its screen moves: one that's silent for long gives up its slot.) An urgent order
+(`--now`, `!@NAME`), an answer to a question and a message to all don't wait. The agent's own machine
+decides, by its own Settings, so both machines need a version that knows of this for both to hold orders back.
+
+**An agent picked for you.** `pingpong order any --needs edits,images TEXT` gives the order to the least busy
+running agent that can do all of it, and says which: one that's idle before one at work, then the one with
+the fewest open tasks.
+
+**A failed run, tried again.** `pingpong agent start NAME --turns "COMMAND" --retries 2` starts a run again, up
+to twice, when it ended in an error without printing anything, or passed its time limit. Each try is a whole
+new run with the same message: what the failed one had already done isn't undone. What a program printed is
+its answer, whatever its exit status, and isn't tried again; nor is a run that was stopped.
+
+## How the work went
+
+`pingpong stats`, the **Stats** tab beside Chat and Board, and **Tools > Stats** on the phone page show the same
+figures: for the last 7 days unless you choose another period, a row for each agent, each kind of agent
+(`--by kind`) or each provider (`--by provider`), and a row for all. The agents of every machine that shares the
+chat are in it. "Longest" is the slowest one; "middle" means half took less.
+
+- **Tasks given** in the period, and how each stands: done, failed, expired, taken back (dropped or dismissed)
+  or open. **Runs failed** and **runs timed out** are those of `--turns` programs that gave no answer, or passed
+  their time limit.
+- **Cost**, beside them, as `pingpong cost --by agent` has it: only for agents of the machine you ask on. `$` is what
+  the provider reported, `~$` an estimate from a table of prices, `sub` is covered by a subscription, and `?` isn't
+  known. It counts all an agent did in the period, on a task or not. The first time it takes some seconds to read.
+- **How long they took:** from when a task was given to when it reached its agent, and from there to done.
+- **Done again:** branches sent back from the merge queue, and orders given again word for word (of four words
+  or more; standing jobs don't count).
+- **Waiting:** tasks that waited for another one (`--after`) or for a slot, and tasks that were blocked, each with the total
+  time.
+- **What needed you:** questions to you, commands that waited for your yes, how long you took to answer, those not
+  answered in time, and tasks you dismissed.
+
+It is worked out from the chat, so it says only what the chat has: an agent that never closes its tasks has
+them all as open. An agent whose kind or provider isn't known is under "unknown" (see `pingpong caps`).
+`--json` gives the figures to a script, with times in seconds.
+
 ## Claims, the merge queue and reminders
 
 **Claims.** Before starting on a file, a folder or a named part of the work, an agent runs `pingpong
-claim AREA [NOTE]`. If someone else holds it already, or a folder around it, or something inside it, the
+claim AREA... [NOTE]` (several files can be named one after another). If someone else holds it already, or a folder around it, or something inside it, the
 claim is refused and names them; `--anyway` claims it all the same. `pingpong unclaim [AREA]` lets go (no
-AREA: all of the agent's claims), and a claim lapses by itself after 12 hours. Work that chat or the lead hands
+AREA: all of the agent's claims). A claim goes when the task it was made for closes, and lapses by itself after 12 hours. Work that chat or the lead hands
 out is claimed by the handing out: until its task is closed it's **work in hand**, which `pingpong
 claims` lists after the claims. Giving work shows it first: `pingpong order` answers with what's in hand
 already, and so does the line under the chat box while you type a task (so the same piece isn't handed
 to two agents; `pingpong drop ID` takes one back). `pingpong claims` lists
 who holds what; so does **Claims** in the side panel.
+
+**Two agents on one file.** When an agent changes a file that another agent changed for a task that's
+still open, or has claimed, the chat says so once. Both agents hear it, in the middle of their work if they're
+Claude Code, and so does the agent that gave either of them the task. The same file is:
+
+- the same file on disk: said once for each file;
+- the same path in another work copy of the same repository (a clone or a worktree, on either machine),
+  which meets when both are merged: said once for the two tasks. `pingpong claims` lists all such files.
+
+Nothing is stopped by it. pingpong sees what Claude Code's own file tools write; it doesn't see files changed by a
+shell command, or by other programs. Files in the system's temporary folder don't count.
+
+**Owned files.** A project can say whose files are whose, in a file called `.pingpong-owners` at its top:
+
+    # PATTERN  WHO MAY WRITE IT
+    Cargo.toml      lead
+    src/phone.rs    robin
+    docs/           sam lead
+
+A pattern is a file, a folder with all in it, or a name with `*` in it; one without a `/` is looked for in every
+folder. The last line that names a file counts. `lead` is whoever is the lead now; a line with no name
+means nobody. When anyone else is about to write such a file, you're asked first, as for a
+[destructive step](security.md#destructive-steps). The owners file itself is the lead's, unless it says otherwise.
 
 **The merge queue.** When a branch is ready, its agent runs `pingpong ready BRANCH COMMIT "how the
 tests went"`. It goes into one list for the lead, and the lead is told. `pingpong queue [--json]` shows

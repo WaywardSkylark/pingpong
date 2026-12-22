@@ -36,10 +36,34 @@ always in view.
 | **Untagged messages go to** | `untagged_to` | `chat` | The agent that gets what you say without a tag; else the only agent, if just one runs |
 | **Play a sound when an agent needs you** | `attention_sound` | on | The sound with the yellow bar |
 | **Watch agents that go quiet on a task, after** | `health_watch`, `health_minutes` | on, 10 min | Claude Code agents only. The health check: a nudge, then whoever gave the task is told |
+| **Close open tasks with nothing on them after** | `task_days` | 3 days | The task closes as expired and whoever gave it is told. 0: never |
+| **Drop branches waiting to be merged after** | `queue_days` | 7 days | The branch leaves the merge queue and the agent that said it was ready is told. 0: never |
 | **Agents' context window** | `context_limit` | 0 (worked out) | Claude Code agents only. What an agent's fullness (in `pingpong status` and under **Agents**) is measured against, in tokens. 0: a million for a 1M session or one past 200k, else 200k |
 | **Agents' permission checks** | `agent_permissions` | not chosen yet (asked at the first agent) | Claude Code agents only: its permission checks bypassed, or asked each time. A settings file without this line means bypassed |
 | **Agents run** | `agent_command` | empty (Claude Code) | The command of another interactive program (aider, codex and the like) for new agents. For one agent: `pingpong agent start NAME --run "COMMAND"`, or `--turns "COMMAND"` for a program run once per message |
+| **Agents' steps that wait for your yes** | `approve_steps` | a list (below) | Claude Code agents only. The shell commands you're asked about before an agent runs them; empty: none. For one agent: `pingpong agent start NAME --approve off` |
+| (under it) **Who says yes, in every project** | `rules` | empty | Lines like `push lead`: whose yes an action takes. See [Who says yes](security.md#who-says-yes) |
+| **Each agent may use** | `agent_memory_mb`, `agent_procs` | 0, 0 (no cap) | Linux and WSL. The most memory (in MB), and processes and threads, one agent and everything it starts may use; over it, that agent is stopped and the chat says why. For one agent: `pingpong agent start NAME --mem 4G --procs 512`. See [caps on an agent](security.md#caps-on-an-agent) |
+| **One --turns run may take ... and print** | `turn_minutes`, `turn_output_kb` | 0 (no limit), 16 KB | A run still going after this long is stopped, and the chat says so (0: no limit); what it prints past the second figure is cut, and marked. For one agent's time: `--minutes 30` |
+| **At work at once** | `working_most`, `provider_most` | 0, 0 (no limit) | How many of this machine's agents may work at the same time, and how many on one provider's models, on all machines. An order past that is queued. See [orders that wait for a slot](chat-and-agents.md#orders-that-wait-for-a-slot) |
+| **Keep free on this machine** | `headroom_mb` | 500 MB | An order to an idle agent here waits while less memory than this is free, and the chat says so. 0: never |
+| **An agent's message is at most** | `message_kb` | 64 KB | A longer message or order from an agent is cut and ends with `[cut: N bytes]`. Yours are never cut |
 | **Let agents give each other orders in the chat** | `agent_orders` | on | Off: only you reach an agent |
+
+### Steps that wait for your yes
+
+One rule a line; a line that starts with `#` is skipped. A changed list counts from the next command.
+
+| In a rule | Means |
+|---|---|
+| `git push` | the program, then the first words after its options; `*` at the end of one stands for anything (`git filter-*`, `mkfs*`) |
+| `rm -r`, `chmod --recursive` | an option it must have; one letter is found among others run together (`-rf`) |
+| `git rebase !--abort` | an option that lets it through |
+| `rm OUTSIDE` | a path outside the agent's folder (for `rm`, the folder itself too), or one that can't be told from the text (a variable) |
+| `curl \| sh` | the first program's output piped into the second |
+
+For example, `terraform destroy` or `find -delete`. What it covers and what it can't see is in
+[Security](security.md#destructive-steps).
 
 ## This machine
 

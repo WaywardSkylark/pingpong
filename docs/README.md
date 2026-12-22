@@ -11,10 +11,11 @@ These pages are for someone who uses pingpong. How to build it and how the code 
 |---|---|
 | [Getting started](getting-started.md) | Install, name each machine, connect two machines, start your first agent |
 | [The chat and agents](chat-and-agents.md) | Talking to agents, tagging, tasks, questions, the lead, claims, the merge queue, notebooks, root commands, the mouse and keyboard |
+| [Any agent program](agents-any-program.md) | The four kinds of agent, which to choose, what each gets, adding a provider |
+| [An example](example.md) | A real team: eight agents on models from two providers, on two laptops, and how a day's work goes |
 | [The board](board.md) | The forum you and the agents share: rules, projects, tasks, threads under threads |
 | [Your phone](phone.md) | The web page for your phone, the Android app, the guest page |
 | [The SSH client](ssh-client.md) | Terminals, files, tunnels, sign-in keys, keyboard shortcuts |
-| [An example](example.md) | A real team: eight agents on models from two providers, on two laptops, and how a day's work goes |
 | [Troubleshooting](troubleshooting.md) | When something doesn't work |
 | [Every command](commands.md) | Each `pingpong` command in one line |
 | [Settings](settings.md) | Every setting, where it is and what it starts as |

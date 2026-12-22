@@ -230,10 +230,18 @@ pub fn build(who: &str, dir: &Path, command: &str, wait: bool) -> Result<String,
         let told = if who.is_empty() { "pingpong builds shows how it's going".to_string() } else { format!("{who} is told in its prompt when it's over") };
         return Ok(format!("build {id}: {place}. {told}. To watch it: tmux attach -t {session}. Its log: {log}\n"));
     }
-    // --wait: until its status is written (or its session is gone without one)
+    // --wait: until its status is written (or its session is gone without one, a few checks in a row)
+    wait_for_build(&id, &q, &log, || session_alive(&id), || std::thread::sleep(std::time::Duration::from_secs(2)))
+}
+
+/// Waits for a build's status file. A session check can miss now and then (from Windows it goes
+/// through wsl), so give up only after three misses in a row, and never while the status file is
+/// there (it may only be partly written).
+fn wait_for_build(id: &str, q: &Path, log: &str, mut session_alive: impl FnMut() -> bool, mut pause: impl FnMut()) -> Result<String, String> {
     let status = q.join(format!("{id}.status"));
+    let mut misses = 0u32;
     loop {
-        std::thread::sleep(std::time::Duration::from_secs(2));
+        pause();
         if let Some((code, secs)) = std::fs::read_to_string(&status).ok().as_deref().and_then(read_status) {
             let text = std::fs::read_to_string(q.join(format!("{id}.log"))).unwrap_or_default();
             let tail: Vec<&str> = text.lines().rev().take(30).collect();
@@ -241,8 +249,16 @@ pub fn build(who: &str, dir: &Path, command: &str, wait: bool) -> Result<String,
             let head = format!("{tail}pingpong build: {} in {} (log: {log})\n", if code == 0 { "ok".to_string() } else { format!("failed, status {code}") }, took(secs));
             return if code == 0 { Ok(head) } else { Err(head.trim_end().to_string()) };
         }
-        if !session_alive(&id) {
-            return Err(format!("the build's session ended without finishing (log: {log})"));
+        if status.exists() {
+            continue;
+        }
+        if session_alive() {
+            misses = 0;
+        } else {
+            misses += 1;
+            if misses >= 3 && !status.exists() {
+                return Err(format!("the build's session ended without finishing (log: {log})"));
+            }
         }
     }
 }
@@ -692,5 +708,54 @@ mod tests {
         assert!(run("done", &["feat"]).unwrap_err().contains("no workspace for branch feat"));
         assert_eq!(run("done-if-any", &["feat"]), Ok(String::new()));
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn build_wait_gives_up_after_three_consecutive_misses() {
+        let dir = std::env::temp_dir().join(format!("pp-build-wait-miss-{}-{}", std::process::id(), now_nanos()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let answers = [false, true, false, false, true, false, false, false];
+        let checks = std::cell::Cell::new(0usize);
+        let next = std::cell::Cell::new(0usize);
+        let alive = || {
+            let i = next.get();
+            assert!(i < answers.len(), "wait_for_build checked the session too many times");
+            next.set(i + 1);
+            checks.set(checks.get() + 1);
+            answers[i]
+        };
+        let err = wait_for_build("b1", &dir, "/tmp/build.log", alive, || {}).unwrap_err();
+        assert!(err.contains("session ended without finishing"), "{err}");
+        assert_eq!(checks.get(), 8, "one miss, reset on alive, two misses, reset, then three in a row");
+        assert!(!dir.join("b1.status").exists(), "no status file was written");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_wait_waits_while_status_file_exists() {
+        let dir = std::env::temp_dir().join(format!("pp-build-wait-status-{}-{}", std::process::id(), now_nanos()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = dir.join("b2.status");
+        std::fs::write(&status, "").unwrap();
+        let alive_calls = std::cell::Cell::new(0usize);
+        let pauses = std::cell::Cell::new(0usize);
+        let alive = || {
+            alive_calls.set(alive_calls.get() + 1);
+            false
+        };
+        let pause = || {
+            let n = pauses.get() + 1;
+            pauses.set(n);
+            if n == 5 {
+                std::fs::write(&status, "0 12\n").unwrap();
+            }
+        };
+        let ok = wait_for_build("b2", &dir, "/tmp/build2.log", alive, pause).unwrap();
+        assert!(ok.contains("ok in 12 s"), "{ok}");
+        assert_eq!(alive_calls.get(), 0, "a status file that isn't readable yet isn't given up on");
+        assert_eq!(pauses.get(), 5);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -17,7 +17,9 @@ jobs:
     strategy:
       matrix:
         include:
-          - os: ubuntu-latest
+          # (an old one on purpose: a program built here needs this system's glibc or a newer one, and
+          # built on the latest it didn't start on Ubuntu 24.04)
+          - os: ubuntu-22.04
             file: target/release/pingpong
             name: pingpong-linux-x86_64
           - os: windows-latest
@@ -57,6 +59,7 @@ jobs:
         with:
           path: out
           merge-multiple: true
+      - run: sh scripts/helpers.sh out/pingpong-helpers.tar.gz
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.version.outputs.tag }}

@@ -1,0 +1,226 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# What's known of the models agents run on: the most context a model takes, in tokens (a program may
+# give it less), whether it can be shown pictures, and whether it can call tools. From the makers' own
+# pages, 22 December 2026: platform.claude.com/docs/en/models/overview,
+# developers.openai.com/api/docs/models, api-docs.deepseek.com/quick_start/pricing.
+#
+# A model is found by its name in what an agent says it runs on: "Opus 5.6", "claude-opus-5-6" and
+# "anthropic/claude-opus-5.6" are all opus-5-6 here (lowercase, "-" for anything else). The longest
+# name that fits counts, and a version not listed isn't taken for an older one. A model that isn't
+# here is no trouble: what it can do is then unknown, or what the agent declares.
+
+[[model]]
+names = ["fable-5-2", "fable-5-1", "fable-5", "mythos-5-2", "mythos-5-1", "mythos-5", "opus-5-6", "opus-5-5", "opus-5", "opus-4-8", "opus-4-7", "opus-4-6", "sonnet-5-6", "sonnet-5-5", "sonnet-5", "sonnet-4-6", "haiku-5-5"]
+provider = "anthropic"
+context = 1_000_000
+images = true
+tools = true
+
+[[model]]
+names = ["opus-4-5", "opus-4-1", "opus-4", "sonnet-4-5", "sonnet-4", "haiku-4-5"]
+provider = "anthropic"
+context = 200_000
+images = true
+tools = true
+
+[[model]]
+names = ["gpt-6-3-astra", "gpt-6-2-sol", "gpt-6-luna", "gpt-5-5"]
+provider = "openai"
+context = 1_050_000
+images = true
+tools = true
+
+[[model]]
+names = ["gpt-4o-mini"]
+provider = "openai"
+context = 128_000
+images = true
+tools = true
+
+[[model]]
+names = ["deepseek-flash"]
+provider = "deepseek"
+context = 1_048_576
+images = true
+tools = true
+
+[[model]]
+names = ["deepseek-v4-pro"]
+provider = "deepseek"
+context = 1_048_576
+images = false
+tools = true
+
+# Prices, for pingpong cost's estimates: US dollars for a million tokens, standard rates, without
+# regional, fast or batch rates and without taxes. cache_write is for a cache kept 5 minutes (30 for
+# OpenAI's), cache_write_1h for one kept an hour; one left out costs as input. above: only for an answer
+# given more tokens than that. DeepSeek's are its peak rates; off-peak is half. From the makers' own
+# pages, 22 December 2026: platform.claude.com/docs/en/about-claude/pricing,
+# developers.openai.com/api/docs/models/MODEL, api-docs.deepseek.com/quick_start/pricing.
+# One's own go in prices.toml in the settings folder, written the same way.
+
+[[price]]
+names = ["fable-5-2", "mythos-5-2"]
+input = 8
+output = 40
+cache_read = 0.2
+cache_write = 10
+cache_write_1h = 16
+
+[[price]]
+names = ["fable-5-1", "mythos-5-1"]
+input = 10
+output = 50
+cache_read = 0.25
+cache_write = 12.5
+cache_write_1h = 20
+
+[[price]]
+names = ["fable-5", "mythos-5"]
+input = 10
+output = 50
+cache_read = 1
+cache_write = 12.5
+cache_write_1h = 20
+
+[[price]]
+names = ["opus-5-6", "opus-5-5"]
+input = 4
+output = 20
+cache_read = 0.2
+cache_write = 5
+cache_write_1h = 8
+
+[[price]]
+names = ["opus-5", "opus-4-8", "opus-4-7", "opus-4-6", "opus-4-5"]
+input = 5
+output = 25
+cache_read = 0.5
+cache_write = 6.25
+cache_write_1h = 10
+
+[[price]]
+names = ["opus-4-1", "opus-4"]
+input = 15
+output = 75
+cache_read = 1.5
+cache_write = 18.75
+cache_write_1h = 30
+
+[[price]]
+names = ["sonnet-5-6", "sonnet-5-5"]
+input = 2
+output = 10
+cache_read = 0.1
+cache_write = 2.5
+cache_write_1h = 4
+
+[[price]]
+names = ["sonnet-5"]
+input = 2
+output = 10
+cache_read = 0.2
+cache_write = 2.5
+cache_write_1h = 4
+
+[[price]]
+names = ["sonnet-4-6", "sonnet-4-5", "sonnet-4"]
+input = 3
+output = 15
+cache_read = 0.3
+cache_write = 3.75
+cache_write_1h = 6
+
+[[price]]
+names = ["haiku-5-5"]
+input = 0.1
+output = 0.5
+cache_read = 0.01
+cache_write = 0.125
+cache_write_1h = 0.2
+
+[[price]]
+names = ["haiku-5-5"]
+above = 100_000
+input = 0.5
+output = 2.5
+cache_read = 0.05
+cache_write = 0.625
+cache_write_1h = 1
+
+[[price]]
+names = ["haiku-4-5"]
+input = 1
+output = 5
+cache_read = 0.1
+cache_write = 1.25
+cache_write_1h = 2
+
+[[price]]
+names = ["gpt-6-3-astra"]
+input = 8
+output = 40
+cache_read = 0.4
+cache_write = 10
+
+[[price]]
+names = ["gpt-6-3-astra"]
+above = 272_000
+input = 16
+output = 60
+cache_read = 0.8
+cache_write = 20
+
+[[price]]
+names = ["gpt-6-2-sol"]
+input = 2
+output = 10
+cache_read = 0.1
+cache_write = 2.5
+
+[[price]]
+names = ["gpt-6-2-sol"]
+above = 272_000
+input = 4
+output = 15
+cache_read = 0.2
+cache_write = 5
+
+[[price]]
+names = ["gpt-6-luna"]
+input = 0.1
+output = 0.5
+cache_read = 0.01
+cache_write = 0.125
+
+[[price]]
+names = ["gpt-6-luna"]
+above = 272_000
+input = 0.2
+output = 0.75
+cache_read = 0.02
+cache_write = 0.25
+
+[[price]]
+names = ["gpt-5-5"]
+input = 5
+output = 30
+cache_read = 0.5
+
+[[price]]
+names = ["gpt-4o-mini"]
+input = 0.15
+output = 0.6
+cache_read = 0.075
+
+[[price]]
+names = ["deepseek-flash"]
+input = 0.3
+output = 1.2
+cache_read = 0.006
+
+[[price]]
+names = ["deepseek-v4-pro"]
+input = 1.32
+output = 3.96
+cache_read = 0.044

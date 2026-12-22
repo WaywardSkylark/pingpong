@@ -59,7 +59,8 @@ away from both machines.
 - **Upload**, in the Shared tab, puts a file from the phone among the shared files (20 MB at most,
   the chat's limit). It appears in the chat as if an agent had sent it.
 - **Tools:** the phone's remote for the machine: the **shared clipboard** (what's on it, copy it to the
-  phone, or put text on it), the **open tasks** grouped per agent with the stuck ones marked, **a tab's
+  phone, or put text on it), the **open tasks** grouped per agent with the stuck ones marked, **Stats** (how the work went,
+  a page of its own, read-only), **a tab's
   terminal** read-only (choose the tab and 100, 300 or 1000 of its last lines), each **connection** up
   or down with its load, memory and disk, and the **open tabs**. **Send a line** types into a tab's
   shell and presses Enter: it asks first, naming the tab and showing the line, and with a PIN set the

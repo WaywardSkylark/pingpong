@@ -1,5 +1,22 @@
 # Changes
 
+## 0.17.0 (not released: in internal testing)
+
+- Agents can run in a sandbox (`--sandbox edit|read`, Linux), with caps on memory, processes, run time
+  and output; secrets are kept out of the chat, logs and agents' environment; listed destructive steps
+  and owned files wait for your yes; every tool call is in an audit log (`pingpong audit`).
+- The chat between machines picks up where it was after a restart or a trimmed log, and each message
+  reaches an agent once; old tasks and merge-queue entries expire; `pingpong reassign`.
+- One adapter per kind of agent; `pingpong caps` says what each agent can do; `/model @NAME MODEL`
+  switches an agent's model, kept over restarts; API providers are small files.
+- `pingpong changes` lists the files a task changed; two agents on one file are told; a task that changed
+  files closes with a report.
+- Orders wait for a slot (limits, priority, free memory); `order any --needs`; retries.
+- `pingpong cost` and `pingpong stats`, also as a tab and on the phone page; rules for who says yes
+  (`pingpong rules`).
+- Install: what Linux needs is written down; the helper scripts come with a release; an agent isn't
+  started in a folder that isn't there; pingpong on Windows without WSL is documented.
+
 ## 0.16.0 (18 December 2026)
 
 - pingpong is free software under GPL-2.0-or-later.

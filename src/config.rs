@@ -201,7 +201,7 @@ pub struct Settings {
     /// own, "bold" a bold sans-serif found on this machine, or a .ttf/.otf file.
     #[serde(default)]
     pub ui_font: String,
-    /// The chat panel's tab as it was left ("chat", "board" or "shared"), and Shared's "By type".
+    /// The chat panel's tab as it was left ("chat", "board", "shared" or "stats"), and Shared's "By type".
     #[serde(default)]
     pub chat_tab: String,
     #[serde(default)]
@@ -317,6 +317,12 @@ pub struct Settings {
     /// How many minutes without a word count as gone quiet.
     #[serde(default = "default_health_minutes")]
     pub health_minutes: u64,
+    /// An open task with nothing on it for this many days closes as expired (0: never); so does a
+    /// branch waiting to be merged for longer than `queue_days`.
+    #[serde(default = "default_task_days")]
+    pub task_days: u64,
+    #[serde(default = "default_queue_days")]
+    pub queue_days: u64,
     /// The context window agents' fullness is measured against, in tokens. 0: worked out (see
     /// usage::limit_for): a transcript names the model, not its window.
     #[serde(default)]
@@ -331,18 +337,71 @@ pub struct Settings {
     /// Claude Code.
     #[serde(default)]
     pub agent_command: String,
+    /// What one agent (and all it started) may use, for agents started from now on: memory in MB,
+    /// and processes and threads. 0: no cap. `pingpong agent start --mem --procs` says otherwise for one.
+    #[serde(default)]
+    pub agent_memory_mb: u64,
+    #[serde(default)]
+    pub agent_procs: u64,
+    /// One run of a --turns agent: how long it may take (0: as long as it likes), and how much of
+    /// what it prints is said.
+    #[serde(default = "default_turn_minutes")]
+    pub turn_minutes: u64,
+    #[serde(default = "default_turn_output_kb")]
+    pub turn_output_kb: u64,
+    /// How many agents may be at work at once: on this machine, and on one provider's models (0: no
+    /// limit). An order past that waits (see schedule.rs), and so does one that comes while less
+    /// than `headroom_mb` of memory is free here (0: never).
+    #[serde(default)]
+    pub working_most: u64,
+    #[serde(default)]
+    pub provider_most: u64,
+    #[serde(default = "default_headroom_mb")]
+    pub headroom_mb: u64,
+    /// The most of one chat message or order from an agent; the rest is cut, and that's marked.
+    #[serde(default = "default_message_kb")]
+    pub message_kb: u64,
     /// Agents may use this machine's mouse and keyboard (`pingpong input`), while nobody is using it.
     /// Off unless the person turns it on.
     #[serde(default)]
     pub input_control: bool,
+    /// What an agent's shell command must not do without the person's yes, a rule a line (see
+    /// approve.rs). Empty: nothing is asked.
+    #[serde(default = "default_approve_steps")]
+    pub approve_steps: String,
+    /// Who says yes to what, in every project, a rule a line (see rules.rs). Empty: as the list above.
+    #[serde(default)]
+    pub rules: String,
+}
+
+fn default_approve_steps() -> String {
+    crate::approve::DEFAULT_LIST.to_string()
 }
 
 fn default_agent_permissions() -> String {
     "bypass".to_string()
 }
 
+fn default_turn_minutes() -> u64 {
+    0 // (no limit unless set: a long --turns agent's run must not be ended by an update)
+}
+fn default_turn_output_kb() -> u64 {
+    16
+}
+fn default_headroom_mb() -> u64 {
+    500
+}
+fn default_message_kb() -> u64 {
+    64
+}
 fn default_health_minutes() -> u64 {
     10
+}
+fn default_task_days() -> u64 {
+    3
+}
+fn default_queue_days() -> u64 {
+    7
 }
 
 pub fn default_phone_networks() -> String {
@@ -367,7 +426,7 @@ fn default_chat_height() -> f32 {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { font_size: default_font_size(), font_file: String::new(), ui_font: String::new(), theme: default_theme(), custom: default_custom(), scrollback: default_scrollback(), import_ssh_config: true, restore_tabs: true, import_running: true, auto_reconnect: true, notify_done: true, log_sessions: false, control: true, agent_orders: true, machine_name: String::new(), wsl_agents: false, local_ssh_port: default_port(), chat_open: true, chat_height: default_chat_height(), attention_sound: true, board_newest_first: true, clipboard_sync: false, chat_width: default_chat_width(), untagged_to: default_untagged_to(), phone: false, phone_port: default_phone_port(), phone_token: String::new(), phone_networks: default_phone_networks(), phone_owners: String::new(), phone_pin: String::new(), guest: false, guest_token: String::new(), root_requests: false, root_lead_minutes: default_root_lead_minutes(), window: [0.0, 0.0], maximised: false, health_watch: true, health_minutes: default_health_minutes(), context_limit: 0, agent_permissions: String::new(), agent_command: String::new(), input_control: false, chat_tab: String::new(), shared_by_type: false }
+        Settings { font_size: default_font_size(), font_file: String::new(), ui_font: String::new(), theme: default_theme(), custom: default_custom(), scrollback: default_scrollback(), import_ssh_config: true, restore_tabs: true, import_running: true, auto_reconnect: true, notify_done: true, log_sessions: false, control: true, agent_orders: true, machine_name: String::new(), wsl_agents: false, local_ssh_port: default_port(), chat_open: true, chat_height: default_chat_height(), attention_sound: true, board_newest_first: true, clipboard_sync: false, chat_width: default_chat_width(), untagged_to: default_untagged_to(), phone: false, phone_port: default_phone_port(), phone_token: String::new(), phone_networks: default_phone_networks(), phone_owners: String::new(), phone_pin: String::new(), guest: false, guest_token: String::new(), root_requests: false, root_lead_minutes: default_root_lead_minutes(), window: [0.0, 0.0], maximised: false, health_watch: true, health_minutes: default_health_minutes(), task_days: default_task_days(), queue_days: default_queue_days(), context_limit: 0, agent_permissions: String::new(), agent_command: String::new(), agent_memory_mb: 0, agent_procs: 0, turn_minutes: default_turn_minutes(), turn_output_kb: default_turn_output_kb(), working_most: 0, provider_most: 0, headroom_mb: default_headroom_mb(), message_kb: default_message_kb(), input_control: false, approve_steps: default_approve_steps(), rules: String::new(), chat_tab: String::new(), shared_by_type: false }
     }
 }
 
@@ -387,6 +446,16 @@ impl Settings {
         }
         self.font_size = self.font_size.clamp(8.0, 40.0);
         self.scrollback = self.scrollback.clamp(100, 200_000);
+        // (caps too small for any agent program to start under)
+        if self.agent_memory_mb > 0 {
+            self.agent_memory_mb = self.agent_memory_mb.clamp(64, 1 << 30);
+        }
+        if self.agent_procs > 0 {
+            self.agent_procs = self.agent_procs.max(8);
+        }
+        self.turn_minutes = self.turn_minutes.min(1_000_000);
+        self.turn_output_kb = self.turn_output_kb.clamp(1, 100); // (an answer is one argument of pingpong say, 128 KB at most)
+        self.message_kb = self.message_kb.clamp(2, 1024);
     }
 }
 

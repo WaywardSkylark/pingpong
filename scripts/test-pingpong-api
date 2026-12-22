@@ -116,6 +116,10 @@ try:
                         last = str(m.get('content', ''))
                         break
                 reply = 'openai reply: ' + last[:80]
+                if body.get('model') == 'thinks-too-long':
+                    self.send_json(200, {'choices': [{'message': {'role': 'assistant', 'content': ''}, 'finish_reason': 'length'}],
+                                         'usage': {'prompt_tokens': 3, 'completion_tokens': 1024, 'cost': 0.0021, 'prompt_tokens_details': {'cached_tokens': 2}}})
+                    return
                 self.send_json(200, {
                     'id': 'chatcmpl-fake',
                     'object': 'chat.completion',
@@ -280,7 +284,7 @@ try:
     eq(file_mode(cfg_path('oa', 'key')), 0o600, 'oa key mode')
     cfg = read_json(cfg_path('oa', 'config'))
     eq(cfg.get('provider'), 'openai', 'oa config provider')
-    eq(cfg.get('model'), 'gpt-4o-mini', 'oa config default model')
+    eq(cfg.get('model'), 'gpt-6-luna', 'oa config default model')
     eq(cfg.get('url'), base + '/v1/chat/completions', 'oa config normalized url')
     eq(cfg.get('folder'), work_oa, 'oa config folder')
     not_contains(read_text(cfg_path('oa', 'config')), OPENAI_KEY, 'key not in oa config')
@@ -292,7 +296,7 @@ try:
     check(rc == 0, 'start oad failed: %s' % out)
     cfg = read_json(cfg_path('oad', 'config'))
     eq(cfg.get('url'), 'https://api.openai.com/v1/chat/completions', 'openai default url')
-    eq(cfg.get('model'), 'gpt-4o-mini', 'openai default model')
+    eq(cfg.get('model'), 'gpt-6-luna', 'openai default model')
 
     # start: deepseek defaults
     work_ds = os.path.join(tmp, 'work-ds')
@@ -300,7 +304,7 @@ try:
     check(rc == 0, 'start ds failed: %s' % out)
     cfg = read_json(cfg_path('ds', 'config'))
     eq(cfg.get('provider'), 'deepseek', 'ds provider')
-    eq(cfg.get('model'), 'deepseek-chat', 'ds default model')
+    eq(cfg.get('model'), 'deepseek-flash', 'ds default model')
     eq(cfg.get('url'), 'https://api.deepseek.com/v1/chat/completions', 'ds default url')
     not_contains(read_text(cfg_path('ds', 'config')), DS_KEY, 'key not in ds config')
 
@@ -380,7 +384,7 @@ try:
     eq(req['path'], '/v1/chat/completions', 'check openai path')
     eq(req['headers'].get('authorization'), 'Bearer ' + OPENAI_KEY, 'check openai auth header')
     eq(req['body'].get('model'), 'gpt-check', 'check openai model override')
-    check(1 <= req['body'].get('max_tokens', 0) <= 8, 'check openai small max_tokens')
+    eq((req['body'].get('max_tokens'), req['body'].get('max_completion_tokens')), (None, 25000), 'check openai limit field')
     eq(req['body']['messages'][-1].get('role'), 'user', 'check openai user message')
     eq(req['body']['messages'][-1].get('content'), 'ping', 'check openai ping')
 
@@ -424,7 +428,8 @@ try:
     eq(out.strip(), 'ok', 'check default key prints ok')
     req = requests()[-1]
     eq(req['headers'].get('authorization'), 'Bearer ' + DS_KEY, 'default key auth header')
-    eq(req['body'].get('model'), 'deepseek-chat', 'deepseek default model used')
+    eq(req['body'].get('model'), 'deepseek-flash', 'deepseek default model used')
+    eq((req['body'].get('thinking'), req['body'].get('max_tokens')), ({'type': 'disabled'}, 8), 'deepseek does not think')
     not_contains(out, DS_KEY, 'deepseek key not in output')
 
     # ask: OpenAI first and second turn keep history
@@ -436,8 +441,9 @@ try:
     req = requests()[-1]
     eq(req['path'], '/v1/chat/completions', 'ask oa path')
     eq(req['headers'].get('authorization'), 'Bearer ' + OPENAI_KEY, 'ask oa auth header')
-    eq(req['body'].get('model'), 'gpt-4o-mini', 'ask oa default model')
-    eq(req['body'].get('max_tokens'), 1024, 'ask oa max_tokens')
+    eq(req['body'].get('model'), 'gpt-6-luna', 'ask oa default model')
+    eq((req['body'].get('max_tokens'), req['body'].get('max_completion_tokens')), (None, 25000), 'ask oa limit field')
+    check(not any('reason' in k for k in req['body']), 'openai: how much to think is left to the model')
     msgs = req['body'].get('messages', [])
     eq(msgs[0].get('role'), 'system', 'ask oa system message first')
     check(bool(msgs[0].get('content')), 'ask oa system message non-empty')
@@ -569,6 +575,141 @@ try:
             check(m.get('content', '').count('X') <= 200, 'stored user message capped')
     not_contains(read_text(trim_hist), TRIM_KEY, 'trim key not in history after huge message')
 
+    # what each answer used, as the API said it: a line an answer, none for a check
+    def usage(agent):
+        return [json.loads(l) for l in read_text(cfg_path(agent, 'usage')).splitlines()]
+    eq([(u['model'], u['input'], u['output']) for u in usage('oa')], [('gpt-6-luna', 1, 1)] * 2, 'oa usage')
+    eq([(u['model'], u['input'], u['output']) for u in usage('an')], [('claude-haiku-5-5', 1, 1)] * 2, 'an usage')
+    check(usage('oa')[0]['time'] > 1700000000, 'usage has its time')
+    eq(file_mode(cfg_path('oa', 'usage')), 0o600, 'usage mode')
+
+    # the list: the five that come with it
+    rc, out = run(['providers'])
+    check(rc == 0, 'providers failed: %s' % out)
+    eq([l.split()[0] for l in out.splitlines()[1:]], ['anthropic', 'custom', 'deepseek', 'openai', 'openrouter'], 'providers listed')
+    contains(out, 'OPENROUTER_API_KEY', 'providers shows the key variable')
+
+    # a new provider is one file: its address, model, key variable and headers are used
+    mine = os.path.join(home, '.config', 'pingpong', 'providers')
+    os.makedirs(mine)
+    def provider(name, text):
+        with open(os.path.join(mine, name), 'w', encoding='utf-8') as f:
+            f.write(text)
+    NEW_KEY = 'sk-test-new-provider-key-654'
+    new_env = {'ACME_API_KEY': NEW_KEY}
+    provider('acme', '# Acme\nurl = %s/v1/\nmodel=acme-1\nkey=ACME_API_KEY\nformat=openai\nheader=X-Title: ping "pong"\nheader=X-Two: a=b\n' % base)
+    rc, out = run(['check', '--provider', 'acme'], extra_env=new_env)
+    eq((rc, out.strip()), (0, 'ok'), 'check acme')
+    rc, out = run(['start', 'ac', tmp, '--provider', 'acme'], extra_env=new_env)
+    check(rc == 0, 'start ac failed: %s' % out)
+    os.remove(os.path.join(mine, 'acme'))  # (a started agent keeps what the file said)
+    rc, out = run(['ask', 'ac', 'hello acme'])
+    contains(out, 'openai reply: hello acme', 'ask ac reply')
+    for req in requests()[-2:]:
+        eq((req['path'], req['body']['model']), ('/v1/chat/completions', 'acme-1'), 'acme path and model')
+        eq([req['headers'].get(h) for h in ('authorization', 'x-title', 'x-two')], ['Bearer ' + NEW_KEY, 'ping "pong"', 'a=b'], 'acme headers')
+    eq(len(usage('ac')), 1, 'a check is not an answer')
+    # one that speaks the Anthropic format; and an own file wins over the one that came along
+    provider('claudish', 'url=%s\nmodel=c-1\nformat=anthropic\n' % base)
+    provider('openai', 'url=%s/v1\nmodel=own-default\nkey=OPENAI_API_KEY\nformat=openai\n' % base)
+    for name, path, model, header in (('claudish', '/v1/messages', 'c-1', 'x-api-key'), ('openai', '/v1/chat/completions', 'own-default', 'authorization')):
+        rc, out = run(['check', '--provider', name, '--key-file', p_open])
+        eq((rc, out.strip()), (0, 'ok'), 'check ' + name)
+        req = requests()[-1]
+        eq((req['path'], req['body']['model']), (path, model), name + ' path and model')
+        contains(req['headers'].get(header, ''), OPENAI_KEY, name + ' key header')
+    # a name is a name, not a path; a file is data, and says what is wrong with it
+    sent = len(requests())
+    for name in ('../api-keys/deepseek', 'nosuch', '', '.hidden'):
+        rc, out = run(['check', '--provider=' + name, '--url', base, '--key-file', p_open])
+        if name:
+            check(rc != 0, 'provider %r should be refused' % name)
+            contains(out, 'unknown provider: ' + name, 'refusal of %r' % name)
+    eq(len(requests()), sent + 1, 'only the default provider was asked')
+    ran = os.path.join(tmp, 'ran')
+    for text, why in (
+        ('model=m\n', 'format= must be'), ('format=openai\n', 'model= is missing'),
+        ('url=ftp://x\nmodel=m\nformat=openai\n', 'url= must start'),
+        ('model=m\nformat=openai\nkey=a[$(touch %s)]\n' % ran, 'not the key'),
+        ('model=m\nformat=openai\nheader=nocolon\n', 'NAME: VALUE'),
+        ('model=m\nformat=openai\nbody=max_tokens\n', 'must be JSON'),
+        ('model=m\nformat=openai\nbody=[1]\n', 'must be JSON'),
+        ('model=m\nformat=openai\nbody={"model": "x", "stream": true}\n', "can't set model, stream"),
+        ('model=m\nformat=openai\ntouch %s\n' % ran, 'line 3 is not'),
+    ):
+        provider('bad', text)
+        rc, out = run(['check', '--provider', 'bad', '--url', base, '--key-file', p_open])
+        check(rc != 0, 'broken provider file should be refused: %r' % text)
+        contains(out, why, 'what is wrong with %r' % text)
+        rc, out = run(['providers'])
+        check(rc == 0 and 'broken: ' in out and 'deepseek' in out, 'a broken file leaves the list whole')
+    provider('bad', "model=$(touch %s)'`touch %s`\nformat=openai\n" % (ran, ran))
+    run(['check', '--provider', 'bad', '--url', base, '--key-file', p_open])
+    eq(requests()[-1]['body']['model'], "$(touch %s)'`touch %s`" % (ran, ran), 'a value is sent as it is')
+    check(not os.path.exists(ran), 'nothing in a provider file is run')
+
+    # model: from the next answer on, the conversation and key kept, whatever the provider
+    for agent, model, path in (('cu', 'other/model:1', '/v1/chat/completions'), ('an', 'claude-other', '/v1/messages'), ('oa', "it's $(new)", '/v1/chat/completions')):
+        before = read_json(cfg_path(agent, 'config'))
+        turns = len(read_json(cfg_path(agent, 'history')))
+        rc, out = run(['model', agent, model])
+        check(rc == 0 and model in out, 'model %s: %s' % (agent, out))
+        eq({k: v for k, v in read_json(cfg_path(agent, 'config')).items() if k not in ('model', 'body')},
+           {k: v for k, v in before.items() if k not in ('model', 'body')}, 'model changes nothing else')
+        eq(file_mode(cfg_path(agent, 'config')), 0o600, 'config mode after model')
+        rc, out = run(['ask', agent, 'with another'])
+        contains(out, 'reply: with another', 'ask after model')
+        req = requests()[-1]
+        eq((req['path'], req['body']['model']), (path, model), 'the new model is asked')
+        eq(usage(agent)[-1]['model'], model, 'usage names the new model')
+        eq(len(read_json(cfg_path(agent, 'history'))), turns + 2, 'the conversation goes on')
+    for args in (['model', 'oa'], ['model', 'oa', ''], ['model', '../x', 'm'], ['model', 'nobody', 'm']):
+        rc, out = run(args)
+        check(rc != 0 and out.strip(), 'refused: %r' % args)
+    # one started before body= was there gets it with its new model; its provider's file gone, it keeps its own
+    cfg = read_json(cfg_path('ds', 'config'))
+    cfg.update(url=base + '/v1/chat/completions', model='deepseek-chat')
+    del cfg['body']
+    with open(cfg_path('ds', 'config'), 'w', encoding='utf-8') as f:
+        json.dump(cfg, f)
+    run(['ask', 'ds', 'before'])
+    eq((requests()[-1]['body']['model'], requests()[-1]['body'].get('thinking')), ('deepseek-chat', None), 'an old agent as it was')
+    run(['model', 'ds', 'deepseek-flash'])
+    run(['ask', 'ds', 'after'])
+    eq((requests()[-1]['body']['model'], requests()[-1]['body'].get('thinking')), ('deepseek-flash', {'type': 'disabled'}), 'and with its new model')
+    rc, out = run(['model', 'ac', 'acme-2'])
+    check(rc == 0, 'model without its provider file: %s' % out)
+    run(['ask', 'ac', 'two'])
+    eq((requests()[-1]['body']['model'], requests()[-1]['headers'].get('x-two')), ('acme-2', 'a=b'), 'acme-2 is asked')
+    # an answer that was all thinking says so, and is counted
+    run(['model', 'cu', 'thinks-too-long'])
+    rc, out = run(['ask', 'cu', 'hard one'])
+    check(rc != 0, 'an empty answer is a failure')
+    contains(out, 'token limit', 'why there was no text')
+    eq([usage('cu')[-1].get(k) for k in ('output', 'cache_read', 'usd')], [1024, 2, 0.0021], 'thinking is counted, with the cached part and the cost the API gave')
+    check('usd' not in usage('oa')[0] and 'cache_read' not in usage('oa')[0], 'what was not said is left out')
+
+    # an agent started before configs kept the wire format goes on
+    for agent, reply in (('an', 'anthropic reply: old'), ('oa', 'openai reply: old')):
+        cfg = read_json(cfg_path(agent, 'config'))
+        with open(cfg_path(agent, 'config'), 'w', encoding='utf-8') as f:
+            json.dump({k: cfg[k] for k in ('provider', 'model', 'url', 'folder')}, f)
+        rc, out = run(['ask', agent, 'old'])
+        contains(out, reply, 'old config of ' + agent)
+
+    # installed: the script in bin, its providers in share; and copied alone, it says what is missing
+    shutil.rmtree(mine)
+    here_api, inst = api_path, os.path.join(tmp, 'inst')
+    os.makedirs(os.path.join(inst, 'bin'))
+    api_path = shutil.copy(here_api, os.path.join(inst, 'bin'))
+    rc, out = run(['providers'])
+    check(rc != 0, 'no provider files should fail')
+    contains(out, 'no provider files found', 'missing provider files')
+    shutil.copytree(os.path.join(os.path.dirname(here_api), 'providers'), os.path.join(inst, 'share', 'pingpong', 'providers'))
+    rc, out = run(['check', '--provider', 'openai', '--url', base, '--key-file', p_open])
+    eq((rc, out.strip()), (0, 'ok'), 'check from the installed place')
+    api_path = here_api
+
     # stop calls pingpong kill NAME
     rc, out = run(['stop', 'oa'])
     check(rc == 0, 'stop oa failed: %s' % out)
@@ -581,7 +722,7 @@ try:
     for agent in ('oa', 'oad', 'ds', 'or', 'an', 'cu', 'trim'):
         d = os.path.join(api_root, agent)
         eq(file_mode(d), 0o700, '%s dir mode' % agent)
-        for fname in ('config', 'key', 'history'):
+        for fname in ('config', 'key', 'history', 'usage'):
             p = os.path.join(d, fname)
             if os.path.exists(p):
                 eq(file_mode(p), 0o600, '%s %s mode' % (agent, fname))
@@ -601,7 +742,7 @@ try:
     for label, key in (
         ('openai', OPENAI_KEY), ('anthropic', ANTH_KEY), ('deepseek', DS_KEY),
         ('openrouter', OR_KEY), ('custom', CUSTOM_KEY), ('trim', TRIM_KEY),
-        ('world', WORLD_KEY),
+        ('world', WORLD_KEY), ('new', NEW_KEY),
     ):
         not_contains(joined, key, '%s key never in script output' % label)
         not_contains(st, key, '%s key never in stub args' % label)

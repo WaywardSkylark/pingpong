@@ -87,6 +87,8 @@ pub struct Tally {
     context: u64,
     model: String,
     million: bool,
+    /// The model it has now was asked for with the 1M window.
+    wide: bool,
     /// The fullest the context has been: past 200k, the window must be bigger.
     peak: u64,
     /// Milliseconds worked, by local date ("2026-12-04").
@@ -120,7 +122,10 @@ impl Tally {
             if !l.contains("\"isSidechain\":true") {
                 self.context = ["\"input_tokens\":", "\"cache_creation_input_tokens\":", "\"cache_read_input_tokens\":"].iter().filter_map(|k| number_after(usage, k)).sum();
                 self.peak = self.peak.max(self.context);
-                if let Some(m) = text_after(l, "\"model\":\"") {
+                // (what Claude Code says itself, an error, has no model)
+                if let Some(m) = text_after(l, "\"model\":\"").filter(|m| *m != "<synthetic>") {
+                    // (another model than before: the window asked for was that one's)
+                    self.wide &= self.model.is_empty() || self.model == m;
                     self.model = m.to_string();
                 }
             }
@@ -129,8 +134,13 @@ impl Tally {
                 *self.worked.entry(day).or_default() += ms;
             }
         } else if l.contains("\"type\":\"api-request\"") && l.contains("\"context-1m-") {
-            self.million = true;
+            (self.million, self.wide) = (true, true);
         }
+    }
+
+    /// The model of its last reply, as Claude Code's --model takes it.
+    pub fn model(&self) -> Option<String> {
+        self.model.starts_with("claude-").then(|| format!("{}{}", self.model, if self.wide && !self.model.contains("[1m]") { "[1m]" } else { "" }))
     }
 
     /// The figures, measured against `setting` (0: see limit_for); None before any reply.
@@ -196,6 +206,8 @@ pub struct Watch(Arc<Mutex<Watched>>);
 struct Watched {
     tallies: HashMap<String, Tally>,
     figures: Vec<(String, Usage)>,
+    /// The model each last answered with.
+    models: Vec<(String, String)>,
     reading: bool,
     at: Option<Instant>,
 }
@@ -221,13 +233,14 @@ impl Watch {
         let me = self.clone();
         std::thread::spawn(move || {
             let today = today();
-            let mut figures = Vec::new();
+            let (mut figures, mut models) = (Vec::new(), Vec::new());
             let mut kept = HashMap::new();
             for (name, session) in agents {
                 let mut t = tallies.remove(&session).unwrap_or_default();
                 if let Some(bytes) = read_after(&session, t.offset) {
                     t.feed(&bytes);
                 }
+                models.extend(t.model().map(|m| (name.clone(), m)));
                 if let Some(u) = t.usage(setting, &today) {
                     figures.push((name, u));
                 }
@@ -236,9 +249,15 @@ impl Watch {
             if let Ok(mut w) = me.0.lock() {
                 w.tallies = kept;
                 w.figures = figures;
+                w.models = models;
                 w.reading = false;
             }
         });
+    }
+
+    /// The model each agent last answered with, at the last read (see Tally::model).
+    pub fn models(&self) -> Vec<(String, String)> {
+        self.0.lock().map(|w| w.models.clone()).unwrap_or_default()
     }
 
     /// The figures of the last read, by agent.
@@ -262,9 +281,21 @@ mod tests {
     }
 
     #[test]
+    fn the_model_is_kept_with_the_window_it_was_asked_for() {
+        let mut t = Tally::default();
+        t.feed(b"{\"type\":\"api-request\",\"betas\":[\"context-1m-2025-08-07\"]}\n");
+        t.feed(reply("a", 1, 1, 1, 1, false).as_bytes());
+        assert_eq!(t.model().as_deref(), Some("claude-opus-5-5[1m]"));
+        t.feed(reply("b", 1, 1, 1, 1, false).replace("claude-opus-5-5", "<synthetic>").as_bytes());
+        assert_eq!(t.model().as_deref(), Some("claude-opus-5-5[1m]"), "Claude Code's own words, not a model's");
+        t.feed(reply("c", 1, 1, 1, 1, false).replace("claude-opus-5-5", "claude-sonnet-5-6").as_bytes());
+        assert_eq!(t.model().as_deref(), Some("claude-sonnet-5-6"));
+    }
+
+    #[test]
     fn a_transcript_read_in_parts_counts_each_reply_once() {
         let mut t = Tally::default();
-        assert_eq!(t.usage(0, "2026-12-04"), None);
+        assert_eq!((t.usage(0, "2026-12-04"), t.model()), (None, None));
         // one reply written as three lines, a broken line, a subagent's reply, a turn today and one long ago
         let a = reply("a", 2, 254, 190_341, 144, false);
         let now = chrono::Local::now().to_rfc3339();

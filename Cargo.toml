@@ -1,6 +1,6 @@
 [package]
 name = "pingpong"
-version = "0.16.0"
+version = "0.17.0"
 edition = "2024"
 description = "A small SSH client with saved connections, a terminal and file transfer"
 license = "GPL-2.0-or-later"
@@ -20,6 +20,7 @@ ring = "0.17"
 russh = { version = "0.65", default-features = false, features = ["ring", "rsa", "flate2"] }
 russh-sftp = "4"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "fs", "io-util", "time", "macros", "net"] }
 toml = "1"
 ttf-parser = "0.25.1"

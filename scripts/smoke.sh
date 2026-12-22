@@ -174,6 +174,8 @@ pp status --json | grep -q '"name":"echo",[^{}]*"task":{[^{}]*},[^{}]*"usage":nu
 pp tasks | grep -q "echo (on staging)  from you@staging, .*taken" && pp tasks | grep -q "^    smoke task one" && ok "tasks: echo's task, its giver, state and text" || bad "tasks doesn't list echo's task"
 pp tasks --agent echo --json | grep -q '"agent":"echo".*"text":"smoke task one".*"stuck":null' && ok "tasks --agent echo --json" || bad "tasks --agent --json"
 [ "$(pp tasks --agent nobody)" = "no open tasks for nobody" ] && ok "tasks --agent: another agent's are left out" || bad "tasks --agent nobody isn't empty"
+pp stats --since 1d --json | grep -q '"by":"agent"' && pp stats | grep -q "^  echo  " && ok "stats: a row for echo, and as JSON" || bad "stats has no row for echo ($(pp stats 2>&1 | head -5))"
+pp stats --by colour >/dev/null 2>&1 && bad "stats takes an unknown --by" || ok "stats refuses an unknown --by"
 pp tasks --bogus >/dev/null 2>&1 && bad "tasks takes an unknown option" || ok "tasks refuses an unknown option"
 
 echo "ask and answer"
@@ -418,6 +420,8 @@ curl -s -D "$T/signin.head" -o /dev/null -c "$T/cookies" "http://127.0.0.1:$PORT
 grep -q "^HTTP/1.1 303" "$T/signin.head" && grep -qi "^location: /\s*$" "$T/signin.head" && grep -qi "^set-cookie: pp_session=.*HttpOnly; SameSite=Strict" "$T/signin.head" && ok "the address signs in: a cookie (HttpOnly, SameSite=Strict), and off to /" || bad "signing in ($(head -1 "$T/signin.head"))"
 code=$(curl -s -D "$T/page.head" -o "$T/phone.html" -b "$T/cookies" -w '%{http_code}' "http://127.0.0.1:$PORT/")
 [ "$code" = 200 ] && grep -qi "<html" "$T/phone.html" && ok "the page, by the cookie" || bad "the page by the cookie ($code)"
+curl -s -b "$T/cookies" "http://127.0.0.1:$PORT/stats?since=1d&by=kind" | grep -q "<th>kind</th><th>given</th>" && ok "the Stats page: the same figures as pingpong stats" || bad "the Stats page"
+[ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/stats")" = 404 ] && ok "no Stats without signing in" || bad "the Stats page was given to a stranger"
 # (a page planted beside the settings is never served: it could catch the PIN)
 echo "<html>planted</html>" >"$S/phone.html"
 curl -s -b "$T/cookies" "http://127.0.0.1:$PORT/" | grep -q planted && bad "a planted phone.html was served" || ok "a planted phone.html isn't served"
@@ -465,7 +469,7 @@ curl -s "$W/agents" | grep -q '"name":"echo","machine":"staging",.*"offline":nul
 curl -s "$W/machines" | head -1 | grep -q staging && ok "the page's machines (this one first)" || bad "the page's machines"
 # (the command line's own words: help for one command, a guess at a slip, nothing done silently)
 pp help tasks | head -1 | grep -q "^  pingpong tasks \[--agent NAME\]" && ! pp help tasks | grep -q "pingpong open" && ok "help COMMAND: only that command" || bad "help COMMAND"
-pp stauts 2>&1 | grep -q "Did you mean pingpong status?" && ok "a mistyped command: the nearest one" || bad "a mistyped command gets no guess"
+pp stauts 2>&1 | grep -q "Did you mean pingpong stats or pingpong status?" && ok "a mistyped command: the nearest one" || bad "a mistyped command gets no guess"
 pp kill nobody-here >/dev/null 2>&1 && bad "kill for no such agent said nothing and succeeded" || ok "kill for no such agent: refused, said"
 pp say "@nobody-here smoke: a tag for nobody" 2>&1 | grep -q "there's no agent called nobody-here" && ok "say: a tag that reaches nobody is said" || bad "say: a tag for nobody passed in silence"
 pp chat -n many >/dev/null 2>&1 && bad "chat -n with a word went through" || ok "chat -n with a word: refused, with an example"
@@ -579,7 +583,7 @@ curl -s "$G/" | grep -q "the agents at work" && ok "the guest page" || bad "the 
 curl -s "$G/data" >"$T/guest.json"
 grep -q '"name":"echo"' "$T/guest.json" && grep -q '"done_today":' "$T/guest.json" && ok "its data: the agents and the tasks done today" || bad "its data ($(head -c 200 "$T/guest.json"))"
 grep -qE "hello from the staging test|smoke-note|$TOKEN" "$T/guest.json" && bad "the guest's data carries chat, a file's name or the phone's secret" || ok "no chat, file names or the phone's secret in it"
-[ "$(curl -s -o /dev/null -w '%{http_code}' "$G/state")" = 404 ] && [ "$(curl -s -o /dev/null -w '%{http_code}' "$G/files")" = 404 ] && ok "the guest gets nothing else (state, files: 404)" || bad "the guest reached the owner's requests"
+[ "$(curl -s -o /dev/null -w '%{http_code}' "$G/state")" = 404 ] && [ "$(curl -s -o /dev/null -w '%{http_code}' "$G/files")" = 404 ] && [ "$(curl -s -o /dev/null -w '%{http_code}' "$G/stats")" = 404 ] && ok "the guest gets nothing else (state, files, stats: 404)" || bad "the guest reached the owner's requests"
 [ "$(curl -s -o /dev/null -w '%{http_code}' --data-binary "a guest speaks" "$G/say")" = 404 ] && ! pp chat -n 20 | grep -q "a guest speaks" && ok "a guest can't say anything" || bad "a guest could say something"
 pp phone | grep -q "smokeguest" && ok "pingpong phone prints the guest address too" || bad "pingpong phone doesn't print the guest address"
 

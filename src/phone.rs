@@ -543,7 +543,9 @@ async fn ask(tx: &mpsc::Sender<Request>, wake: &Arc<dyn Fn() + Send + Sync>, ver
     tx.send(Request { verb: verb.into(), tab: tab.into(), arg: arg.to_vec(), reply }).map_err(|_| "the window has closed".to_string())?;
     wake();
     match tokio::time::timeout(Duration::from_secs(20), got).await {
-        Ok(Ok(r)) => r,
+        // (the clipboard is fetched to be used, and the screen is a picture's name)
+        Ok(Ok(r)) if matches!(verb, "clip" | "screen") => r,
+        Ok(Ok(r)) => r.map(|t| crate::redact::redact(&t)),
         _ => Err("the window didn't answer".to_string()),
     }
 }
@@ -781,9 +783,17 @@ pub fn serve(rt: &tokio::runtime::Handle, tx: mpsc::Sender<Request>, wake: Arc<d
                     },
                     Some(("POST", "answer")) => {
                         let (id, choice) = body.split_once('\n').unwrap_or((&body, ""));
-                        match ask(&tx, &wake, "answer", id.trim(), choice.trim().as_bytes()).await {
+                        match ask(&tx, &wake, "phone-answer", id.trim(), choice.trim().as_bytes()).await {
                             Ok(_) => ("200 OK", "text/plain; charset=utf-8", "ok".to_string()),
                             Err(e) => ("400 Bad Request", "text/plain; charset=utf-8", e),
+                        }
+                    }
+                    // how the work went, as a page of its own (pingpong stats; ?since=7d&by=kind). Read-only.
+                    Some(("GET", "stats")) => {
+                        let asked = format!("{}\n{}", query_text(&head, "since").unwrap_or_default(), query_text(&head, "by").unwrap_or_default());
+                        match ask(&tx, &wake, "stats", "page", asked.as_bytes()).await {
+                            Ok(t) => ("200 OK", "text/html; charset=utf-8", t),
+                            Err(e) => ("400 Bad Request", TEXT, e),
                         }
                     }
                     Some(("GET", "guide")) => ("200 OK", "text/html; charset=utf-8", GUIDE.to_string()),
@@ -1033,6 +1043,22 @@ pub fn serve(rt: &tokio::runtime::Handle, tx: mpsc::Sender<Request>, wake: Arc<d
 mod tests {
     use super::*;
 
+
+    #[test]
+    fn what_the_pages_are_sent_goes_without_its_secrets() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let key = format!("sk-{}", "a1B2c3D4".repeat(5));
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| ());
+        // "guest" is the guest page's data; "read" is a tab's terminal
+        for (verb, want) in [("chat", "{\"text\":\"[secret]\"}".to_string()), ("guest", "{\"text\":\"[secret]\"}".into()), ("read", "{\"text\":\"[secret]\"}".into()), ("clip", format!("{{\"text\":\"{key}\"}}"))] {
+            let (tx, rx) = mpsc::channel::<Request>();
+            let answer = format!("{{\"text\":\"{key}\"}}");
+            let window = std::thread::spawn(move || rx.recv().unwrap().reply.send(Ok(answer)).unwrap());
+            assert_eq!(rt.block_on(ask(&tx, &wake, verb, "", b"")), Ok(want), "{verb}");
+            window.join().unwrap();
+        }
+    }
+
     #[test]
     fn a_shared_file_says_what_it_is() {
         // (a type the phone doesn't know is saved as .bin)
@@ -1226,9 +1252,10 @@ mod tests {
 
     #[test]
     fn a_pin_is_kept_as_a_hash() {
-        let kept = pin_hash("2468");
-        assert!(!kept.contains("2468") && pin_ok(&kept, "2468") && !pin_ok(&kept, "2469") && !pin_ok("nonsense", "2468"));
-        assert_ne!(pin_hash("2468"), kept, "a salt of its own each time");
+        // (with a letter hex hasn't: four digits turn up in a hash now and then)
+        let kept = pin_hash("24x8");
+        assert!(!kept.contains("24x8") && pin_ok(&kept, "24x8") && !pin_ok(&kept, "24x9") && !pin_ok("nonsense", "24x8"));
+        assert_ne!(pin_hash("24x8"), kept, "a salt of its own each time");
     }
 
     #[test]

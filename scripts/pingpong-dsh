@@ -5,7 +5,7 @@
 #                                       next message for NAME, prints it and exits, and dsh wakes the session when a
 #                                       job ends. Run it again at the end of every turn. It ends any other listener
 #                                       for NAME first: two of them race for the inbox, and one that doesn't exit
-#                                       swallows the messages (deepseek went silent that way on 3 Dec).
+#                                       swallows the messages.
 #   pingpong-dsh start NAME [DIR]       a headless agent, started by pingpong (pingpong agent start NAME DIR --turns
 #                                       "pingpong-dsh ask NAME DIR", so it comes back after a reboot): every message
 #                                       addressed to NAME is one `dsh headless` turn in DIR (default: the home
@@ -77,10 +77,10 @@ print(next((a.get("unread", 0) for a in json.load(sys.stdin).get("agents", []) i
 start)
     [ -n "$name" ] || { sed -n 8,10p "$0"; exit 2; }
     # (a name used before may have old messages waiting: mark them read, so the agent doesn't start by
-    # carrying out an order given to its namesake days ago; wailmer did, on 3 Dec. Only here: what
+    # carrying out an order given to its namesake days ago. Only here: what
     # came in while the machine was off is still wanted)
     pingpong --from "$name" inbox > /dev/null 2>&1
-    pingpong agent start "$name" "${3:-$HOME}" --turns "pingpong-dsh ask $name $(printf '%q' "${3:-$HOME}")"
+    pingpong agent start "$name" "${3:-$HOME}" --turns "pingpong-dsh ask $name $(printf '%q' "${3:-$HOME}")" --keep-env DEEPSEEK_API_KEY
     ;;
 ask)    # pingpong-dsh ask NAME DIR TEXT: one headless turn; the answer on stdout (what pingpong turns runs for each message)
     dir=${3:-$HOME}; text=${4:-}

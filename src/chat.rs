@@ -4,13 +4,15 @@
 //!
 //! Each machine keeps the conversation in a text file, one line per message. Whichever side holds an
 //! SSH connection swaps new lines with the other over it (`pingpong chat-sync`, see app.rs), so one
-//! connection in either direction is enough; a message's id keeps it from being taken twice.
+//! connection in either direction is enough; a message's id keeps it from being taken twice. Each
+//! line has a number in the log it's in, and each side remembers how far it has the other's (see Swap).
 //!
 //! An agent called NAME is a `claude` running in the tmux session `pp-NAME` on either machine. An
 //! order goes first into the agent's inbox (a file), and then, once its prompt is ready for typing
 //! (no dialog showing, not in the middle of something), either the order itself is typed there (a
 //! short one, alone) or a note saying how many are waiting: `pingpong inbox` prints them. A stop
 //! presses Esc there. Plain messages are only shown.
+use crate::adapter::{Adapter, Start, State};
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::PathBuf;
@@ -27,6 +29,7 @@ pub enum Kind {
     /// The agent's session ends.
     Kill,
     /// An agent saying which model it runs on (the text): shown, and it decides who gets the star.
+    /// From the person: switch the agent it's `to` to that model (see Adapter::set_model).
     Model,
     /// The board (a notepad everyone shares) was changed: the text is all of it, and the newest wins.
     Board,
@@ -137,6 +140,15 @@ fn unescape(s: &str) -> String {
 }
 
 impl Line {
+    /// The line without the secrets in its text. The shared clipboard and a link to open on the other
+    /// machine keep theirs: they'd be of no use without.
+    pub fn redacted(self) -> Line {
+        match self.kind {
+            Kind::Clip | Kind::Open => self,
+            _ => Line { text: crate::redact::redact(&self.text), ..self },
+        }
+    }
+
     pub fn write(&self) -> String {
         let kind = match self.kind {
             Kind::Say => "say",
@@ -217,6 +229,7 @@ impl Line {
             Kind::Order => format!("@{} {}", self.to, self.text),
             Kind::Stop => format!("/stop @{}", self.to),
             Kind::Kill => format!("/kill @{}", self.to),
+            Kind::Model if self.human => format!("/model @{} {}", self.to, self.text),
             Kind::Model => format!("runs on {}", self.text),
             Kind::Board => "changed the board".to_string(),
             Kind::Got => format!("(the order reached {})", self.to),
@@ -784,11 +797,13 @@ pub enum TaskState {
     Failed(String, u64),
     /// Given to wait on another task (its id: pingpong order --after), which isn't done: not handed over.
     Waiting(String),
+    /// Waiting for a slot on its agent's machine, and why (see schedule.rs): not handed over.
+    Queued(String),
 }
 
 impl TaskState {
     pub fn open(&self) -> bool {
-        matches!(self, TaskState::Given | TaskState::Taken | TaskState::Blocked(..) | TaskState::Waiting(..))
+        matches!(self, TaskState::Given | TaskState::Taken | TaskState::Blocked(..) | TaskState::Waiting(..) | TaskState::Queued(..))
     }
 
     pub fn word(&self) -> &'static str {
@@ -799,6 +814,7 @@ impl TaskState {
             TaskState::Done(..) => "done",
             TaskState::Failed(..) => "failed",
             TaskState::Waiting(..) => "waiting",
+            TaskState::Queued(..) => "queued",
         }
     }
 }
@@ -817,6 +833,13 @@ pub struct Task {
     /// The task its giver was on when it gave this one (an agent handing on part of its work): the
     /// request it is part of goes up through these.
     pub parent: Option<String>,
+}
+
+impl Task {
+    /// Closed by itself, after days with nothing on it (see `due_to_expire`).
+    pub fn expired(&self) -> bool {
+        matches!(&self.state, TaskState::Done(s, _) if s.starts_with("expired: "))
+    }
 }
 
 /// How long after an agent's task from someone closes that what it says to them is still about it
@@ -872,11 +895,13 @@ pub fn tasks(lines: &[Line]) -> Vec<Task> {
         newest.insert(l.to.as_str(), i);
     }
     let mut reached: HashSet<&str> = HashSet::new();
+    let mut queued: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
     // (every Done line for a task, in order: the first from someone who may close it counts)
     let mut closed: std::collections::HashMap<String, Vec<(String, bool, String, u64, Closer)>> = std::collections::HashMap::new();
     // (a task is blocked from its agent's Blocked line until that agent next says anything)
     let mut doer: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
     let mut blocked: std::collections::HashMap<String, (String, u64)> = std::collections::HashMap::new();
+    let mut expired: std::collections::HashMap<&str, u64> = std::collections::HashMap::new();
     // (which orders are tasks, and each one's parent; and each task as it stands so far: its id, doer,
     // giver, and when it closed)
     let mut parents: std::collections::HashMap<&str, Option<String>> = std::collections::HashMap::new();
@@ -911,6 +936,13 @@ pub fn tasks(lines: &[Line]) -> Vec<Task> {
             }
             Kind::Got => {
                 reached.insert(l.text.as_str());
+                queued.extend(crate::schedule::read_mark(l));
+                for id in expired_in(l) {
+                    expired.entry(id).or_insert(l.time);
+                    if let Some(h) = held.iter_mut().find(|(t, .., closed)| *t == id && closed.is_none()) {
+                        h.3 = Some(l.time);
+                    }
+                }
             }
             Kind::Read => reached.extend(l.text.split_whitespace()),
             Kind::Done => {
@@ -941,6 +973,8 @@ pub fn tasks(lines: &[Line]) -> Vec<Task> {
             let close = closed.get(&l.id).and_then(|all| all.iter().find(|(by, _, _, _, closer)| closer.may(by, to, from)));
             let state = match close {
                 Some((_, ok, summary, at, _)) => if *ok { TaskState::Done(summary.clone(), *at) } else { TaskState::Failed(summary.clone(), *at) },
+                // (its agent's own close, even a late one, comes before this)
+                None if expired.contains_key(l.id.as_str()) => TaskState::Done("expired: nothing was said of it for days".into(), expired[l.id.as_str()]),
                 _ if blocked.contains_key(&l.id) => {
                     let (why, at) = &blocked[&l.id];
                     TaskState::Blocked(why.clone(), *at)
@@ -956,6 +990,8 @@ pub fn tasks(lines: &[Line]) -> Vec<Task> {
     for t in out.iter_mut().filter(|t| t.state == TaskState::Given) {
         if let Some(on) = after_of(&t.text).filter(|on| !done.contains(*on)) {
             t.state = TaskState::Waiting(on.to_string());
+        } else if let Some(why) = queued.get(t.id.as_str()) {
+            t.state = TaskState::Queued(why.to_string());
         }
     }
     out
@@ -974,7 +1010,7 @@ pub fn after_of(text: &str) -> Option<&str> {
 
 /// A closed task's summary that says it was taken back (dropped by its giver, or dismissed), not done.
 fn taken_back_shown(summary: &str) -> bool {
-    summary.starts_with("dropped: ") || summary.starts_with("dismissed: ")
+    summary.starts_with("dropped: ") || summary.starts_with("dismissed: ") || summary.starts_with("expired: ")
 }
 
 /// Whether an order may wait on task `id`: it must be a task, and not one that failed or was taken back
@@ -1042,7 +1078,8 @@ pub fn task_to_close(lines: &[Line], agent: &str, words: &str, now: u64) -> Resu
         if t.agent != agent {
             return Err(format!("task {first} is {}'s, not {agent}'s: nothing was closed ({})", t.agent, listed(&open)));
         }
-        if !t.state.open() {
+        // (an expired one can still be reported on: its agent was slow, not gone)
+        if !t.state.open() && !t.expired() {
             return Err(format!("task {first} is closed already: nothing was closed ({})", listed(&open)));
         }
         return Ok((t.clone(), words.trim_start()[first.len()..].trim().to_string()));
@@ -1095,7 +1132,7 @@ pub fn last_words(lines: &[Line]) -> std::collections::HashMap<String, u64> {
 
 /// `stale`, with the agents' last words already worked out.
 pub fn stale_by(last: &std::collections::HashMap<String, u64>, task: &Task, now: u64) -> bool {
-    task.state.open() && !matches!(task.state, TaskState::Waiting(..)) && now.saturating_sub(task.time) > STALE_SECS && last.get(&task.agent).is_none_or(|t| *t < task.time)
+    task.state.open() && !matches!(task.state, TaskState::Waiting(..) | TaskState::Queued(..)) && now.saturating_sub(task.time) > STALE_SECS && last.get(&task.agent).is_none_or(|t| *t < task.time)
 }
 
 /// The agent's newest open task that isn't stale: what `pingpong status` shows and the health check
@@ -1130,7 +1167,7 @@ pub fn board_tasks(lines: &[Line], now: u64, running: Option<&[String]>) -> (Vec
     let shown = all
         .iter()
         .filter(|t| match &t.state {
-            TaskState::Given | TaskState::Taken | TaskState::Blocked(..) | TaskState::Waiting(..) => true,
+            TaskState::Given | TaskState::Taken | TaskState::Blocked(..) | TaskState::Waiting(..) | TaskState::Queued(..) => true,
             TaskState::Done(_, at) => now.saturating_sub(*at) <= DONE_SHOWN_SECS,
             TaskState::Failed(..) => !all.iter().any(|later| later.agent == t.agent && later.time > t.time && matches!(later.state, TaskState::Done(..))),
         })
@@ -1288,7 +1325,13 @@ pub struct Ready {
 /// newer one for the same branch (that one stands in for it).
 pub fn merge_queue(lines: &[Line]) -> Vec<Ready> {
     let mut out: Vec<Ready> = Vec::new();
-    for l in lines.iter().filter(|l| l.kind == Kind::Queue) {
+    for l in lines {
+        if l.kind != Kind::Queue {
+            for id in expired_in(l) {
+                out.retain(|r| r.id != id);
+            }
+            continue;
+        }
         match read_queue(&l.text) {
             Some(QueueLine::Ready { branch, commit, tests, repo }) => {
                 out.retain(|r| r.branch != branch);
@@ -1553,7 +1596,7 @@ pub fn role_drop(name: &str) -> Result<(), String> {
 /// setting), and its own program (turns: run once per message, as pingpong turns NAME; None: Claude Code).
 pub fn role_launch(role: &Role, name: &str) -> (Option<String>, Option<String>) {
     let asked = (!role.permissions.is_empty()).then(|| role.permissions.clone());
-    let command = if !role.turns.is_empty() { Some(format!("pingpong turns {name} {}", role.turns)) } else { (!role.run.is_empty()).then(|| role.run.clone()) };
+    let command = if !role.turns.is_empty() { Some(crate::adapter::Turns::command(name, &role.turns)) } else { (!role.run.is_empty()).then(|| role.run.clone()) };
     (asked, command)
 }
 
@@ -1673,8 +1716,8 @@ pub fn stuck_reason(task: &Task, last: u64, now: u64, working: bool, quiet: u64)
     let silent = now.saturating_sub(last);
     match &task.state {
         _ if !task.state.open() => None,
-        // (waiting on another task is where it should be)
-        TaskState::Waiting(..) => None,
+        // (waiting on another task, or for a slot, is where it should be)
+        TaskState::Waiting(..) | TaskState::Queued(..) => None,
         _ if (!working || task.state == TaskState::Given) && silent > STALE_SECS => Some("abandoned".to_string()),
         TaskState::Blocked(why, _) => Some(format!("blocked: {why}")),
         TaskState::Given if now.saturating_sub(task.time) >= NEVER_TAKEN_SECS => Some("given, never taken".to_string()),
@@ -1764,6 +1807,7 @@ fn state_shown(all: &[Task], t: &Task) -> String {
         TaskState::Done(s, _) => format!("done: {}", task_gist(s, 60)),
         TaskState::Failed(s, _) => format!("failed: {}", task_gist(s, 60)),
         TaskState::Waiting(on) => format!("waiting on {on}"),
+        TaskState::Queued(why) => format!("queued: {why}"),
         s => s.word().to_string(),
     };
     match parts_open(all, t) {
@@ -1877,10 +1921,19 @@ fn story_of(lines: &[Line], names: &[String], all: &[Task], id: &str) -> Option<
     let mut readies: HashSet<&str> = HashSet::new();
     for (i, l) in lines.iter().enumerate().skip(start + 1) {
         let mine = names[i] == task.agent;
+        if open && task.expired() && expired_in(l).any(|e| e == id) {
+            open = false;
+            events.push(ev(l, "expired", "", "nothing was said of it for days".into()));
+        }
         match l.kind {
             Kind::Got if open && !taken && l.text == id => {
                 taken = true;
                 events.push(ev(l, "taken", &task.agent, "it reached its agent".into()));
+            }
+            Kind::Got if open && mine => {
+                if let Some((_, report)) = crate::report::read(&l.text).filter(|(t, _)| *t == id) {
+                    events.push(ev(l, "report", &task.agent, report));
+                }
             }
             Kind::Read if open && !taken && mine && l.text.split_whitespace().any(|w| w == id) => {
                 taken = true;
@@ -1947,6 +2000,7 @@ fn story_time(t: u64) -> String {
 fn story_state(t: &Task) -> String {
     match &t.state {
         TaskState::Blocked(why, _) => format!("blocked: {why}"),
+        TaskState::Done(..) if t.expired() => "expired".to_string(),
         TaskState::Done(..) => "done".to_string(),
         TaskState::Failed(..) => "failed".to_string(),
         s => s.word().to_string(),
@@ -2096,6 +2150,156 @@ pub fn waiting_for(lines: &[Line], agent: &str) -> usize {
     let since = lines.iter().rposition(|l| l.from == agent && matches!(l.kind, Kind::Say | Kind::Order | Kind::Read | Kind::Ask | Kind::Done | Kind::Blocked | Kind::Model)).map(|i| i + 1).unwrap_or(0);
     let handed: HashSet<&str> = lines.iter().filter(|l| l.kind == Kind::Got && l.to.split(", ").any(|n| n == agent)).map(|l| l.text.as_str()).collect();
     lines[since..].iter().filter(|l| matches!(l.kind, Kind::Order | Kind::Answer | Kind::Done | Kind::Blocked) && handed.contains(l.id.as_str())).count()
+}
+
+// ---- expiry: open tasks and ready branches nobody has touched for days close by themselves ----
+
+/// How a Got line from pingpong begins when it says what expired: the ids of tasks and Ready lines
+/// follow. (A Got line is hidden in every version, and one from before this takes the text for an
+/// order's id it doesn't know. The words about it are lines of their own.)
+const EXPIRED: &str = "expired\n";
+
+/// The ids in one such line, at most: it must fit in one swap (see `sync_limits`).
+const EXPIRED_IDS: usize = 50;
+
+/// Up to this many at once are each said, their giver told; more (a first clean-up) are one line.
+pub const EXPIRED_SAID: usize = 5;
+
+const DAY: u64 = 24 * 3600;
+
+/// The texts of the Got lines that expire these.
+pub fn expired_texts(ids: &[String]) -> Vec<String> {
+    ids.chunks(EXPIRED_IDS).map(|some| format!("{EXPIRED}{}", some.join(" "))).collect()
+}
+
+/// What a line expires (nothing, for most).
+fn expired_in(l: &Line) -> impl Iterator<Item = &str> {
+    let ids = if l.kind == Kind::Got && l.from == "pingpong" && !l.human { l.text.strip_prefix(EXPIRED) } else { None };
+    ids.unwrap_or("").split_whitespace()
+}
+
+/// When anything last happened on each open task. On an agent's newest: anything the agent said counts.
+/// On its older ones only what's about them (its talk is of something else by then): their reaching
+/// it, or a line that names their id. A part's counts for the task it's part of too.
+fn last_on(lines: &[Line], all: &[Task]) -> std::collections::HashMap<String, u64> {
+    let mut named: std::collections::HashMap<&str, u64> = std::collections::HashMap::new();
+    for l in lines.iter().filter(|l| (l.from != "pingpong" || l.kind == Kind::Got) && l.kind != Kind::Clip) {
+        for w in l.text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_')).filter(|w| w.len() > 18 && looks_like_id(w)) {
+            let t = named.entry(w).or_insert(0);
+            *t = (*t).max(l.time);
+        }
+    }
+    let words = last_words(lines);
+    let mut newest: HashSet<&str> = HashSet::new();
+    let mut out: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    // (newest first, so a task's parts, given after it, come before it)
+    for t in all.iter().rev() {
+        if let (TaskState::Done(_, at) | TaskState::Failed(_, at), Some(p)) = (&t.state, &t.parent) {
+            let up = out.entry(p.clone()).or_insert(0);
+            *up = (*up).max(*at);
+        }
+        if !t.state.open() {
+            continue;
+        }
+        let said = if newest.insert(t.agent.as_str()) && t.state != TaskState::Given { words.get(&t.agent).copied() } else { None };
+        let last = [Some(t.time), said, named.get(t.id.as_str()).copied(), out.get(&t.id).copied()].into_iter().flatten().max().unwrap_or(t.time);
+        out.insert(t.id.clone(), last);
+        if let Some(p) = &t.parent {
+            let up = out.entry(p.clone()).or_insert(0);
+            *up = (*up).max(last);
+        }
+    }
+    out
+}
+
+/// Long enough for another machine's window to clear up its own lines, and for that to reach this one.
+pub const OTHERS_WAIT_SECS: u64 = 300;
+
+/// Who is around, for `due_to_expire`.
+pub struct Around<'a> {
+    /// This machine's name: a line's id says which machine it was made on, and that one expires it;
+    /// another does only a day later (that machine may be off for good).
+    pub machine: &'a str,
+    /// This window has been up for OTHERS_WAIT_SECS: until then other machines' lines are left alone.
+    /// (Two windows started together, each with weeks of old tasks, would both clear up all of them.)
+    pub settled: bool,
+    /// The agents at work now.
+    pub working: &'a [String],
+    /// Agents on a machine out of sight, and since when: what they've said since isn't known here.
+    pub away: &'a [(String, u64)],
+}
+
+/// The open tasks with nothing on them for `task_days`, and the ready branches waiting longer than
+/// `queue_days` (0: never), for this machine to expire now.
+pub fn due_to_expire(lines: &[Line], now: u64, task_days: u64, queue_days: u64, around: &Around) -> (Vec<Task>, Vec<Ready>) {
+    let past = |id: &str, last: u64, days: u64| {
+        let ours = id.strip_prefix(around.machine).is_some_and(|rest| rest.starts_with('-'));
+        days > 0 && (ours || around.settled) && now.saturating_sub(last) >= days.saturating_mul(DAY) + if ours { 0 } else { DAY }
+    };
+    let all = if task_days > 0 { tasks(lines) } else { Vec::new() };
+    let last = last_on(lines, &all);
+    let open: HashSet<&str> = all.iter().filter(|t| t.state.open()).map(|t| t.id.as_str()).collect();
+    let due = all.iter().filter(|t| {
+        let waits = matches!(&t.state, TaskState::Waiting(on) if open.contains(on.as_str()));
+        let busy = t.state != TaskState::Given && around.working.contains(&t.agent) && !all.iter().any(|o| o.agent == t.agent && o.state.open() && o.time > t.time);
+        let away = around.away.iter().find(|(a, _)| *a == t.agent).map(|(_, since)| *since).unwrap_or(0);
+        t.state.open() && !waits && !busy && past(&t.id, last.get(&t.id).copied().unwrap_or(t.time).max(away), task_days)
+    });
+    (due.cloned().collect(), merge_queue(lines).into_iter().filter(|r| past(&r.id, r.time, queue_days)).collect())
+}
+
+/// What's said of what has just expired: for a few, whom to tell and about which id, a line each; for
+/// more, the one line about them all.
+pub fn expired_words(tasks: &[Task], queue: &[Ready], task_days: u64, queue_days: u64) -> Result<Vec<(String, String, String)>, String> {
+    let days = |n: u64| if n == 1 { "a day".to_string() } else { format!("{n} days") };
+    let some = |n: usize, one: &str, more: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {more}") };
+    if tasks.len() + queue.len() > EXPIRED_SAID {
+        let mut what = Vec::new();
+        if !tasks.is_empty() {
+            what.push(format!("{} with nothing on {} for {}", some(tasks.len(), "open task", "open tasks"), if tasks.len() == 1 { "it" } else { "them" }, days(task_days)));
+        }
+        if !queue.is_empty() {
+            what.push(format!("{} waiting over {}", some(queue.len(), "ready-to-merge branch", "ready-to-merge branches"), days(queue_days)));
+        }
+        return Err(format!("cleared up: {}. They're closed as expired; Settings > Chat and agents says after how long", what.join(", and ")));
+    }
+    let mut out: Vec<(String, String, String)> = tasks.iter().map(|t| (t.from.clone(), t.id.clone(), format!("task {} for {} (\"{}\") expired: nothing was said of it for {}. Order it again if it still matters", t.id, t.agent, task_gist(&t.text, 60), days(task_days)))).collect();
+    out.extend(queue.iter().map(|r| (r.agent.clone(), r.id.clone(), format!("{} at {} left the merge queue: it waited over {}. pingpong ready puts it back", r.branch, r.commit, days(queue_days)))));
+    Ok(out)
+}
+
+// ---- free tasks: taken by an agent that's gone, for another to have ----
+
+/// The taken tasks whose agent isn't running anywhere (`gone`: each such agent, and since when) for
+/// `wait` seconds: free for another. Once it's abandoned, a task isn't listed for this any more.
+pub fn free_tasks(lines: &[Line], now: u64, gone: &std::collections::HashMap<String, u64>, wait: u64) -> Vec<OpenTask> {
+    if gone.is_empty() {
+        return Vec::new();
+    }
+    let all = tasks(lines);
+    let last = last_on(lines, &all);
+    all.into_iter()
+        .filter(|t| matches!(t.state, TaskState::Taken | TaskState::Blocked(..)) && gone.get(&t.agent).is_some_and(|since| now.saturating_sub(*since) >= wait))
+        .map(|task| OpenTask { machine: String::new(), last: last.get(&task.id).copied().unwrap_or(task.time), stuck: Some(format!("free: {} isn't running (pingpong reassign {} NAME)", task.agent, task.id)), task })
+        .filter(|o| now.saturating_sub(o.last) <= STALE_SECS)
+        .collect()
+}
+
+/// The note to a free task's giver, unless it has been told.
+pub fn free_note(lines: &[Line], task: &Task) -> Option<String> {
+    let how = format!("pingpong reassign {} NAME", task.id);
+    let told = lines.iter().any(|l| l.kind == Kind::Blocked && l.from == "pingpong" && l.text.contains(&how));
+    (!told).then(|| format!("[chat] {} isn't running any more, so its task (\"{}\") is free: {how} gives it to another agent", task.agent, task_gist(&task.text, 60)))
+}
+
+/// The task `pingpong reassign ID` hands on, for `who`: only for whoever gave it, the person or the lead.
+/// `free`: the tasks that are (see `free_tasks`), or whose agent has gone.
+pub fn task_to_reassign(lines: &[Line], who: &str, human: bool, id: &str, gone: &dyn Fn(&str) -> bool) -> Result<Task, String> {
+    let task = task_to_drop(lines, who, id).or_else(|why| if why.contains("only whoever gave") { task_to_dismiss(lines, who, human, id).map_err(|_| format!("task {id} is for whoever gave it, the person or the lead to reassign")) } else { Err(why) })?;
+    if !gone(&task.agent) {
+        return Err(format!("{} still has task {id} (it's running, or its machine is out of sight): pingpong drop {id} takes it back first", task.agent));
+    }
+    Ok(task)
 }
 
 // ---- the health check: an agent sitting on a task without a word ----
@@ -2509,8 +2713,7 @@ pub fn root_words(words: &[String]) -> Result<(), String> {
         return Err("a root command's words can't be empty or hold line breaks, tabs or other control characters".into());
     }
     // (invisible and right-to-left marks would make the command read as something else where it is asked)
-    let hidden = |c: char| matches!(c, '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}');
-    if words.iter().any(|w| w.chars().any(hidden)) {
+    if words.iter().any(|w| w.chars().any(hidden_mark)) {
         return Err("a root command's words can't hold invisible or right-to-left marks".into());
     }
     // (a long one hides its end off the side of the question)
@@ -2521,6 +2724,19 @@ pub fn root_words(words: &[String]) -> Result<(), String> {
 }
 
 const ROOT_MOST: usize = 300;
+
+/// An invisible or right-to-left mark: it can make a command read as something else.
+pub fn hidden_mark(c: char) -> bool {
+    matches!(c, '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+}
+
+/// An ask for a destructive step (approve.rs) is `to` this; its choices are a root ask's two.
+pub const STEP_TO: &str = "step";
+
+/// Whether this line is an agent's step waiting for the person's yes.
+pub fn is_step_ask(l: &Line) -> bool {
+    l.kind == Kind::Ask && l.to == STEP_TO
+}
 
 /// A root command as people read it: each word that isn't plain in single quotes.
 pub fn root_shown(words: &[String]) -> String {
@@ -2680,13 +2896,14 @@ pub fn root_run(_words: &[String]) -> Result<(i32, String, bool), String> {
     Err("pingpong root works on Linux only".into())
 }
 
-/// The asks waiting for an answer: each agent's newest unanswered one (an older unanswered one isn't
+/// The asks waiting for an answer: each agent's newest unanswered one and its steps (an older unanswered one isn't
 /// shown any more; see `ask_state`), oldest first.
 pub fn open_asks(lines: &[Line]) -> Vec<&Line> {
     let answered: HashSet<String> = lines.iter().filter(|l| l.kind == Kind::Answer).filter_map(|l| read_answer(&l.text)).map(|(id, _)| id).collect();
     let mut newest: Vec<&Line> = Vec::new();
     for l in lines.iter().filter(|l| l.kind == Kind::Ask) {
-        newest.retain(|n| n.from != l.from);
+        // (steps wait each on their own: an agent can have several at once, beside a question)
+        newest.retain(|n| n.from != l.from || is_step_ask(n) || is_step_ask(l));
         newest.push(l);
     }
     newest.into_iter().filter(|l| !answered.contains(&l.id)).collect()
@@ -3019,6 +3236,13 @@ pub fn typed(text: &str) -> Result<(Kind, String, String), String> {
         let to = name(rest);
         return if to.contains(' ') { Err("/lead @name (or /lead alone, for nobody)".into()) } else { Ok((Kind::Lead, to, String::new())) };
     }
+    if let Some(rest) = text.strip_prefix("/model") {
+        let mut words = rest.split_whitespace();
+        return match (words.next().map(name), words.next(), words.next()) {
+            (Some(to), Some(model), None) if good_name(&to) && good_model(model) => Ok((Kind::Model, to, model.into())),
+            _ => Err("/model @name MODEL (one agent, and the model's name as its program knows it)".into()),
+        };
+    }
     if let Some(rest) = text.strip_prefix("/rename").or_else(|| text.strip_prefix("/name")) {
         let mut words = rest.split_whitespace();
         return match (words.next().map(name), words.next().map(name), words.next()) {
@@ -3054,14 +3278,14 @@ pub fn box_hint(typed: &str, untagged: Option<&str>, any_agent: bool) -> String 
     if let Some(name) = from_view(t) {
         return format!("Enter shows only what {name} wrote (nothing is sent)");
     }
-    for (word, what) in [("/stop", "interrupts what {} is doing"), ("/kill", "asks you first, then ends {}'s session"), ("/lead", "makes {} the lead")] {
+    for (word, what) in [("/stop", "interrupts what {} is doing"), ("/kill", "asks you first, then ends {}'s session"), ("/lead", "makes {} the lead"), ("/model", "switches {} to that model")] {
         if let Some(rest) = t.strip_prefix(word) {
             let name = first(rest);
             return if name.is_empty() { format!("{word} @name: {}", what.replace("{}", "that agent")) } else { format!("Enter {}", what.replace("{}", &name)) };
         }
     }
     if t.starts_with('/') {
-        return "/stop @name interrupts  ·  /kill @name ends a session (asks first)  ·  /lead @name  ·  /rename @old new  ·  /from @name shows their lines".into();
+        return "/stop @name interrupts  ·  /kill @name ends a session (asks first)  ·  /lead @name  ·  /model @name MODEL  ·  /rename @old new  ·  /from @name shows their lines".into();
     }
     let named: Vec<String> = mentions(t).into_iter().filter(|n| n != "you").collect();
     if !named.is_empty() {
@@ -3083,14 +3307,14 @@ pub fn from_view(text: &str) -> Option<String> {
 /// Every name an agent has gone by: its own, then the older ones it was renamed from (the chat's
 /// Rename lines: `to` the old name, the text the new one), as far back as they go.
 /// Every rename in the conversation, oldest first: (old name, new name).
-fn renames(lines: &[Line]) -> Vec<(u64, String, String)> {
+pub(crate) fn renames(lines: &[Line]) -> Vec<(u64, String, String)> {
     lines.iter().filter(|l| l.kind == Kind::Rename && good_name(&l.text.to_lowercase())).map(|l| (l.time, l.to.to_lowercase(), l.text.to_lowercase())).collect()
 }
 
 /// A name as written at `since`, followed through the renames made after then ("laptop-1" ->
 /// "scout"); a name not renamed since, or not an agent's ("you@desk"), as it is. (A name can be used
 /// again once renamed: laptop-1 became claudejr on 29 Nov, and a new laptop-1 became scout on 30 Nov.)
-fn now_named(renames: &[(u64, String, String)], name: &str, since: u64) -> String {
+pub(crate) fn now_named(renames: &[(u64, String, String)], name: &str, since: u64) -> String {
     let mut name = name.to_string();
     for (at, old, new) in renames {
         if *at >= since && name.eq_ignore_ascii_case(old) {
@@ -3268,6 +3492,18 @@ pub fn late_words(line: &Line, now: u64) -> (String, String) {
 
 pub struct Chat {
     pub lines: Vec<Line>,
+    /// Each line's number in this log, rising: kept in the file as a "#N" before the line (a pingpong
+    /// that knows no numbers passes over it).
+    seqs: Vec<u64>,
+    /// The number the next line gets.
+    next: u64,
+    /// The highest number that may have been given, kept in chat.seq a little ahead of the last: a log
+    /// whose end was cut off never gives a number twice.
+    kept: u64,
+    /// This log's own id, which its numbers belong to: a new one when chat.seq is gone.
+    log: String,
+    /// How far other machines' logs have been taken in: log id -> number. Kept in chat.seq.
+    had: std::collections::BTreeMap<String, u64>,
     seen: HashSet<String>,
     path: Option<PathBuf>,
     count: u64,
@@ -3276,37 +3512,160 @@ pub struct Chat {
 impl Chat {
     /// The conversation so far, from its file (None: kept in memory only).
     pub fn load(path: Option<PathBuf>) -> Chat {
-        let mut chat = Chat { lines: Vec::new(), seen: HashSet::new(), path: None, count: 0 };
-        if let Some(text) = path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) {
-            for l in text.lines().filter_map(Line::read) {
-                chat.add(l);
+        let mut chat = Chat { lines: Vec::new(), seqs: Vec::new(), next: 1, kept: 0, log: String::new(), had: Default::default(), seen: HashSet::new(), path: None, count: 0 };
+        let text = path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+        let state = path.as_ref().and_then(|p| std::fs::read_to_string(p.with_extension("seq")).ok()).unwrap_or_default();
+        let mut state = state.lines().filter_map(|l| l.split_once(' ')).filter_map(|(log, n)| Some((log.to_string(), n.trim().parse::<u64>().ok()?)));
+        (chat.log, chat.kept) = state.next().unwrap_or_else(|| (crate::control::token().chars().take(16).collect(), 0));
+        chat.had = state.collect();
+        let marker = |l: &str| l.strip_prefix('#').and_then(|n| n.trim().parse::<u64>().ok());
+        // (lines before the first marker, from before there were numbers, are counted back from it)
+        let first = text.lines().find_map(marker);
+        let unmarked = text.lines().take_while(|l| marker(l).is_none()).filter(|l| Line::read(l).is_some()).count() as u64;
+        chat.next = first.map_or(1, |n| n.saturating_sub(unmarked).max(1));
+        for l in text.lines() {
+            if let Some(n) = marker(l) {
+                // (a number again: a second window wrote here too. What follows is new to the others)
+                chat.next = if n < chat.next { chat.next.max(chat.kept + 1) } else { n };
+            } else if let Some(line) = Line::read(l) {
+                chat.take(line);
             }
         }
         chat.path = path;
+        if let Some(dir) = chat.path.as_ref().and_then(|p| p.parent()) {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if first.is_none() && !chat.lines.is_empty() {
+            chat.append(&format!("#{}\n", chat.next));
+        }
+        chat.kept = chat.kept.max(chat.next - 1);
+        chat.next = chat.kept + 1;
+        // (a log's id holds from the first time it's read)
+        chat.save_seq();
         chat
+    }
+
+    fn append(&self, text: &str) {
+        let Some(p) = &self.path else { return };
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+            let _ = f.write_all(text.as_bytes());
+        }
+    }
+
+    /// chat.seq: this log's id and highest number, then each other log's id and how far it's had.
+    fn save_seq(&self) {
+        let Some(p) = &self.path else { return };
+        let rows: String = std::iter::once((&self.log, &self.kept)).chain(&self.had).map(|(log, n)| format!("{log} {n}\n")).collect();
+        let part = p.with_extension("seq.part");
+        let _ = std::fs::write(&part, rows).and_then(|_| std::fs::rename(&part, p.with_extension("seq")));
+    }
+
+    fn take(&mut self, line: Line) -> bool {
+        if !self.seen.insert(line.id.clone()) {
+            return false;
+        }
+        self.lines.push(line.redacted());
+        self.seqs.push(self.next);
+        self.next += 1;
+        true
+    }
+
+    /// The index of the first line numbered past `seq`.
+    pub fn after(&self, seq: u64) -> usize {
+        self.seqs.partition_point(|s| *s <= seq)
+    }
+
+    /// How far the log called `log` has been taken in.
+    pub fn had(&self, log: &str) -> u64 {
+        self.had.get(log).copied().unwrap_or(0)
+    }
+
+    /// The lines of `log` numbered past `from`, up to `to`, are in here now. With a gap before them
+    /// (`from` is past what was had) nothing is noted, so the other side is told the old number, and
+    /// sends from there.
+    pub fn took(&mut self, log: &str, from: u64, to: u64) {
+        let had = self.had(log);
+        if from <= had && to > had {
+            self.had.insert(log.to_string(), to);
+            self.save_seq();
+        }
+    }
+
+    /// Two logs meeting for the first time (`theirs`: the other's lines, as `answer` lists them), so that
+    /// neither sends the other what it has: which of this log's lines aren't to be sent there, how many
+    /// of those it doesn't have, and how far its log is had here already. It isn't sent old talk: what is
+    /// said or done, over FIRST_SECS old and not among the last FIRST_LINES. What still holds however old
+    /// it is (the board, the lead, names, jobs, claims, the queue) is.
+    pub fn meet(&self, theirs: &str, machine: &str, now: u64) -> (HashSet<String>, usize, u64) {
+        let theirs: Vec<(u64, &str)> = theirs.lines().filter_map(|l| l.split_once(' ')).filter_map(|(n, id)| Some((n.parse().ok()?, id))).collect();
+        let own = format!("{machine}-");
+        let lacking = theirs.iter().find(|(_, id)| !self.seen.contains(*id) && !id.starts_with(&own));
+        let had = lacking.map_or(theirs.last().map_or(0, |(n, _)| *n), |(n, _)| n - 1);
+        let mut skip: HashSet<String> = theirs.iter().map(|(_, id)| id.to_string()).collect();
+        let jobs: HashSet<&str> = self.lines.iter().filter(|l| matches!(l.kind, Kind::Every | Kind::Remind)).map(|l| l.id.as_str()).collect();
+        let mut left = 0;
+        for l in &self.lines[..self.lines.len().saturating_sub(FIRST_LINES)] {
+            let talk = matches!(l.kind, Kind::Say | Kind::Order | Kind::Stop | Kind::Kill | Kind::Got | Kind::Read | Kind::Ask | Kind::Answer | Kind::File | Kind::Done | Kind::Blocked | Kind::Clip | Kind::Open);
+            // (the Got line that ends a job stays with it, or the job would run again)
+            if talk && l.time + FIRST_SECS < now && !(l.kind == Kind::Got && jobs.contains(l.text.as_str())) && skip.insert(l.id.clone()) {
+                left += 1;
+            }
+        }
+        (skip, left, had)
+    }
+
+    /// What goes with this log's lines up to index `end`, sent to the other machine: `has` is how far
+    /// that one has this log, `far` its own log (None: not known yet) and how far that is had here.
+    pub fn swap(&self, has: u64, end: usize, far: Option<(&str, u64)>) -> Swap {
+        let to = end.checked_sub(1).map_or(0, |i| self.seqs[i]).max(has);
+        let (of, had) = far.unwrap_or(("-", 0));
+        Swap { log: self.log.clone(), from: has, to, of: of.to_string(), had }
+    }
+
+    /// The answer to a swap from `machine`, whose lines are in here already: they're noted as had, and
+    /// it gets the ones it hasn't (but its own); the first time, a list of this log's lines instead, a
+    /// number and an id each (see `meet`). None: it has this very log (its settings folder was
+    /// copied from here), so numbers would tell nothing.
+    pub fn answer(&mut self, asked: &Swap, machine: &str) -> Option<(Swap, String)> {
+        if asked.log == self.log {
+            return None;
+        }
+        self.took(&asked.log, asked.from, asked.to);
+        let far = Some((asked.log.as_str(), self.had(&asked.log)));
+        // (it doesn't know yet whose log this is: now it does, and says next time how far it has it)
+        if asked.of == "-" {
+            let first = self.had(&asked.log) == 0;
+            let list = if first { self.seqs.iter().zip(&self.lines).map(|(n, l)| format!("{n} {}\n", l.id)).collect() } else { String::new() };
+            return Some((self.swap(0, 0, far), list));
+        }
+        // (the log it knew is gone: all of this one)
+        let has = if asked.of == self.log { asked.had } else { 0 };
+        let theirs = format!("{machine}-");
+        let lines: Vec<Line> = self.lines[self.after(has)..].iter().filter(|l| !l.id.starts_with(&theirs)).cloned().collect();
+        Some((self.swap(has, self.lines.len(), far), pack(&lines)))
     }
 
     /// A new message from here.
     pub fn line(&mut self, machine: &str, from: &str, human: bool, kind: Kind, to: &str, text: &str) -> Line {
         self.count += 1;
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        Line { id: format!("{machine}-{nanos:x}-{}", self.count), time: now(), from: from.to_string(), human, kind, to: to.to_string(), text: text.to_string() }
+        Line { id: format!("{machine}-{nanos:x}-{}", self.count), time: now(), from: from.to_string(), human, kind, to: to.to_string(), text: text.to_string() }.redacted()
     }
 
-    /// Takes a message in. False: it was here already.
+    /// Takes a message in, without the secrets in it. False: it was here already.
     pub fn add(&mut self, line: Line) -> bool {
-        if !self.seen.insert(line.id.clone()) {
+        let seq = self.next;
+        if !self.take(line) {
             return false;
         }
-        if let Some(p) = &self.path {
-            if let Some(dir) = p.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
-                let _ = writeln!(f, "{}", line.write());
-            }
+        if seq > self.kept {
+            self.kept = seq + 255;
+            self.save_seq();
         }
-        self.lines.push(line);
+        let line = &self.lines[self.lines.len() - 1];
+        // (a clip or a link too: it's whole only for as long as the window is open)
+        let kept = Line { text: crate::redact::redact(&line.text), ..line.clone() }.write();
+        self.append(&format!("#{seq}\n{kept}\n"));
         true
     }
 
@@ -3363,6 +3722,32 @@ impl Chat {
     }
 }
 
+/// The numbers that go with the lines of a chat swap, either way, as its last word (a pingpong that
+/// knows no numbers passes over it, and swaps by index): the lines are all there are of the sender's
+/// log `log` past `from`, up to `to`; and of the other side's log `of`, the sender has all up to `had`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Swap {
+    pub log: String,
+    pub from: u64,
+    pub to: u64,
+    pub of: String,
+    pub had: u64,
+}
+
+impl Swap {
+    pub fn write(&self) -> String {
+        format!("seq:{}:{}:{}:{}:{}", self.log, self.from, self.to, self.of, self.had)
+    }
+
+    /// The numbers among the words of a swap's first line, if they're there.
+    pub fn find(words: &str) -> Option<Swap> {
+        let f: Vec<&str> = words.split_whitespace().find_map(|w| w.strip_prefix("seq:"))?.split(':').collect();
+        let [log, from, to, of, had] = f[..] else { return None };
+        let id = |s: &str| (!s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')).then(|| s.to_string());
+        Some(Swap { log: id(log)?, from: from.parse().ok()?, to: to.parse().ok()?, of: id(of)?, had: had.parse().ok()? })
+    }
+}
+
 /// The answer to a chat swap, out of what the command printed: its hex, decoded. Around it there can
 /// be lines of the shell's own; and from Windows, where stderr comes mixed in with the output, a
 /// PowerShell CLIXML record ("#< CLIXML", then "<Objs ...>...</Objs>") can land anywhere, even in
@@ -3384,10 +3769,15 @@ pub fn sync_answer(text: &str) -> Option<String> {
 
 /// What one chat swap can carry: (most bytes of lines at once, most bytes of a single line). To a
 /// Windows machine the lines go as hex inside `powershell -EncodedCommand` (UTF-16, then base64),
-/// and Windows caps a command line at 32767 characters: about 5900 bytes of lines in all.
+/// and Windows caps a command line at 32767 characters: about 5900 bytes of lines in all. Elsewhere the
+/// shell gets the command as one word, of 128 KB at most on Linux.
 pub fn sync_limits(windows: bool) -> (usize, usize) {
-    if windows { (2800, 5000) } else { (3000, usize::MAX) }
+    if windows { (2800, 5000) } else { (40_000, usize::MAX) }
 }
+
+/// Talk older than this isn't sent to a machine met for the first time, but for the last FIRST_LINES lines.
+const FIRST_SECS: u64 = 2 * 24 * 3600;
+const FIRST_LINES: usize = 500;
 
 /// Whether a line goes in the swap being put together.
 #[derive(Debug, PartialEq)]
@@ -3494,29 +3884,21 @@ pub fn agents() -> Vec<String> {
     names
 }
 
-/// The agents running on this machine, which of them are in the middle of something (Claude Code
-/// shows "esc to interrupt" while it works), which wait at a dialog (see `at_dialog`), and which
-/// aren't Claude Code at all (a chatbot script, a `cat`): those can't be told working from idle.
-pub fn agents_and_busy() -> (Vec<String>, Vec<String>, Vec<String>, Vec<String>) {
+/// The agents running on this machine, which of them are in the middle of something, which wait at a
+/// dialog, and the kind of each (as far as its kind can tell: see adapter::State).
+pub fn agents_and_busy() -> (Vec<String>, Vec<String>, Vec<String>, Vec<(String, &'static dyn Adapter)>) {
     let names = agents();
-    let (mut busy, mut dialog, mut plain) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut busy, mut dialog, mut kinds) = (Vec::new(), Vec::new(), Vec::new());
     for name in &names {
-        if !is_claude_code(pane_command(name).as_deref()) {
-            // (another program: one whose screen is still moving counts as working)
-            if pane(name).is_ok_and(|screen| !quiet(name, &screen)) {
-                busy.push(name.clone());
-            }
-            plain.push(name.clone());
-            continue;
+        let adapter = crate::adapter::of(name);
+        match adapter.state(name) {
+            State::Working => busy.push(name.clone()),
+            State::Dialog => dialog.push(name.clone()),
+            State::Idle => {}
         }
-        let Ok(screen) = pane(name) else { continue };
-        if screen.contains("esc to interrupt") {
-            busy.push(name.clone());
-        } else if at_dialog(&screen) {
-            dialog.push(name.clone());
-        }
+        kinds.push((name.clone(), adapter));
     }
-    (names, busy, dialog, plain)
+    (names, busy, dialog, kinds)
 }
 
 /// Types a message into the agent's prompt and presses Enter.
@@ -3801,6 +4183,11 @@ pub fn store_bytes(dir: &std::path::Path, original: &str, bytes: &[u8]) -> Resul
     Ok((stored, bytes.len() as u64))
 }
 
+/// `store_bytes`, for a text of the chat's (a long say, a post, a report): without the secrets in it.
+pub fn store_text(dir: &std::path::Path, original: &str, text: &str) -> Result<(String, u64), String> {
+    store_bytes(dir, original, crate::redact::redact(text).as_bytes())
+}
+
 /// Takes a file that came from the other machine into the shared files. Err: a name that isn't one of ours.
 pub fn receive_file(dir: &std::path::Path, stored: &str, bytes: &[u8]) -> Result<(), String> {
     if !good_stored_name(stored) {
@@ -3883,7 +4270,7 @@ pub fn notes(dir: &std::path::Path, name: &str) -> Vec<String> {
 fn notes_write(dir: &std::path::Path, name: &str, lines: &[String]) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
-    std::fs::write(notes_file(dir, name), text).map_err(|e| e.to_string())
+    std::fs::write(notes_file(dir, name), crate::redact::redact(&text)).map_err(|e| e.to_string())
 }
 
 /// `pingpong note`: what's after it, as `who` asked. TEXT adds a line (with the date); --drop N
@@ -3936,8 +4323,9 @@ pub fn notes_shown(dir: &std::path::Path, who: &str, handed: bool) -> String {
 }
 
 /// What a Claude Code agent is started with (its --settings): its notebook comes back to it, by a
-/// hook, after a compaction and when its session is resumed. (Hooks add to the user's own; nothing is replaced.)
-pub const NOTES_HOOK: &str = r#"{"hooks":{"PostToolUse":[{"hooks":[{"type":"command","command":"pingpong inbox --step"}]}],"PostToolUseFailure":[{"hooks":[{"type":"command","command":"pingpong inbox --step PostToolUseFailure"}]}],"SessionStart":[{"matcher":"compact","hooks":[{"type":"command","command":"pingpong notes --handed"}]},{"matcher":"resume","hooks":[{"type":"command","command":"pingpong notes --handed"}]}]}}"#;
+/// hook, after a compaction and when its session is resumed; and a shell command on the user's list
+/// waits for their yes (approve.rs; the hook's own time is a minute over the wait). (Hooks add to the user's own; nothing is replaced.)
+pub const NOTES_HOOK: &str = r#"{"hooks":{"PreToolUse":[{"matcher":"Bash|Monitor|Edit|Write|MultiEdit|NotebookEdit","hooks":[{"type":"command","command":"pingpong approve --check","timeout":660}]}],"PostToolUse":[{"hooks":[{"type":"command","command":"pingpong inbox --step"},{"type":"command","command":"pingpong audit --record"}]}],"PostToolUseFailure":[{"hooks":[{"type":"command","command":"pingpong inbox --step PostToolUseFailure"},{"type":"command","command":"pingpong audit --record"}]}],"SessionStart":[{"matcher":"compact","hooks":[{"type":"command","command":"pingpong notes --handed"}]},{"matcher":"resume","hooks":[{"type":"command","command":"pingpong notes --handed"}]}]}}"#;
 
 pub fn inbox_dir() -> PathBuf {
     crate::config::path().with_file_name("inbox")
@@ -3949,12 +4337,102 @@ fn inbox_file(dir: &std::path::Path, name: &str) -> PathBuf {
 
 /// One lock for every inbox in this program: the window both fills them and empties them.
 static INBOX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// That lock, and one between programs: `pingpong build` writes to an inbox from a process of its own.
+fn hold_inbox(dir: &std::path::Path) -> (Option<std::sync::MutexGuard<'static, ()>>, Option<std::fs::File>) {
+    (INBOX.lock().ok(), hold(&had_dir(dir)))
+}
+
+/// Waits for, and holds, a folder's lock file (None: it can't be had, and the work goes on without).
+fn hold(dir: &std::path::Path) -> Option<std::fs::File> {
+    std::fs::create_dir_all(dir).ok()?;
+    let lock = std::fs::File::create(dir.join(".lock")).ok()?;
+    lock.lock().ok()?;
+    Some(lock)
+}
+
+// ---- once: the ids of what an agent was handed already, a file an agent, an id a line ----
+
+/// With the inboxes (no agent's name starts with a dot): what was ever put in each. (Not left to the
+/// chat's log, which can be trimmed.)
+fn had_dir(inbox: &std::path::Path) -> PathBuf {
+    inbox.join(".had")
+}
+
+/// The messages a --turns agent was run for (written where it runs, by `pingpong turns`).
+fn ran_dir() -> PathBuf {
+    crate::config::path().with_file_name("turns-ran")
+}
+
+/// So many ids are kept, at most twice as many while the file grows. (An order is handed over for
+/// 12 hours after it's given, late or not: many times fewer.)
+const HAD_KEPT: usize = 2000;
+
+/// (an id from another machine is one word on one line, whatever it holds)
+fn one_word(id: &str) -> String {
+    id.split_whitespace().collect::<Vec<_>>().join("_")
+}
+
+fn is_noted(file: &std::path::Path, id: &str) -> bool {
+    let id = one_word(id);
+    std::fs::read_to_string(file).unwrap_or_default().lines().any(|l| l == id)
+}
+
+fn note_id(file: &std::path::Path, id: &str) -> std::io::Result<()> {
+    let text = std::fs::read_to_string(file).unwrap_or_default();
+    let ids: Vec<&str> = text.lines().collect();
+    if ids.len() >= HAD_KEPT * 2 {
+        let aside = file.with_extension("new");
+        std::fs::write(&aside, ids[ids.len() - HAD_KEPT..].iter().map(|l| format!("{l}\n")).collect::<String>())?;
+        std::fs::rename(aside, file)?;
+    }
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    writeln!(std::fs::OpenOptions::new().create(true).append(true).open(file)?, "{}", one_word(id))
+}
+
+/// Whether the agent was handed this message before (it may have read it long ago).
+pub fn inbox_had(dir: &std::path::Path, name: &str, id: &str) -> bool {
+    is_noted(&had_dir(dir).join(name), id)
+}
+
+/// Whether a --turns agent hasn't been run for this message yet; it counts as run from now on.
+pub fn first_run(name: &str, id: &str) -> bool {
+    first_time(&ran_dir(), name, id)
+}
+
+fn first_time(dir: &std::path::Path, name: &str, id: &str) -> bool {
+    let _held = hold(dir);
+    let file = dir.join(name);
+    if is_noted(&file, id) {
+        return false;
+    }
+    let _ = note_id(&file, id);
+    true
+}
+
+/// How a message is typed for `pingpong turns`: with its id at the end (an older `pingpong turns`,
+/// still running from before an update, only passes it on), and read back.
+pub fn with_id(text: &str, id: &str) -> String {
+    if looks_like_id(id) { format!("{text} [id: {id}]") } else { text.to_string() }
+}
+
+pub fn split_id(typed: &str) -> (&str, Option<&str>) {
+    typed
+        .trim_end()
+        .strip_suffix(']')
+        .and_then(|t| t.rsplit_once(" [id: "))
+        .filter(|(_, id)| looks_like_id(id))
+        .map_or((typed, None), |(text, id)| (text, Some(id)))
+}
+
 /// Each agent's last "N new" note: how many messages were waiting, when it was typed, and how many
 /// times (it's told once per batch, and again only while it sits idle without reading them).
 static NUDGED: std::sync::Mutex<Option<std::collections::HashMap<String, Nudge>>> = std::sync::Mutex::new(None);
 
 #[derive(Clone, Copy, Debug)]
-struct Nudge {
+pub(crate) struct Nudge {
     count: usize,
     at: std::time::Instant,
     tries: u32,
@@ -4037,12 +4515,19 @@ pub fn done_delivered(line: &Line) -> String {
     }
 }
 
-/// Puts a message in the agent's inbox (in `dir`), after what's there.
+/// Puts a message in the agent's inbox (in `dir`), after what's there: once. One it was handed
+/// before (replayed by another machine, or after a restart) isn't put there again.
 pub fn inbox_add(dir: &std::path::Path, name: &str, line: &Line) -> std::io::Result<()> {
-    let _held = INBOX.lock();
+    let _held = hold_inbox(dir);
+    if inbox_had(dir, name, &line.id) || inbox_unread(dir, name).iter().any(|l| l.id == line.id) {
+        return Ok(());
+    }
     std::fs::create_dir_all(dir)?;
     let mut f = std::fs::OpenOptions::new().create(true).append(true).open(inbox_file(dir, name))?;
-    writeln!(f, "{}", line.write())
+    writeln!(f, "{}", line.clone().redacted().write())?;
+    // (it's there: a note that can't be written only means it isn't known again)
+    let _ = note_id(&had_dir(dir).join(name), &line.id);
+    Ok(())
 }
 
 /// The messages waiting in the agent's inbox, oldest first.
@@ -4066,7 +4551,7 @@ fn inbox_write(dir: &std::path::Path, name: &str, lines: &[Line]) -> std::io::Re
 
 /// Empties the agent's inbox and returns what was in it: they're read now.
 pub fn inbox_take(dir: &std::path::Path, name: &str) -> std::io::Result<Vec<Line>> {
-    let _held = INBOX.lock();
+    let _held = hold_inbox(dir);
     let lines = inbox_unread(dir, name);
     inbox_write(dir, name, &[])?;
     if let Ok(mut n) = NUDGED.lock() {
@@ -4080,7 +4565,7 @@ pub fn inbox_take(dir: &std::path::Path, name: &str) -> std::io::Result<Vec<Line
 /// step (`pingpong inbox --step`, run by its hook after each tool call).
 pub fn waits_for_idle(l: &Line) -> bool {
     // (an agent's line that isn't a task, a report or an aside, is held as a plain Say: see `held_kind`)
-    (l.from == "pingpong" && !l.text.starts_with("[board]")) || matches!(l.kind, Kind::Done | Kind::Queue) || (l.kind == Kind::Say && !l.human && l.from != "pingpong") || says_no_reply(&l.text)
+    (l.from == "pingpong" && !l.text.starts_with("[board]") && !l.text.starts_with("[files]") && !l.text.starts_with("[step]")) || matches!(l.kind, Kind::Done | Kind::Queue) || (l.kind == Kind::Say && !l.human && l.from != "pingpong") || says_no_reply(&l.text)
 }
 
 /// How an agent's line is kept in an inbox: an order that isn't a task (see `tasks`: a report to the
@@ -4092,7 +4577,7 @@ pub fn held_kind(lines: &[Line], line: &Line) -> Kind {
 
 /// Takes out of the agent's inbox what should reach it mid-job, leaving the rest for when it's idle.
 pub fn inbox_take_step(dir: &std::path::Path, name: &str) -> std::io::Result<Vec<Line>> {
-    let _held = INBOX.lock();
+    let _held = hold_inbox(dir);
     let (later, now): (Vec<Line>, Vec<Line>) = inbox_unread(dir, name).into_iter().partition(waits_for_idle);
     if !now.is_empty() {
         inbox_write(dir, name, &later)?;
@@ -4216,7 +4701,7 @@ pub fn quiet(name: &str, screen: &str) -> bool {
 }
 
 /// Forgets what the agent's screen showed: it's not quiet until it has been still again.
-fn forget_screen(name: &str) {
+pub(crate) fn forget_screen(name: &str) {
     if let Some(all) = SCREENS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         all.remove(name);
     }
@@ -4299,9 +4784,11 @@ pub fn prompt_input(styled: &str) -> Option<String> {
         let t = lines[i].1.trim_start().trim_start_matches('│').trim_start();
         (t.starts_with('❯') || t.starts_with('>')) && rule(&lines[i - 1].1) && lines.get(i + 1).is_some_and(|n| rule(&n.1))
     })?;
-    // the line's characters, those in a dim stretch (SGR 2, until 0 or 22) left out
+    // the line's characters, those in a dim stretch (SGR 2, until 0 or 22) left out; the cursor stands on a
+    // suggestion's first letter (inverse, SGR 7), which goes with the dim ones after it
     let raw = lines[at].0;
     let (mut typed, mut dim, mut seen_prompt) = (String::new(), false, false);
+    let (mut inverse, mut under_cursor) = (false, false);
     let mut chars = raw.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\x1b' && chars.peek() == Some(&'[') {
@@ -4318,8 +4805,16 @@ pub fn prompt_input(styled: &str) -> Option<String> {
             if last == 'm' {
                 for p in params.split(';') {
                     match p {
-                        "" | "0" | "22" => dim = false,
-                        "2" => dim = true,
+                        "" | "0" => (dim, inverse) = (false, false),
+                        "22" => dim = false,
+                        "7" => inverse = true,
+                        "27" => inverse = false,
+                        "2" => {
+                            dim = true;
+                            if std::mem::take(&mut under_cursor) {
+                                typed.pop();
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -4332,6 +4827,7 @@ pub fn prompt_input(styled: &str) -> Option<String> {
         }
         if !dim {
             typed.push(c);
+            under_cursor = inverse;
         }
     }
     Some(typed.trim_matches(|c: char| c.is_whitespace() || c == '│').to_string())
@@ -4384,15 +4880,15 @@ pub enum Pumped {
 static PUMPING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Takes one message out of the agent's inbox (by its id), before it's typed.
-fn inbox_take_one(dir: &std::path::Path, name: &str, id: &str) -> std::io::Result<()> {
-    let _held = INBOX.lock();
+pub(crate) fn inbox_take_one(dir: &std::path::Path, name: &str, id: &str) -> std::io::Result<()> {
+    let _held = hold_inbox(dir);
     let rest: Vec<Line> = inbox_unread(dir, name).into_iter().filter(|l| l.id != id).collect();
     inbox_write(dir, name, &rest)
 }
 
 /// Puts a message back at the front of the agent's inbox (typing it didn't work).
-fn inbox_put_back(dir: &std::path::Path, name: &str, line: &Line) {
-    let _held = INBOX.lock();
+pub(crate) fn inbox_put_back(dir: &std::path::Path, name: &str, line: &Line) {
+    let _held = hold_inbox(dir);
     let mut all = vec![line.clone()];
     all.extend(inbox_unread(dir, name).into_iter().filter(|l| l.id != line.id));
     let _ = inbox_write(dir, name, &all);
@@ -4402,7 +4898,7 @@ fn nudged(name: &str) -> Option<Nudge> {
     NUDGED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).get(name).copied()
 }
 
-fn set_nudged(name: &str, nudge: Option<Nudge>) {
+pub(crate) fn set_nudged(name: &str, nudge: Option<Nudge>) {
     let mut nudged = NUDGED.lock().unwrap_or_else(|e| e.into_inner());
     let told = nudged.get_or_insert_with(Default::default);
     match nudge {
@@ -4414,33 +4910,18 @@ fn set_nudged(name: &str, nudge: Option<Nudge>) {
 pub fn pump(dir: &std::path::Path, name: &str) -> Pumped {
     let _one = PUMPING.lock();
     let unread = {
-        let _held = INBOX.lock();
+        let _held = hold_inbox(dir);
         inbox_unread(dir, name)
     };
     if unread.is_empty() {
         set_nudged(name, None);
         return Pumped::Nothing;
     }
-    // not Claude Code (another agent program, a script reading lines): there's no prompt to
-    // recognise, so the honest guess is that it waits for input once its screen has stopped
-    // changing; then the oldest message is typed in full, and the next when it's still again
-    if !is_claude_code(pane_command(name).as_deref()) {
-        set_nudged(name, None);
-        if !pane(name).is_ok_and(|screen| quiet(name, &screen)) {
-            return Pumped::Waiting;
-        }
-        // (out of the inbox first, so `pingpong inbox` meanwhile can't show it too; back if typing fails)
-        if inbox_take_one(dir, name, &unread[0].id).is_err() {
-            return Pumped::Waiting;
-        }
-        if deliver(name, &as_typed(&unread[0])).is_err() {
-            inbox_put_back(dir, name, &unread[0]);
-            return Pumped::Waiting;
-        }
-        // (what was typed changes the screen: the next waits for it to settle)
-        forget_screen(name);
-        return Pumped::Typed;
-    }
+    crate::adapter::of(name).deliver(dir, name, &unread)
+}
+
+/// Claude Code's way of being handed what waits (see `pump`), at its prompt.
+pub(crate) fn deliver_at_prompt(dir: &std::path::Path, name: &str, unread: &[Line]) -> Pumped {
     // an urgent order goes in at once, while the agent works too (Claude Code reads it at its next
     // step); never over a dialog or a question, where it waits like the rest
     if let Some(u) = unread.iter().find(|l| is_urgent(l)) {
@@ -4496,14 +4977,13 @@ pub fn pump(dir: &std::path::Path, name: &str) -> Pumped {
     Pumped::Waiting
 }
 
-/// Esc in the agent's session: the step it's on stops, and it waits for what to do instead.
-pub fn stop(name: &str) -> Result<(), String> {
-    let mut c = tmux();
-    c.args(["send-keys", "-t", &format!("{}{name}", prefix()), "Escape"]);
-    run(c).map(|_| ())
+/// Esc in the agent's session.
+pub(crate) fn press_esc(name: &str) -> Result<(), String> {
+    press(name, &["Escape"])
 }
 
-pub fn kill(name: &str) -> Result<(), String> {
+/// Ends the agent's session, and what runs in it.
+pub(crate) fn end_session(name: &str) -> Result<(), String> {
     let mut c = tmux();
     c.args(["kill-session", "-t", &format!("{}{name}", prefix())]);
     run(c).map(|_| ())
@@ -4521,6 +5001,15 @@ pub fn rename(old: &str, new: &str) -> Result<(), String> {
     let dir = inbox_dir();
     // (what was waiting for the old name waits for the new one)
     let _ = std::fs::rename(inbox_file(&dir, old), inbox_file(&dir, new));
+    // (what it was handed stays known: added to what an earlier agent of the new name was)
+    for d in [had_dir(&dir), ran_dir()] {
+        let _held = hold(&d);
+        if let Ok(ids) = std::fs::read_to_string(d.join(old)) {
+            if std::fs::OpenOptions::new().create(true).append(true).open(d.join(new)).and_then(|mut f| f.write_all(ids.as_bytes())).is_ok() {
+                let _ = std::fs::remove_file(d.join(old));
+            }
+        }
+    }
     // (and so does its notebook)
     let _ = std::fs::rename(notes_file(&notes_dir(), old), notes_file(&notes_dir(), new));
     let text = format!("[chat: from pingpong] The user has renamed you: your name in pingpong's chat is now \"{new}\" (it was \"{old}\"). Messages for you are addressed @{new}, and the pingpong command signs what you say as {new} by itself. Nothing else has changed. Do not announce it, and never start what you say with your name: the chat already shows who is speaking. No reply is needed.");
@@ -4604,13 +5093,22 @@ pub fn tell_changes(dir: &std::path::Path, name: &str) -> bool {
 
 /// Starts an agent: `claude` in a new tmux session, in the folder given.
 pub fn start(name: &str, dir: &str) -> Result<(), String> {
-    start_as(name, dir, None, None)
+    start_as(name, dir, None, None, None, None, Default::default())
+}
+
+/// Starts the remembered agents that aren't running (the machine was restarted): those that couldn't be, and why.
+pub fn bring_back() -> Vec<(String, String)> {
+    let running = agents();
+    let gone = remembered().into_iter().filter(|a| !running.contains(&a.name));
+    gone.filter_map(|a| start(&a.name, &a.dir).err().map(|why| (a.name.clone(), format!("{} wasn't brought back after the restart: {why}", a.name)))).collect()
 }
 
 /// `start`, with the permission checks bypassed or asked as `asked` says ("bypass" or "ask"; None:
 /// as PINGPONG_AGENT_PERMISSIONS or the setting says), running `command` in place of Claude Code
-/// (None: what this agent ran before, else what the setting says).
-pub fn start_as(name: &str, dir: &str, asked: Option<&str>, command: Option<&str>) -> Result<(), String> {
+/// (None: what this agent ran before, else what the setting says). `keep`: the environment variables
+/// it's given though their names say secret (`--keep-env`; None: as before; see redact::DROPPED).
+/// `sandbox`: the one it runs in (see sandbox::Profile; None: as before).
+pub fn start_as(name: &str, dir: &str, asked: Option<&str>, command: Option<&str>, keep: Option<&str>, sandbox: Option<&str>, caps: crate::limits::Limits) -> Result<(), String> {
     if crate::config::staging() {
         return Err("a staging window starts no agents (stand-ins for a test: tmux sessions named pps-NAME)".into());
     }
@@ -4634,6 +5132,26 @@ pub fn start_as(name: &str, dir: &str, asked: Option<&str>, command: Option<&str
     if let Some(why) = missing(&launch) {
         return Err(why);
     }
+    let dir = &folder(dir)?;
+    let keep = crate::redact::keep_names(keep.or(before.as_ref().map(|a| a.extra("keep-env"))).unwrap_or(""))?;
+    let scrub = crate::redact::scrub_script(&launch.keeps(&keep));
+    let mut agent = Remembered { name: name.into(), dir: dir.into(), session: String::new(), command: own, extra: before.as_ref().map(|a| a.extra.clone()).unwrap_or_default() };
+    agent.set_extra("keep-env", &keep);
+    if before.as_ref().is_some_and(|b| b.command != agent.command) {
+        agent.set_extra("model", ""); // (another program's)
+    }
+    if let Some(s) = sandbox {
+        agent.set_extra("sandbox", if s == "none" { "" } else { s });
+    }
+    // (its own caps: what's said now, over what was said before; the settings' where neither says)
+    let caps = caps.over(crate::limits::Limits::parse(agent.extra("caps")));
+    agent.set_extra("caps", &caps.spec());
+    let limits = caps.over(crate::limits::Limits::from_settings(&settings));
+    let wrap = match crate::sandbox::Profile::read(agent.extra("sandbox"))? {
+        // (what it isn't given is taken out before the sandbox: bwrap's own process can be read in there)
+        Some(profile) => ["sh", "-c", &crate::limits::wrap(name, &limits, &format!("{scrub}exec \"$@\"")), "sh"].map(String::from).into_iter().chain(crate::sandbox::wrapped(name, dir, profile, &launch.program())?).collect(),
+        None => Vec::new(),
+    };
     let mut c = tmux();
     c.args(["new-session", "-d", "-s", &format!("{}{name}", prefix()), "-x", "200", "-y", "50", "-e", &format!("PINGPONG_AGENT={name}")]);
     if !dir.is_empty() {
@@ -4641,42 +5159,34 @@ pub fn start_as(name: &str, dir: &str, asked: Option<&str>, command: Option<&str
     }
     // (in WSL, programs are often only on a login shell's PATH; with no folder given, the Linux home)
     let go = if cfg!(windows) && dir.is_empty() { "cd; " } else { "" };
+    c.args(["-e", &format!("{}={}", crate::limits::ENV, limits.spec())]);
+    // (it prints which process and pane it made: asked later, one that ended at once is gone)
+    c.args(["-P", "-F", crate::limits::MADE]);
     let shell = |c: &mut Command, script: &str| {
+        c.args(&wrap);
+        // (in a sandbox the caps go round the sandbox: see `wrap` above)
+        let script = &if wrap.is_empty() { crate::limits::wrap(name, &limits, script) } else { script.to_string() };
         if cfg!(windows) {
-            c.args(["bash", "-lc", &format!("{go}{script}")]);
+            c.args(["bash", "-lc", &format!("{go}{scrub}{script}")]);
         } else {
-            c.args(["sh", "-c", script]);
+            c.args(["sh", "-c", &format!("{scrub}{script}")]);
         }
     };
-    let Launch::Claude { bypass } = launch else {
-        // another agent program: started as it is, and told who it is through its inbox (typed in
-        // when its screen has been still a moment: see `quiet`)
-        let Launch::Other(command) = &launch else { unreachable!() };
-        shell(&mut c, command);
-        run(c)?;
-        remember(Remembered { name: name.into(), dir: dir.into(), session: String::new(), command: own });
-        set_told(name, Some(INSTRUCTIONS_VERSION));
-        // (no hooks for another program: its notebook, if it kept one before, comes with the welcome)
-        let text = format!("{}{}", crate::instructions::welcome(name, false), notes_shown(&notes_dir(), name, true).lines().map(|l| format!(" {l}")).collect::<String>());
-        let l = Line { id: format!("welcome-{name}-{}", now()), time: now(), from: "pingpong".into(), human: false, kind: Kind::Say, to: name.into(), text };
-        let _ = inbox_add(&inbox_dir(), name, &l);
-        return Ok(());
-    };
-    // its own Claude Code session, kept with its name: a restart goes on with that conversation
-    let kept = before.map(|a| a.session).filter(|s| is_uuid(s));
-    let resumed = kept.is_some();
-    let session = kept.unwrap_or_else(new_session_id);
-    // an agent is a Remote Control session (it can be reached from claude.ai/code and the phone app
-    // too), with permission checks bypassed (it acts on an order without asking) unless the
-    // person chose otherwise
-    shell(&mut c, LAUNCH);
-    c.args([name, session.as_str(), &restarted(name), &crate::instructions::welcome(name, true), if bypass { BYPASS_FLAG } else { "" }, NOTES_HOOK]);
-    run(c)?;
-    remember(Remembered { name: name.into(), dir: dir.into(), session, command: String::new() });
-    // (a resumed agent already has its conversation: it keeps the version it had and hears the changes)
-    if !resumed {
-        set_told(name, Some(INSTRUCTIONS_VERSION));
-    }
+    let kept = before.map(|a| a.session).filter(|s| is_uuid(s)).unwrap_or_default();
+    let model = agent.extra("model").to_string();
+    let start = Start { name, launch: &launch, session: &kept, model: &model };
+    let begin = launch.adapter().begin(&start);
+    shell(&mut c, &begin.script);
+    c.args(&begin.args);
+    let made = run(c)?;
+    crate::limits::start_watch(name, &limits, &made);
+    remember(Remembered { session: begin.session.clone(), ..agent });
+    launch.adapter().begun(&start, &begin);
+    Ok(())
+}
+
+/// Says yes to Claude Code's question whether the folder is trusted, when it comes up.
+pub(crate) fn answer_trust(name: &str) {
     // Claude Code first asks whether the folder is trusted, with "No, exit" marked: the first chat
     // message typed at that would end the agent. An agent is the user's own, in their own folder,
     // so the answer is yes (looked for every few seconds for a minute, since it comes up when it comes up; tmux does the waiting).
@@ -4684,7 +5194,6 @@ pub fn start_as(name: &str, dir: &str, asked: Option<&str>, command: Option<&str
     let mut c = tmux();
     c.args(["run-shell", "-b", &format!("for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do sleep 3; s=$(tmux capture-pane -p -t {target}); echo \"$s\" | grep -q 'trust.*folder' || continue; if echo \"$s\" | grep -Eq '❯ *(1\\. *)?Yes'; then tmux send-keys -t {target} Enter; else tmux send-keys -t {target} Down Enter; fi; break; done")]);
     let _ = run(c);
-    Ok(())
 }
 
 /// Claude Code's flag for running with its permission checks bypassed.
@@ -4726,6 +5235,29 @@ impl Launch {
         }
     }
 
+    /// The kind of agent it starts.
+    pub fn adapter(&self) -> &'static dyn Adapter {
+        crate::adapter::started_by(self.program_line())
+    }
+
+    /// The command, as given; empty: Claude Code.
+    pub fn program_line(&self) -> &str {
+        match self {
+            Launch::Claude { .. } => "",
+            Launch::Other(c) => c,
+        }
+    }
+
+    pub fn bypass(&self) -> bool {
+        matches!(self, Launch::Claude { bypass: true })
+    }
+
+    /// The variables it's given though their names say secret: those `--keep-env` named, and its
+    /// kind's own (Claude Code's sign-in).
+    pub fn keeps(&self, named: &str) -> String {
+        [self.adapter().own_secrets(), named].into_iter().filter(|n| !n.is_empty()).collect::<Vec<_>>().join(",")
+    }
+
     /// The program it needs: `claude`, or the command's first word.
     pub fn program(&self) -> String {
         match self {
@@ -4733,6 +5265,27 @@ impl Launch {
             Launch::Other(c) => c.split_whitespace().find(|w| !w.contains('=')).unwrap_or("").trim_matches(|c| c == '"' || c == '\'').to_string(),
         }
     }
+}
+
+/// Prints the folder $0 in full, or fails when it isn't there (`~`: a Windows console hands it over as it is).
+const FOLDER: &str = r#"d=$0; case "$d" in "~"|"~/"*) d=$HOME${d#"~"};; esac; CDPATH= cd -- "$d" 2>/dev/null && pwd"#;
+
+/// An agent's folder in full, asked where the agent will run. One that isn't there is refused: tmux
+/// would start the agent in the home folder without a word. Empty (no folder given) stays empty.
+fn folder(dir: &str) -> Result<String, String> {
+    if dir.is_empty() {
+        return Ok(String::new());
+    }
+    let mut c = if cfg!(windows) { wsl() } else { Command::new("sh") };
+    if cfg!(windows) {
+        c.args(["--exec", "sh"]);
+    }
+    let out = c.args(["-c", FOLDER, dir]).stdin(std::process::Stdio::null()).output().map_err(|e| format!("the folder {dir} can't be looked at: {e}"))?;
+    if out.status.success() {
+        return Ok(String::from_utf8_lossy(&out.stdout).trim_end_matches('\n').to_string());
+    }
+    let place = if cfg!(windows) { " in WSL, where agents run (C:\\work is /mnt/c/work there)" } else { "" };
+    Err(format!("the folder {dir} isn't there{place}, or it can't be opened: nothing was started"))
 }
 
 /// What's missing on this machine for an agent to start (WSL on Windows, tmux, the agent's program,
@@ -4771,7 +5324,7 @@ pub fn missing(launch: &Launch) -> Option<String> {
 /// `missing`'s words, from what was found.
 pub fn missing_text(windows: bool, wsl: bool, tmux: bool, program: (&str, bool), pingpong: bool, claude: bool) -> Option<String> {
     if windows && !wsl {
-        return Some("An agent can't start here: on Windows, agents run in WSL, and WSL isn't installed (or has no Linux distribution). In PowerShell as administrator: wsl --install, then restart, open the new distribution once to make your user, and install tmux and Claude Code inside it.".into());
+        return Some("An agent can't start here: on Windows, pingpong starts agents in WSL, and WSL isn't installed (or has no Linux distribution). In PowerShell as administrator: wsl --install, then restart, open the new distribution once to make your user, and install tmux and Claude Code inside it. Or do without WSL: start an agent program in Windows yourself, and let it listen for messages (pp listen NAME): https://github.com/WaywardSkylark/pingpong/blob/HEAD/docs/agents-any-program.md#an-agent-in-windows-without-wsl".into());
     }
     let inside = if windows { " inside WSL" } else { "" };
     let mut need = Vec::new();
@@ -4793,22 +5346,60 @@ pub fn missing_text(windows: bool, wsl: bool, tmux: bool, program: (&str, bool),
     (!need.is_empty()).then(|| format!("An agent can't start here yet. Missing: {}.", need.join("; ")))
 }
 
+/// The variables here whose names say secret, as those an agent with `keep` is given and those it
+/// goes without: of the shell that starts it, and of the tmux server its session gets its
+/// environment from. Names only.
+pub fn env_secrets(keep: &str) -> (Vec<String>, Vec<String>) {
+    let mut c = tmux();
+    c.args(["show-environment", "-g"]);
+    let server = c.stdin(std::process::Stdio::null()).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+    let here = std::env::vars_os().filter(|_| !cfg!(windows)).map(|(n, _)| n.to_string_lossy().to_string());
+    let mut all: Vec<String> = server.lines().filter_map(|l| l.split_once('=').map(|(n, _)| n.to_string())).chain(here).filter(|n| crate::redact::drops(n, "")).collect();
+    all.sort();
+    all.dedup();
+    all.into_iter().partition(|n| !crate::redact::drops(n, keep))
+}
+
+/// What `pingpong agent start` says of the variables the agent `name` was started without; "" for none.
+pub fn started_without(name: &str) -> String {
+    let named = remembered().into_iter().find(|a| a.name == name);
+    let own = named.as_ref().map(|a| a.command.clone()).filter(|c| !c.is_empty()).unwrap_or_else(|| crate::config::Config::load().settings.agent_command);
+    let named = named.map(|a| a.extra("keep-env").to_string()).unwrap_or_default();
+    // (which way its permission checks go makes no difference here)
+    let keep = Launch::from(&own, "ask", None).map(|l| l.keeps(&named)).unwrap_or(named);
+    let (_, without) = env_secrets(&keep);
+    if without.is_empty() { String::new() } else { format!("Not passed on to it: {} (--keep-env NAME[,NAME] passes one on).\n", without.join(", ")) }
+}
+
+/// `agent check`'s words on them.
+fn env_text(given: &[String], without: &[String]) -> String {
+    let list = |v: &[String]| if v.is_empty() { "none set here".to_string() } else { v.join(", ") };
+    format!("Environment: it's given everything but variables ending in {}. Of those, given: {}; left out: {} (--keep-env NAME[,NAME] passes one on).", crate::redact::DROPPED.join(", "), list(given), list(without))
+}
+
 /// `pingpong agent check`: what an agent here would run, and what's missing for it.
 pub fn check_shown() -> String {
     let settings = crate::config::Config::load().settings;
     let launch = Launch::from(&settings.agent_command, &settings.agent_permissions, std::env::var(PERMISSIONS_ENV).ok().as_deref());
     let what = match &launch {
-        Ok(Launch::Claude { bypass: true }) => "Claude Code, permission checks bypassed".to_string(),
-        Ok(Launch::Claude { bypass: false }) => "Claude Code, asking for permissions".to_string(),
-        Ok(Launch::Other(c)) => format!("{c} (not Claude Code: messages are typed in when its screen has been still a moment)"),
+        Ok(l) => l.adapter().shown(l),
         Err(_) => "Claude Code (permission checks: not chosen yet)".to_string(),
     };
-    let ready = missing(launch.as_ref().unwrap_or(&Launch::Claude { bypass: true })).unwrap_or_else(|| "Nothing is missing.".into());
-    format!("An agent here runs {what}.\n{ready}\n")
+    let launch = launch.unwrap_or(Launch::Claude { bypass: true });
+    let ready = missing(&launch).unwrap_or_else(|| "Nothing is missing.".into());
+    let (given, without) = env_secrets(&launch.keeps(""));
+    // (each agent that was started in a sandbox: a restart keeps it)
+    let boxed: String = remembered().iter().filter_map(|a| match crate::sandbox::Profile::read(a.extra("sandbox")) {
+        Ok(None) => None,
+        Ok(Some(p)) => Some(format!("{} runs in a sandbox: {}.\n", a.name, p.shown())),
+        Err(why) => Some(format!("{} can't start: {why}.\n", a.name)),
+    }).collect();
+    let capped: String = remembered().iter().map(|a| (a, crate::limits::Limits::parse(a.extra("caps")))).filter(|(_, l)| *l != Default::default()).map(|(a, l)| format!("{} has caps of its own: {}.\n", a.name, l.shown())).collect();
+    format!("An agent here runs {what}.\nIts caps: {}.\n{}\n{ready}\n{boxed}{capped}", crate::limits::Limits::from_settings(&settings).shown(), env_text(&given, &without))
 }
 
 /// `wsl`, without a console window flashing up.
-fn wsl() -> Command {
+pub(crate) fn wsl() -> Command {
     #[allow(unused_mut)]
     let mut c = Command::new("wsl");
     #[cfg(windows)]
@@ -4820,9 +5411,9 @@ fn wsl() -> Command {
 }
 
 /// How an agent's claude is started, by sh ($0 its name, $1 its session id, $2 what a resumed session is
-/// told, $3 the welcome, $4 the bypass flag or nothing, $5 its settings: NOTES_HOOK): it goes on with
+/// told, $3 the welcome, $4 the bypass flag or nothing, $5 its settings: NOTES_HOOK, $6 its model or nothing): it goes on with
 /// that session when its transcript is still there, else a new session starts under the same id, with the welcome.
-const LAUNCH: &str = r#"for f in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/projects/*/"$1".jsonl; do [ -f "$f" ] && exec claude --remote-control "$0" $4 --settings "$5" --resume "$1" "$2"; done; exec claude --remote-control "$0" $4 --settings "$5" --session-id "$1" "$3""#;
+pub(crate) const LAUNCH: &str = r#"for f in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/projects/*/"$1".jsonl; do [ -f "$f" ] && exec claude --remote-control "$0" $4 --settings "$5" --resume "$1" ${6:+--model "$6"} "$2"; done; exec claude --remote-control "$0" $4 --settings "$5" --session-id "$1" ${6:+--model "$6"} "$3""#;
 
 /// What an agent that was started again is told, in place of the welcome (it has read that already).
 pub fn restarted(name: &str) -> String {
@@ -4830,7 +5421,7 @@ pub fn restarted(name: &str) -> String {
 }
 
 /// A new session id: a random (version 4) UUID, as claude --session-id wants.
-fn new_session_id() -> String {
+pub(crate) fn new_session_id() -> String {
     uuid(u128::from_str_radix(&crate::control::token(), 16).unwrap_or_default())
 }
 
@@ -4868,6 +5459,23 @@ pub struct Remembered {
     pub dir: String,
     pub session: String,
     pub command: String,
+    /// Settings of this agent's own, by name (`keep-env`: the variables `--keep-env` named, by commas; `sandbox`: "edit,no-net").
+    pub extra: Vec<(String, String)>,
+}
+
+impl Remembered {
+    /// One of its own settings; empty when it has none by that name.
+    pub fn extra(&self, name: &str) -> &str {
+        self.extra.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str()).unwrap_or("")
+    }
+
+    /// Sets one (an empty value takes it away).
+    pub fn set_extra(&mut self, name: &str, value: &str) {
+        self.extra.retain(|(n, _)| n != name);
+        if !value.is_empty() {
+            self.extra.push((name.into(), value.replace(['\t', '\r', '\n'], " ")));
+        }
+    }
 }
 
 fn agents_path() -> std::path::PathBuf {
@@ -4875,38 +5483,100 @@ fn agents_path() -> std::path::PathBuf {
 }
 
 /// The file's lines: NAME, tab, FOLDER, and (since ids are kept) tab, SESSION ID, and (an agent with a program of its own) tab, COMMAND.
+/// After the command (then written though it's empty) come settings of the agent's own, each a tab and NAME=VALUE.
 fn parse_remembered(text: &str) -> Vec<Remembered> {
     text.lines()
         .filter_map(|l| {
-            let mut parts = l.splitn(4, '\t');
+            let mut parts = l.split('\t');
             let (name, dir, session, command) = (parts.next()?, parts.next()?, parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-            good_name(name).then(|| Remembered { name: name.into(), dir: dir.into(), session: session.trim().into(), command: command.trim().into() })
+            let extra = parts.filter_map(|p| p.split_once('=')).map(|(n, v)| (n.trim().to_string(), v.trim().to_string())).collect();
+            good_name(name).then(|| Remembered { name: name.into(), dir: dir.into(), session: session.trim().into(), command: command.trim().into(), extra })
         })
         .collect()
 }
 
 fn remembered_text(all: &[Remembered]) -> String {
-    all.iter().map(|a| format!("{}\t{}\t{}{}\n", a.name, a.dir, a.session, if a.command.is_empty() { String::new() } else { format!("\t{}", a.command) })).collect()
+    all.iter()
+        .map(|a| {
+            let own: String = a.extra.iter().map(|(n, v)| format!("\t{n}={v}")).collect();
+            let command = if a.command.is_empty() && own.is_empty() { String::new() } else { format!("\t{}", a.command) };
+            format!("{}\t{}\t{}{command}{own}\n", a.name, a.dir, a.session)
+        })
+        .collect()
 }
 
 pub fn remembered() -> Vec<Remembered> {
     parse_remembered(&std::fs::read_to_string(agents_path()).unwrap_or_default())
 }
 
-/// Adds an agent to that file, in place of what was there under its name.
-pub fn remember(agent: Remembered) {
-    let mut all: Vec<Remembered> = remembered().into_iter().filter(|a| a.name != agent.name).collect();
-    all.push(agent);
-    if let Some(dir) = agents_path().parent() {
+/// Changes that file, one change at a time: agents started at once by several commands would
+/// otherwise each write what they read, and lose each other's lines (a sandbox, a cap).
+fn change_remembered(path: &std::path::Path, change: impl FnOnce(&mut Vec<Remembered>)) {
+    if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir); // (a first start, before any settings were saved)
     }
-    let _ = std::fs::write(agents_path(), remembered_text(&all));
+    // (let go of when `lock` closes; where it can't be had, the change is still made)
+    let lock = std::fs::File::create(path.with_extension("lock"));
+    let _ = lock.as_ref().map(|l| l.lock());
+    let mut all = parse_remembered(&std::fs::read_to_string(path).unwrap_or_default());
+    change(&mut all);
+    let _ = std::fs::write(path, remembered_text(&all));
+}
+
+/// Sets one of an agent's own settings in that file (see Remembered::extra).
+pub fn remember_extra(name: &str, key: &str, value: &str) {
+    change_remembered(&agents_path(), |all| all.iter_mut().filter(|a| a.name == name).for_each(|a| a.set_extra(key, value)));
+}
+
+/// Whether this can be a model's name: it's typed into programs and given to commands.
+pub fn good_model(model: &str) -> bool {
+    model.len() <= 80 && model.starts_with(|c: char| c.is_ascii_alphanumeric()) && model.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:/@+[]".contains(c))
+}
+
+/// Types a line into the agent's terminal once `ready` says so of its screen (with its styles), between
+/// deliveries, and does `then` before the next one; Err when it isn't ready within `wait`.
+pub(crate) fn type_when(name: &str, text: &str, wait: std::time::Duration, ready: impl Fn(&str) -> bool, then: impl FnOnce() -> Result<String, String>) -> Result<String, String> {
+    let until = std::time::Instant::now() + wait;
+    loop {
+        {
+            let _one = PUMPING.lock();
+            if ready(&pane_styled(name)?) {
+                deliver(name, text)?;
+                return then();
+            }
+        }
+        if std::time::Instant::now() >= until {
+            return Err(format!("it has been busy for {} min: try again when it's done", wait.as_secs() / 60));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+}
+
+/// Presses keys (tmux's names for them) in the agent's terminal.
+pub(crate) fn press(name: &str, keys: &[&str]) -> Result<(), String> {
+    let mut c = tmux();
+    c.args(["send-keys", "-t", &format!("{}{name}", prefix())]).args(keys);
+    run(c).map(|_| ())
+}
+
+/// `sh -c`, where agents run.
+pub(crate) fn agent_shell(script: &str) -> Command {
+    let mut c = if cfg!(windows) { wsl() } else { Command::new("sh") };
+    c.args(if cfg!(windows) { &["--exec", "bash", "-lc"][..] } else { &["-c"] }).arg(script);
+    c
+}
+
+/// Adds an agent to that file, in place of what was there under its name.
+pub fn remember(agent: Remembered) {
+    change_remembered(&agents_path(), |all| {
+        all.retain(|a| a.name != agent.name);
+        all.push(agent);
+    });
 }
 
 /// Takes an agent out of that file (it was ended on purpose).
 pub fn forget(name: &str) {
-    let all: Vec<Remembered> = remembered().into_iter().filter(|a| a.name != name).collect();
-    let _ = std::fs::write(agents_path(), remembered_text(&all));
+    change_remembered(&agents_path(), |all| all.retain(|a| a.name != name));
 }
 
 /// A renamed agent keeps its folder and its session under the new name.
@@ -4915,6 +5585,8 @@ pub fn remember_rename(old: &str, new: &str) {
         forget(old);
         remember(Remembered { name: new.into(), ..a });
     }
+    let on = crate::approve::is_on(old);
+    let _ = crate::approve::set(old, true).and_then(|_| crate::approve::set(new, on));
     let v = told_version(old);
     set_told(old, None);
     set_told(new, Some(v));
@@ -5438,6 +6110,163 @@ mod tests {
         put(&mut chat, "pingpong", Kind::Got, "sam", &r.id, 1300);
         assert_eq!(reminders(&chat.lines).len(), 1);
         assert!(Kind::Remind.hidden());
+    }
+
+    const NOW: u64 = 100 * DAY;
+
+    /// What this machine ("desk") expires at `now`, by id: with 3 and 7 days, nobody working or away.
+    fn due(chat: &Chat, now: u64) -> Vec<String> {
+        let (t, q) = due_to_expire(&chat.lines, now, 3, 7, &Around { machine: "desk", settled: true, working: &[], away: &[] });
+        t.into_iter().map(|t| t.id).chain(q.into_iter().map(|r| r.id)).collect()
+    }
+
+    fn expire(chat: &mut Chat, ids: &[String], now: u64) {
+        for text in expired_texts(ids) {
+            put(chat, "pingpong", Kind::Got, "", &text, now);
+        }
+    }
+
+    fn state_of(chat: &Chat, id: &str) -> TaskState {
+        tasks(&chat.lines).into_iter().find(|t| t.id == id).unwrap().state
+    }
+
+    #[test]
+    fn a_task_nobody_touches_expires_and_a_live_one_does_not() {
+        let mut chat = Chat::load(None);
+        tasks_began(&mut chat);
+        let start = NOW - 3 * DAY;
+        let old = order(&mut chat, "claude", "sam", start);
+        put(&mut chat, "pingpong", Kind::Got, "sam", &old.id, start);
+        let named = order(&mut chat, "claude", "sam", start);
+        let newest = order(&mut chat, "claude", "sam", start + 5);
+        put(&mut chat, "pingpong", Kind::Got, "sam", &newest.id, start + 5);
+        assert!(due(&chat, NOW - 1).is_empty(), "not a second early");
+        // its agent talks: that's about its newest task; an older one lives on only when it's named
+        put(&mut chat, "sam", Kind::Say, "", "still at it", NOW - 100);
+        put(&mut chat, "claude", Kind::Say, "", &format!("(task {}) next week", named.id), NOW - 90);
+        assert_eq!(due(&chat, NOW), vec![old.id.clone()]);
+        assert!(due_to_expire(&chat.lines, NOW, 0, 0, &Around { machine: "desk", settled: true, working: &[], away: &[] }).0.is_empty(), "0: never");
+
+        expire(&mut chat, &[old.id.clone()], NOW);
+        assert!(matches!(state_of(&chat, &old.id), TaskState::Done(s, NOW) if s.starts_with("expired")));
+        assert!(due(&chat, NOW).is_empty() && !state_of(&chat, &old.id).open() && state_of(&chat, &named.id).open());
+        assert!(task_story_shown(&chat.lines, &old.id, false).unwrap().contains("expired"));
+        // only pingpong expires anything, and its agent's own word still counts after it
+        put(&mut chat, "sam", Kind::Got, "", &format!("{EXPIRED}{}", newest.id), NOW);
+        assert!(state_of(&chat, &newest.id).open());
+        let (late, _) = task_to_close(&chat.lines, "sam", &format!("{} it works", old.id), NOW + 5).unwrap();
+        put(&mut chat, "sam", Kind::Done, "claude", &done_text(&late.id, true, "it works"), NOW + 5);
+        assert_eq!(state_of(&chat, &old.id), TaskState::Done("it works".into(), NOW + 5));
+    }
+
+    #[test]
+    fn what_keeps_a_task_from_expiring() {
+        let mut chat = Chat::load(None);
+        tasks_began(&mut chat);
+        let start = NOW - 10 * DAY;
+        let top = order(&mut chat, "you@desk", "claude", start);
+        let part = order(&mut chat, "claude", "sam", start + 1);
+        assert_eq!(tasks(&chat.lines).last().unwrap().parent.as_deref(), Some(top.id.as_str()));
+        put(&mut chat, "pingpong", Kind::Got, "sam", &part.id, start + 1);
+        order(&mut chat, "you@desk", "claude", start + 2);
+        put(&mut chat, "sam", Kind::Say, "", "the part goes on", NOW - 10);
+        assert!(!due(&chat, NOW).contains(&top.id), "its part moved");
+        put(&mut chat, "sam", Kind::Done, "claude", &done_text(&part.id, true, "ok"), NOW - 5);
+        assert!(!due(&chat, NOW).contains(&top.id), "its part has just closed");
+        assert!(due(&chat, NOW + 3 * DAY).contains(&top.id));
+
+        let mut chat = Chat::load(None);
+        tasks_began(&mut chat);
+        let t = order(&mut chat, "claude", "sam", start);
+        put(&mut chat, "pingpong", Kind::Got, "sam", &t.id, start);
+        let waits = put(&mut chat, "claude", Kind::Order, "robin", &after_text(&t.id, "then this"), start + 1);
+        let ask = |working: &[String], away: &[(String, u64)], machine: &str, now: u64| due_to_expire(&chat.lines, now, 3, 7, &Around { machine, settled: true, working, away }).0.into_iter().map(|t| t.id).collect::<Vec<_>>();
+        assert_eq!(ask(&[], &[], "desk", NOW), vec![t.id.clone()], "an order waiting on an open task waits");
+        assert!(ask(&["sam".into()], &[], "desk", NOW).is_empty(), "at work");
+        assert!(ask(&[], &[("sam".into(), NOW - DAY)], "desk", NOW).is_empty(), "out of sight: what it said isn't known here");
+        // another machine's: a day later than its own window would (the waiting order named it, a second in)
+        let own = start + 1 + 3 * DAY;
+        assert_eq!(ask(&[], &[], "desk", own), vec![t.id.clone()]);
+        assert!(ask(&[], &[], "laptop", own + DAY - 1).is_empty() && ask(&[], &[], "des", own).is_empty());
+        assert_eq!(ask(&[], &[], "laptop", own + DAY), vec![t.id.clone()]);
+        // (however old: not in a window just started, whose neighbour is clearing up its own)
+        let fresh = |machine: &str| due_to_expire(&chat.lines, NOW, 3, 7, &Around { machine, settled: false, working: &[], away: &[] }).0.len();
+        assert_eq!((fresh("laptop"), fresh("desk")), (0, 1));
+        // what waited on it is held, and goes the same way
+        expire(&mut chat, &[t.id.clone()], NOW);
+        let all = tasks(&chat.lines);
+        assert!(held_words(&all, &t.id, all.iter().find(|x| x.id == waits.id).unwrap()).contains("was expired"));
+        assert_eq!(due(&chat, NOW), vec![waits.id]);
+    }
+
+    #[test]
+    fn an_old_ready_branch_leaves_the_queue() {
+        let mut chat = Chat::load(None);
+        let ready = |chat: &mut Chat, branch: &str, at: u64| put(chat, "sam", Kind::Queue, "claude", &queue_text(&QueueLine::Ready { branch: branch.into(), commit: "abc1234".into(), tests: "3 pass".into(), repo: String::new() }), at);
+        let old = ready(&mut chat, "page", NOW - 7 * DAY);
+        let new = ready(&mut chat, "menu", NOW - 6 * DAY);
+        assert_eq!(due(&chat, NOW), vec![old.id.clone()]);
+        let (_, gone) = due_to_expire(&chat.lines, NOW, 3, 7, &Around { machine: "desk", settled: true, working: &[], away: &[] });
+        let said = expired_words(&[], &gone, 3, 7).unwrap();
+        assert_eq!((said[0].0.as_str(), said.len()), ("sam", 1));
+        assert!(said[0].2.contains("page at abc1234") && said[0].2.contains("over 7 days"), "{}", said[0].2);
+        expire(&mut chat, &[old.id], NOW);
+        assert_eq!(merge_queue(&chat.lines).iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), vec![new.id.as_str()]);
+        // ready again: back in
+        ready(&mut chat, "page", NOW + 1);
+        assert_eq!(merge_queue(&chat.lines).len(), 2);
+    }
+
+    #[test]
+    fn a_clean_up_is_one_line_and_its_ids_fit_the_swap() {
+        let mut chat = Chat::load(None);
+        tasks_began(&mut chat);
+        for i in 0..330 {
+            order(&mut chat, "claude", "sam", NOW - 20 * DAY + i);
+        }
+        let (tasks_due, _) = due_to_expire(&chat.lines, NOW, 3, 7, &Around { machine: "desk", settled: true, working: &[], away: &[] });
+        assert_eq!(tasks_due.len(), 330);
+        let said = expired_words(&tasks_due, &[], 3, 7).unwrap_err();
+        assert!(said.contains("330 open tasks") && !said.contains('\n'), "{said}");
+        assert_eq!(expired_words(&tasks_due[..EXPIRED_SAID], &[], 3, 7).unwrap().len(), EXPIRED_SAID, "a few are said one by one");
+        // (with the longest name a machine is likely to have, too)
+        let ids: Vec<String> = tasks_due.iter().map(|t| t.id.replace("desk-", "a-rather-long-machine-name-")).collect();
+        for text in expired_texts(&ids) {
+            let l = Line { id: ids[0].clone(), time: NOW, from: "pingpong".into(), human: false, kind: Kind::Got, to: String::new(), text };
+            assert!(l.kind.hidden());
+            assert_eq!(fit(0, l.write().len() + 1, sync_limits(true)), Fit::Add);
+            assert!(l.write().len() < sync_limits(true).0, "{}", l.write().len());
+            assert_eq!(Line::read(&l.write()).unwrap(), l, "kept in chat.log and sent as it is");
+        }
+        let ids: Vec<String> = tasks_due.into_iter().map(|t| t.id).collect();
+        expire(&mut chat, &ids, NOW);
+        assert!(!tasks(&chat.lines).iter().any(|t| t.state.open()));
+    }
+
+    #[test]
+    fn a_task_whose_agent_has_gone_is_free_for_another() {
+        let mut chat = Chat::load(None);
+        tasks_began(&mut chat);
+        let t = order(&mut chat, "claude", "sam", NOW);
+        let gone: std::collections::HashMap<String, u64> = [("sam".to_string(), NOW + 100)].into();
+        assert!(free_tasks(&chat.lines, NOW + 700, &gone, 600).is_empty(), "it never reached sam");
+        put(&mut chat, "pingpong", Kind::Got, "sam", &t.id, NOW + 1);
+        assert!(free_tasks(&chat.lines, NOW + 699, &gone, 600).is_empty(), "sam may be back in a moment");
+        let free = free_tasks(&chat.lines, NOW + 700, &gone, 600);
+        assert_eq!(free.len(), 1);
+        assert!(free[0].stuck.as_deref().unwrap().starts_with("free: sam"));
+        assert!(status_shown(&[AgentStatus { machine: "desk".into(), name: "claude".into(), working: false, task: None, unread: 0, offline: None, usage: None }], &free, NOW + 700, false).contains("pingpong reassign"));
+        assert!(free_tasks(&chat.lines, NOW + 2 + STALE_SECS, &gone, 600).is_empty(), "abandoned by then");
+        // its giver is told once
+        let note = free_note(&chat.lines, &free[0].task).unwrap();
+        put(&mut chat, "pingpong", Kind::Blocked, "claude", &blocked_text(&t.id, &note), NOW + 700);
+        assert_eq!(free_note(&chat.lines, &free[0].task), None);
+        // who may hand it on, and only when its agent has gone
+        let (yes, no) = (|_: &str| true, |_: &str| false);
+        assert!(task_to_reassign(&chat.lines, "claude", false, &t.id, &yes).is_ok());
+        assert!(task_to_reassign(&chat.lines, "you@desk", true, &t.id, &yes).is_ok());
+        assert!(task_to_reassign(&chat.lines, "robin", false, &t.id, &yes).unwrap_err().contains("whoever gave it"));
+        assert!(task_to_reassign(&chat.lines, "claude", false, &t.id, &no).unwrap_err().contains("still has"));
     }
 
     #[test]
@@ -6191,7 +7020,7 @@ mod tests {
         // an ordinary first word isn't an id: the one open task, the words its summary
         let (t, summary) = task_to_close(&chat.lines, "laptop-1", "finished it", 40).unwrap();
         assert_eq!((t.id.as_str(), summary.as_str()), (b.id.as_str(), "finished it"));
-        assert!(looks_like_id("desktop-0gdu1lj-18ecc03f8181393c-1") && !looks_like_id("finished") && !looks_like_id("a-b-c"));
+        assert!(looks_like_id("desk-7k2-18ecc03f8181393c-1") && !looks_like_id("finished") && !looks_like_id("a-b-c"));
     }
 
     #[test]
@@ -6259,6 +7088,7 @@ mod tests {
         add(&mut chat, Kind::Done, "probe", "atlas2", &done_text(&part.id, true, "reads well"), 140);
         add(&mut chat, Kind::Order, "atlas2", "claude", "@claude a question about the tabs", 145);
         let ready = add(&mut chat, Kind::Queue, "atlas2", "claude", &queue_text(&QueueLine::Ready { branch: "page".into(), commit: "abc123".into(), tests: "all pass".into(), repo: String::new() }), 150);
+        add(&mut chat, Kind::Got, "atlas2", "", &crate::report::kept_text(&task.id, "tests none\n", &[]).unwrap(), 160);
         add(&mut chat, Kind::Done, "atlas2", "claude", &done_text(&task.id, true, "the page is on branch page"), 160);
         add(&mut chat, Kind::Say, "atlas2", "", "after it closed: not in it", 170);
         add(&mut chat, Kind::Queue, "claude", "atlas2", &queue_text(&QueueLine::Merged { ready: ready.id.clone(), note: "merged into develop".into() }), 180);
@@ -6266,7 +7096,7 @@ mod tests {
 
         let s = task_story(&chat.lines, &task.id).expect("a story");
         let whats: Vec<&str> = s.events.iter().map(|e| e.what).collect();
-        assert_eq!(whats, vec!["given", "taken", "said", "blocked", "unblocked", "said", "part", "told", "ready", "done", "merged"]);
+        assert_eq!(whats, vec!["given", "taken", "said", "blocked", "unblocked", "said", "part", "told", "ready", "report", "done", "merged"]);
         assert_eq!((s.task.agent.as_str(), s.events[0].who.as_str(), s.events[3].text.as_str()), ("atlas2", "claude", "needs a key"));
         assert!(s.events.windows(2).all(|w| w[0].time <= w[1].time), "in time order");
         let p = s.events[6].part.as_ref().expect("the part's own story");
@@ -6724,10 +7554,11 @@ mod tests {
         assert_eq!(fit(2700, 3386, win), Fit::Stop); // (what got desk's tab to the laptop stuck)
         assert_eq!(fit(0, 5001, win), Fit::Skip);
         assert_eq!(fit(0, 9000, sync_limits(false)), Fit::Add);
-        assert_eq!(fit(2000, 1500, sync_limits(false)), Fit::Stop);
+        assert_eq!(fit(39_000, 1500, sync_limits(false)), Fit::Stop);
         // the worst a swap can be (one line at the single-line limit, or a full batch plus the
         // biggest line that's let in after it), as the tab sends it: under Windows' 32767
-        let me = format!("laptop {} {}", ["sam"; 8].join(","), ["sam"; 8].join(","));
+        let numbers = Swap { log: "0123456789abcdef".into(), from: 99_999_999, to: 99_999_999, of: "0123456789abcdef".into(), had: 99_999_999 };
+        let me = format!("laptop {} {} {}", ["sam"; 8].join(","), ["sam"; 8].join(","), numbers.write());
         let worst = win.1.max(win.0);
         let command = crate::ssh::powershell(&format!(
             "$p = (Get-Command pp -ErrorAction SilentlyContinue).Source; if (-not $p) {{ $p = \"$env:USERPROFILE\\pingpong\\pp.exe\" }}; & $p chat-sync 999999 {} {me}; exit $LASTEXITCODE",
@@ -6781,6 +7612,26 @@ mod tests {
         assert!(NOTES_HOOK.contains("\"PostToolUse\"") && NOTES_HOOK.contains("pingpong inbox --step"));
         // (a failed tool call runs the other event: a message must not wait for a command that succeeds)
         assert!(NOTES_HOOK.contains("\"PostToolUseFailure\"") && NOTES_HOOK.contains("pingpong inbox --step PostToolUseFailure"));
+        // (in both events the inbox step stays first, and the audit record is the exact second command)
+        let audit_hook = r#"{"type":"command","command":"pingpong audit --record"}"#;
+        let (post_at, failure_at, session_at) = (
+            NOTES_HOOK.find(r#""PostToolUse":"#).unwrap(),
+            NOTES_HOOK.find(r#""PostToolUseFailure":"#).unwrap(),
+            NOTES_HOOK.find(r#""SessionStart":"#).unwrap(),
+        );
+        let (post, failure) = (&NOTES_HOOK[post_at..failure_at], &NOTES_HOOK[failure_at..session_at]);
+        for (event, part, inbox) in [
+            ("PostToolUse", post, r#"{"type":"command","command":"pingpong inbox --step"}"#),
+            ("PostToolUseFailure", failure, r#"{"type":"command","command":"pingpong inbox --step PostToolUseFailure"}"#),
+        ] {
+            let inbox_at = part.find(inbox).unwrap_or_else(|| panic!("{event}: inbox command must be first: {part}"));
+            let audit_at = part.find(audit_hook).unwrap_or_else(|| panic!("{event}: audit command missing: {part}"));
+            assert!(inbox_at < audit_at, "{event}: inbox command before audit command: {part}");
+            assert!(part.contains(&format!("{inbox},{audit_hook}]}}]")), "{event}: inbox first, exact audit second: {part}");
+        }
+        // (the hook outlasts the wait for an answer: one that's cut off lets the command through)
+        assert!(serde_json::from_str::<serde_json::Value>(NOTES_HOOK).is_ok_and(|h| h["hooks"]["PreToolUse"][0]["hooks"][0]["command"] == "pingpong approve --check"));
+        assert!(NOTES_HOOK.contains("\"timeout\":660") && crate::approve::WAIT_SECS + 20 < 660);
     }
 
     #[test]
@@ -6791,6 +7642,10 @@ mod tests {
         assert_eq!(typed("hello both"), Ok((Kind::Say, String::new(), "hello both".into())));
         assert!(typed("@desk-1").is_err());
         assert_eq!(typed("/rename @laptop-1 ClaudeJr"), Ok((Kind::Rename, "laptop-1".into(), "claudejr".into())));
+        assert_eq!(typed("/model @Kite claude-opus-5-6[1m]"), Ok((Kind::Model, "kite".into(), "claude-opus-5-6[1m]".into())));
+        for bad in ["/model", "/model @kite", "/model @all opus", "/model @kite two words", "/model @kite $(reboot)", "/model @kite --help"] {
+            assert!(typed(bad).is_err(), "{bad}");
+        }
         assert_eq!(typed("/lead @Claude"), Ok((Kind::Lead, "claude".into(), String::new())));
         assert_eq!(typed("/lead"), Ok((Kind::Lead, String::new(), String::new())));
         assert_eq!(mentions("hello @everyone"), vec!["all"]);
@@ -6849,8 +7704,6 @@ mod tests {
         assert_eq!(inbox_take(&dir, "laptop-1").unwrap(), vec![a, b.clone()]);
         assert!(inbox_unread(&dir, "laptop-1").is_empty());
         assert!(inbox_take(&dir, "laptop-1").unwrap().is_empty());
-        inbox_add(&dir, "laptop-1", &b).unwrap();
-        assert_eq!(inbox_unread(&dir, "laptop-1"), vec![b]);
         let _ = std::fs::remove_dir_all(&dir);
         // the tick for what was read survives the chat's file, and isn't shown as a line
         let r = Line { id: "desk-2-1".into(), time: 1_800_000_000, from: "laptop-1".into(), human: false, kind: Kind::Read, to: String::new(), text: "desk-1-1 desk-1-2".into() };
@@ -6860,6 +7713,53 @@ mod tests {
         // an answer waits as it's to be typed (the question was looked up when it came)
         let ans = Line { id: "desk-3-1".into(), time: 1_800_000_000, from: "you@desk".into(), human: true, kind: Kind::Answer, to: "laptop-1".into(), text: answer_delivered("you@desk", "Push it?", "yes") };
         assert_eq!(as_typed(&ans), "[chat: answer from you@desk] Push it? -> yes");
+    }
+
+    #[test]
+    fn a_message_is_put_in_an_inbox_once_however_often_it_comes() {
+        let root = temp_dir("inbox-once");
+        let dir = root.join("inbox");
+        let mut chat = Chat::load(None);
+        let a = chat.line("desk", "claude", false, Kind::Order, "kite", "build it");
+        for _ in 0..3 {
+            inbox_add(&dir, "kite", &a).unwrap(); // (still unread)
+        }
+        assert_eq!(inbox_take(&dir, "kite").unwrap(), vec![a.clone()]);
+        inbox_add(&dir, "kite", &a).unwrap(); // (read already)
+        assert!(inbox_unread(&dir, "kite").is_empty() && inbox_had(&dir, "kite", &a.id));
+        // another agent's own copy, the same words again under a new id, and one put back untyped, do come
+        inbox_add(&dir, "wren", &a).unwrap();
+        let again = chat.line("desk", "claude", false, Kind::Order, "kite", "build it");
+        inbox_add(&dir, "kite", &again).unwrap();
+        inbox_take_one(&dir, "kite", &again.id).unwrap();
+        inbox_put_back(&dir, "kite", &again);
+        assert_eq!((inbox_unread(&dir, "wren").len(), inbox_take(&dir, "kite").unwrap()), (1, vec![again.clone()]));
+        // an inbox from before ids were noted: what waits in it isn't added twice either
+        std::fs::write(dir.join("old"), pack(std::slice::from_ref(&a))).unwrap();
+        inbox_add(&dir, "old", &a).unwrap();
+        assert_eq!(inbox_unread(&dir, "old").len(), 1);
+        // the ids kept are bounded, the newest staying
+        let file = had_dir(&dir).join("kite");
+        std::fs::write(&file, (0..HAD_KEPT * 2).map(|n| format!("desk-{n}\n")).collect::<String>()).unwrap();
+        inbox_add(&dir, "kite", &a).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap().lines().count(), HAD_KEPT + 1);
+        assert!(inbox_had(&dir, "kite", &a.id) && inbox_had(&dir, "kite", &format!("desk-{}", HAD_KEPT * 2 - 1)) && !inbox_had(&dir, "kite", "desk-1"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_turns_agent_runs_once_for_a_message() {
+        let dir = temp_dir("turns-ran");
+        let id = "desk-18ee235d490f54cc-77";
+        let typed = with_id("[chat: order from claude] build it", id);
+        assert_eq!(split_id(&typed), ("[chat: order from claude] build it", Some(id)));
+        for plain in ["build it", "see [id: 7]", "a list [x]", ""] {
+            assert_eq!(split_id(plain), (plain, None));
+        }
+        assert_eq!(with_id("welcome", "welcome-kite-1800000000"), "welcome", "pingpong's own notes have no such id");
+        assert!(first_time(&dir, "kite", id));
+        assert!(!first_time(&dir, "kite", id) && first_time(&dir, "wren", id));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // what Claude Code's terminal shows, as tmux capture-pane prints it
@@ -6897,6 +7797,11 @@ mod tests {
         let half = scout.replace("\x1b[2mrun pingpong inbox\x1b[0m", "run \x1b[2mpingpong inbox\x1b[22m");
         assert_eq!(prompt_input(&half).as_deref(), Some("run"));
         // no prompt at all
+        // (Claude Code 2.1.355: the cursor on the suggestion's first letter; then on a letter of typed text)
+        let line = |l: &str| format!("{RULE}\n{l}\n{RULE}\n");
+        assert_eq!(prompt_input(&line("\x1b[39m❯\u{a0}\x1b[7mO\x1b[0;2mnce fixed, send a message\x1b[0m")).as_deref(), Some(""));
+        assert_eq!(prompt_input(&line("\x1b[39m❯\u{a0}typed\x1b[7m \x1b[0m")).as_deref(), Some("typed"));
+        assert_eq!(prompt_input(&line("\x1b[39m❯\u{a0}ty\x1b[7mp\x1b[0med")).as_deref(), Some("typed"));
         assert_eq!(prompt_input("you@desk ~ $ \n"), None);
         assert!(is_rule(&rule) && is_rule(&format!("╭{rule}╮")) && is_rule(&format!("{rule} scout ─")));
         assert!(!is_rule("──── a short one") && !is_rule("text ────────────────────") && !is_rule(&format!("{rule} trailing words")));
@@ -7204,6 +8109,30 @@ mod tests {
     }
 
     #[test]
+    fn agents_started_at_once_are_all_kept_with_their_own_settings() {
+        let dir = std::env::temp_dir().join(format!("pp-at-once-{}", std::process::id()));
+        let path = dir.join("agents");
+        std::thread::scope(|s| {
+            for n in 0..12 {
+                let path = &path;
+                s.spawn(move || {
+                    let mut a = Remembered { name: format!("a{n}"), dir: "/w".into(), session: String::new(), command: String::new(), extra: Vec::new() };
+                    a.set_extra("sandbox", "edit");
+                    a.set_extra("caps", &format!("mem={},procs=9", 100 + n));
+                    change_remembered(path, |all| all.push(a));
+                });
+            }
+        });
+        let all = parse_remembered(&std::fs::read_to_string(&path).unwrap());
+        assert_eq!(all.len(), 12);
+        for n in 0..12 {
+            let a = all.iter().find(|a| a.name == format!("a{n}")).unwrap();
+            assert_eq!((a.extra("sandbox"), a.extra("caps")), ("edit", format!("mem={},procs=9", 100 + n).as_str()));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn an_agent_keeps_its_session() {
         let id = uuid(u128::MAX);
         assert_eq!(id, "ffffffff-ffff-4fff-bfff-ffffffffffff");
@@ -7212,14 +8141,27 @@ mod tests {
         assert!(!is_uuid("") && !is_uuid("x; rm -rf ~") && !is_uuid(&id.replace('-', "")));
         // a file from before ids were kept still reads, and gets them on its next write
         let old = parse_remembered("claude\t/home/you\nbad name\t/x\n");
-        assert_eq!(old, vec![Remembered { name: "claude".into(), dir: "/home/you".into(), session: String::new(), command: String::new() }]);
+        assert_eq!(old, vec![Remembered { name: "claude".into(), dir: "/home/you".into(), session: String::new(), command: String::new(), extra: Vec::new() }]);
         // (an agent with a program of its own keeps it, with no session id before it)
-        let dsh = Remembered { name: "wailmer".into(), dir: "/w".into(), session: String::new(), command: "pingpong-dsh run wailmer /w".into() };
-        let new = vec![Remembered { name: "desk-1".into(), dir: "/home/you/my dir".into(), session: id.clone(), command: String::new() }, old[0].clone(), dsh];
+        let dsh = Remembered { name: "wren".into(), dir: "/w".into(), session: String::new(), command: "pingpong-dsh run wren /w".into(), extra: vec![("keep-env".into(), "DEEPSEEK_API_KEY".into())] };
+        let new = vec![Remembered { name: "desk-1".into(), dir: "/home/you/my dir".into(), session: id.clone(), command: String::new(), extra: vec![("keep-env".into(), "GH_TOKEN".into()), ("sandbox".into(), "edit,no-net".into())] }, old[0].clone(), dsh];
         assert_eq!(parse_remembered(&remembered_text(&new)), new);
         // (asked for now wins; else what it ran before; a tab or a newline can't break the file)
         assert_eq!((own_command(Some(" a\tb "), Some("c")), own_command(None, Some("c")), own_command(None, None)), ("a b".to_string(), "c".to_string(), String::new()));
         assert!(restarted("desk-1").contains("\"desk-1\"") && restarted("desk-1").contains("pingpong inbox"));
+    }
+
+    #[test]
+    fn claude_code_keeps_its_sign_in_and_other_programs_only_what_is_named() {
+        let claude = Launch::Claude { bypass: true };
+        let sign_in = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"];
+        for n in sign_in {
+            assert!(!crate::redact::drops(n, &claude.keeps("")) && !crate::redact::drops(n, &claude.keeps("GH_TOKEN")), "{n}");
+            assert!(crate::redact::drops(n, &Launch::Other("aider".into()).keeps("GH_TOKEN")), "{n}");
+        }
+        assert!(crate::redact::drops("OPENAI_API_KEY", &claude.keeps("")) && !crate::redact::drops("GH_TOKEN", &claude.keeps("GH_TOKEN")));
+        let said = env_text(&["ANTHROPIC_API_KEY".into()], &[]);
+        assert!(said.contains("given: ANTHROPIC_API_KEY; left out: none set here"), "{said}");
     }
 
     /// The launch line, with a stand-in claude that prints what it was given.
@@ -7249,6 +8191,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         // the hook is JSON Claude Code reads, and asks for the notebook after a compaction and a resume
         assert!(NOTES_HOOK.contains("\"compact\"") && NOTES_HOOK.contains("\"resume\"") && NOTES_HOOK.contains("pingpong notes --handed"));
+        assert!(NOTES_HOOK.contains(r#"{"type":"command","command":"pingpong audit --record"}"#));
         assert_eq!(NOTES_HOOK.matches('{').count(), NOTES_HOOK.matches('}').count());
     }
 
@@ -7263,20 +8206,23 @@ mod tests {
         std::fs::write(bin.join("claude"), "#!/bin/sh\nprintf '%s|' \"$@\"\n").unwrap();
         std::fs::set_permissions(bin.join("claude"), std::fs::Permissions::from_mode(0o755)).unwrap();
         let id = new_session_id();
-        let launch_with = |flag: &str| {
+        let launch_as = |flag: &str, model: &str| {
             let out = Command::new("sh")
-                .args(["-c", LAUNCH, "desk-9", &id, "NOTE", "WELCOME", flag, "HOOKS"])
+                .args(["-c", LAUNCH, "desk-9", &id, "NOTE", "WELCOME", flag, "HOOKS", model])
                 .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
                 .env("CLAUDE_CONFIG_DIR", dir.join("config"))
                 .output()
                 .unwrap();
             String::from_utf8_lossy(&out.stdout).to_string()
         };
+        let launch_with = |flag| launch_as(flag, "");
         let launch = || launch_with(BYPASS_FLAG);
+        assert_eq!(launch_as("", "claude-opus-5-6[1m]"), format!("--remote-control|desk-9|--settings|HOOKS|--session-id|{id}|--model|claude-opus-5-6[1m]|WELCOME|"));
         assert_eq!(launch_with(""), format!("--remote-control|desk-9|--settings|HOOKS|--session-id|{id}|WELCOME|"), "permission checks asked: no flag");
         assert_eq!(launch(), format!("--remote-control|desk-9|--dangerously-skip-permissions|--settings|HOOKS|--session-id|{id}|WELCOME|"));
         std::fs::write(projects.join(format!("{id}.jsonl")), "{}\n").unwrap();
         assert_eq!(launch(), format!("--remote-control|desk-9|--dangerously-skip-permissions|--settings|HOOKS|--resume|{id}|NOTE|"));
+        assert_eq!(launch_as("", "claude-haiku-5-5"), format!("--remote-control|desk-9|--settings|HOOKS|--resume|{id}|--model|claude-haiku-5-5|NOTE|"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -7335,6 +8281,9 @@ mod tests {
         assert_eq!(missing_text(false, true, true, ("claude", true), true, true), None);
         let no_wsl = missing_text(true, false, false, ("claude", false), false, true).unwrap();
         assert!(no_wsl.contains("wsl --install") && !no_wsl.contains("tmux inside"), "{no_wsl}");
+        // (and the way without WSL, with a link to a heading that's there)
+        assert!(no_wsl.contains("pp listen NAME") && no_wsl.ends_with("docs/agents-any-program.md#an-agent-in-windows-without-wsl"), "{no_wsl}");
+        assert!(include_str!("../docs/agents-any-program.md").contains("\n### An agent in Windows, without WSL\n"));
         let all = missing_text(true, true, false, ("claude", false), false, true).unwrap();
         assert!(all.contains("tmux inside WSL") && all.contains("Claude Code inside WSL") && all.contains("claude.ai/install.sh") && all.contains("pingpong inside WSL"), "{all}");
         let other = missing_text(false, true, true, ("aider", false), true, false).unwrap();

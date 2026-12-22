@@ -86,6 +86,7 @@ pub fn serve(rt: &tokio::runtime::Handle, tx: mpsc::Sender<Request>, wake: Arc<d
                         // its acting level, never through this channel: anything running as the user
                         // can reach it)
                         Ok((verb, _, _)) if verb == "root-answer" => Err("the phone's root-answer comes only from the phone page (the lead uses pingpong root-answer)".to_string()),
+                        Ok((verb, _, _)) if verb == "phone-answer" => Err("phone-answer comes only from the phone page".to_string()),
                         Ok((verb, tab, arg)) => {
                             let (reply, got) = tokio::sync::oneshot::channel();
                             if tx.send(Request { verb, tab, arg, reply }).is_err() {
@@ -177,10 +178,77 @@ pub fn call(verb: &str, tab: &str, arg: &[u8]) -> Result<String, String> {
         k => format!("the window's answer was cut off ({k}): run the command again"),
     })?;
     match answer.split_once('\n') {
+        // (the commands that say where a shared file is)
+        Some(("ok", body)) if cfg!(windows) && matches!(verb, "files" | "screen" | "chat" | "inbox" | "inbox-step" | "listen" | "board") => {
+            Ok(for_caller(body, &crate::chat::files_dir().display().to_string(), called_from_wsl))
+        }
         Some(("ok", body)) => Ok(body.to_string()),
         Some((first, _)) => Err(first.strip_prefix("error: ").unwrap_or(first).to_string()),
         None => Err("the window closed without answering (was it closing?): run the command again".into()),
     }
+}
+
+/// The window names shared files as WSL sees them, since the agents it starts on Windows run there. For
+/// one in Windows itself they're put back as Windows has them (`dir`: the folder they're in).
+fn for_caller(text: &str, dir: &str, from_wsl: impl FnOnce() -> bool) -> String {
+    let there = format!("{}/", crate::chat::wsl_path(dir));
+    if !text.contains(&there) || from_wsl() { text.to_string() } else { text.replace(&there, &format!("{dir}\\")) }
+}
+
+/// Whether this command was run from inside WSL, by the program that started it (wslhost.exe or
+/// wsl.exe). When that can't be told: yes, as the agents pingpong starts are.
+#[cfg(windows)]
+fn called_from_wsl() -> bool {
+    #[repr(C)]
+    struct Entry {
+        size: u32,
+        usage: u32,
+        id: u32,
+        heap: usize,
+        module: u32,
+        threads: u32,
+        parent: u32,
+        priority: i32,
+        flags: u32,
+        exe: [u16; 260],
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateToolhelp32Snapshot(flags: u32, id: u32) -> isize;
+        fn Process32FirstW(snapshot: isize, entry: *mut Entry) -> i32;
+        fn Process32NextW(snapshot: isize, entry: *mut Entry) -> i32;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+    let mut all: Vec<(u32, u32, String)> = Vec::new();
+    // SAFETY: Entry is laid out as PROCESSENTRY32W and says its own size; the handle is checked, and closed once
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(2, 0); // (TH32CS_SNAPPROCESS)
+        if snapshot == -1 {
+            return true;
+        }
+        let mut e: Entry = std::mem::zeroed();
+        e.size = std::mem::size_of::<Entry>() as u32;
+        let mut more = Process32FirstW(snapshot, &mut e);
+        while more != 0 {
+            let end = e.exe.iter().position(|c| *c == 0).unwrap_or(e.exe.len());
+            all.push((e.id, e.parent, String::from_utf16_lossy(&e.exe[..end])));
+            more = Process32NextW(snapshot, &mut e);
+        }
+        CloseHandle(snapshot);
+    }
+    started_by_wsl(&all, std::process::id())
+}
+
+#[cfg(not(windows))]
+fn called_from_wsl() -> bool {
+    true
+}
+
+/// `called_from_wsl`, from every process's id, its parent's and its program.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn started_by_wsl(all: &[(u32, u32, String)], me: u32) -> bool {
+    let parent = all.iter().find(|(id, ..)| *id == me).map(|(_, parent, _)| *parent);
+    all.iter().find(|(id, ..)| Some(*id) == parent).is_none_or(|(.., exe)| exe.to_lowercase().starts_with("wsl"))
 }
 
 pub const HELP: &str = "pingpong: with nothing after it, opens the window (or brings the open one forward). With a
@@ -251,6 +319,12 @@ The chat (shared with the pingpong on your other machine) and the agents:
   pingpong order NAME --now TEXT...  urgent: typed into the agent at once, while it works too (never over a
                                      dialog or a question); in the window, !@NAME TEXT. A program agent
                                      (--turns, --run) has no way in mid-run: it gets it when it next takes input
+  pingpong order NAME --priority high|normal|low TEXT...   which goes first when orders wait for a slot
+                                     (Settings: how many agents work at once, how much memory stays
+                                     free); it's on the front of the order's text
+  pingpong order any --needs edits,runs,images TEXT...   to the least busy agent known to do all of
+                                     these (or network, tools, streaming, midjob: see pingpong caps);
+                                     it says which
   pingpong inbox                     (an agent) print the messages waiting for you in full, and mark them read
   pingpong listen NAME [--timeout S] wait for the next message for NAME, print it (marked read) and exit;
                                      for a session pingpong didn't start: while it listens now and then
@@ -266,9 +340,19 @@ The chat (shared with the pingpong on your other machine) and the agents:
   pingpong stop all                  interrupt every agent on both machines (you, or the lead)
   pingpong agents                    the agents running on this machine
   pingpong model TEXT...             (an agent) say which model it runs on: the highest gets a star
+  pingpong stats [--since 7d] [--by agent|kind|provider] [--json]
+                                     how the work went: how tasks ended, how long they took, what was done
+                                     again, what waited, and what needed you
+  pingpong caps [NAME] [--json]      what the agents can do (edit files, run commands, see pictures, how
+                                     much context...) and how that's known; with NAME, all of it
+  pingpong caps set KEY=VALUE...     (an agent) say it of itself, where pingpong can't know: images=yes
+                                     context=200k; KEY= takes one back
   pingpong done [ID] SUMMARY         (an agent) close a task: the order with that id, or with no id its
   pingpong failed [ID] WHY           only open one (two or more open: refused, listing their ids); shown
-                                     in the chat and the board's Tasks list
+                                     in the chat and the board's Tasks list. A task that changed files
+                                     is done only with a report after the summary: --tests \"WHICH RAN\"
+                                     --results \"WHICH PASSED, WHICH FAILED\" --unverified \"WHAT WASN'T
+                                     CHECKED\" (pingpong task ID shows it). --no-report: the person only
   pingpong blocked [ID] WHY          (an agent) say a task is stuck: it stays open, marked blocked, and
                                      whoever gave it is told; done, failed or anything you say clears it
   pingpong drop ID [WHY]             take back a task you gave (whoever gave it, not its agent): it's
@@ -276,11 +360,15 @@ The chat (shared with the pingpong on your other machine) and the agents:
   pingpong dismiss ID [WHY]          (you, or the lead) close any open task, whoever gave it or holds it:
                                      it's closed as dismissed, said in the chat, and its agent is told to
                                      stop work on it
-  pingpong claim AREA [NOTE]         say you're working on AREA (a path such as src/app.rs or a folder, or a
-                                     name such as release-notes) for 12 hours: refused, naming who, when
+  pingpong reassign ID NAME          (whoever gave it, you or the lead) give the task of an agent that
+                                     isn't running any more to NAME: the same words, as a new task
+  pingpong claim AREA... [NOTE]      say you're working on AREA (a path such as src/app.rs or a folder, or a
+                                     name such as release-notes; several files at once) until the task
+                                     you're on closes, 12 hours at most: refused, naming who, when
                                      someone else holds it or something in it or around it (--anyway:
                                      share it). pingpong unclaim [AREA] lets it go (no AREA: all of yours);
-                                     pingpong claims lists who holds what
+                                     pingpong claims lists who holds what,
+                                     and the files two agents have both changed
   pingpong queue [--json]            the merge queue, oldest first: each ready branch with how its checks
                                      went
   pingpong queue show BRANCH-or-ID [--json]
@@ -307,6 +395,9 @@ The chat (shared with the pingpong on your other machine) and the agents:
                                      window or on the phone page (or, after a wait, the lead), it runs once through
                                      sudoplz, and what it printed comes back to the agent. Linux only;
                                      Settings turns it on (off by default)
+  pingpong rules [--project DIR]     who says yes to what (merge, push, release, install...) in this
+                                     folder's project, and by which rule
+  pingpong approve ID run|refuse WHY (the lead) answer a step that a rule leaves to the lead
   pingpong root-answer ID run|refuse WHY   (the lead) answer a root command for the user, once they
                                      haven't for the minutes Settings give (10); never your own; said
                                      in the chat with WHY
@@ -347,26 +438,63 @@ The chat (shared with the pingpong on your other machine) and the agents:
                                      the branch, a decision, what's next. It's handed back to you then
   pingpong note --drop N | --clear   take line N out of the notebook, or empty it
   pingpong notes                     (an agent) your notebook, numbered
-  pingpong agent start NAME [DIR] [--bypass | --ask] [--run \"COMMAND\" | --turns \"COMMAND\"]
+  pingpong audit [NAME] [--since 2h] [--task ID]
+                                     what Claude Code agents' tools did, from audit.log in the settings
+                                     folder: time, agent, open task, tool, command or file paths, ok or
+                                     fail. --since takes a span like 2h, 30m or 90s; --task one task.
+                                     --record reads a hook's JSON from standard input (run by the tool hook)
+  pingpong cost [--by task|agent|project|model] [--since 1d] [--json]
+                                     what this machine's agents used (tokens) and what it cost, over the
+                                     last 7 days or --since: reported by the provider, estimated from a
+                                     table of prices, covered by a subscription, or unknown
+  pingpong cost add NAME in=1200 out=300 [cached=900] [model=NAME] [usd=0.004]
+                                     (a program's own agent) what one answer used, where pingpong can't
+                                     know: cached= is part of in=; usd= what the provider said it cost
+  pingpong changes [ID|NAME] [--json]
+                                     which files an agent changed for a task (its edit tools' files, and
+                                     what git shows changed meanwhile where it ran shell commands): of
+                                     task ID, of NAME's open tasks, or of all open ones on this machine
+  pingpong agent start NAME [DIR] [--bypass | --ask] [--approve on|off] [--run \"COMMAND\" | --turns \"COMMAND\"]
+                                     [--keep-env NAME[,NAME]] [--mem 4G] [--procs 512] [--minutes 30] [--retries 2]
+          [--sandbox read|edit|none [--no-net]]
   pingpong agent start NAME --role ROLE   start an agent as a saved role, and order it the role's brief
   pingpong role save ROLE --dir DIR [--run \"C\" | --turns \"C\"] [--bypass | --ask] [--brief TEXT | --brief-file FILE]
                                      keep an agent's setup under a name; pingpong role list, pingpong role drop ROLE
                                      start an agent in a tmux session, in DIR (or here): the program set
                                      in Settings, or Claude Code when none is (a Remote Control session;
                                      --bypass/--ask, for Claude Code only, override Settings' permission
-                                     checks).
+                                     checks). --approve (Claude Code only, on unless you say off, kept
+                                     with its name): whether the steps listed in Settings (git push,
+                                     rm outside its folder...) wait for your yes.
                                      --run: this agent's own program instead (any that reads a line and
                                      answers with pingpong say); kept with its name, so a restart of the
                                      agent or the machine runs it again. --turns: a program run once per
                                      message, the message its last argument, what it prints said in the
-                                     chat (--turns \"claude -p --continue\"): it runs as pingpong turns
+                                     chat (--turns \"claude -p --continue\"): it runs as pingpong turns.
+                                     --keep-env: environment variables it's given though their names
+                                     end in _API_KEY, _TOKEN or _SECRET (the others are left out,
+                                     but Claude Code's own sign-in); kept with its name too.
+                                     --sandbox read|edit [--no-net]: the program runs in a sandbox (Linux,
+                                     with bubblewrap): edit writes only in DIR, read writes nothing of
+                                     yours; your keys, pingpong's settings and the other agents' folders
+                                     are hidden. Kept with its name; --sandbox none takes it away.
+                                     --model-command \"C\": what switches the program's model, the model
+                                     added at its end: typed in for --run, run for --turns
+                                     --mem, --procs: the most memory, and processes and threads, it and
+                                     all it starts may use (Linux and WSL): over it, the agent is stopped
+                                     and the chat says why. --minutes: the longest one --turns run may
+                                     take. Over Settings' caps, kept with its name; off: no cap.
+                                     --retries: how often a --turns run that crashed without an answer, or
+                                     passed its time limit, is started again (none unless you say)
   pingpong agent start NAME --workspace REPO BRANCH
                                      the same, in a workspace of its own made first (see pingpong
                                      workspace new): a new branch and worktree for its task
   pingpong turns NAME COMMAND...     what such an agent's session runs: reads the messages typed in, runs
                                      COMMAND for each, says the answer as NAME; reports get no answer
   pingpong agent check               what an agent here would run, and what's missing for it (tmux,
-                                     the agent's program, WSL on Windows), with how to get it
+                                     the agent's program, WSL on Windows), with how to get it; and which
+                                     of the environment's secrets it's given
+  pingpong agent model NAME MODEL    switch the model an agent runs on (/model @name MODEL in the chat)
   pingpong agent rename OLD NEW      give an agent a new name, and tell it so (/rename @old new in the chat)
   pingpong agent attach NAME         open the agent's own terminal in a tab (the same as clicking it
                                      under Agents in the window), on whichever machine it runs
@@ -465,6 +593,13 @@ pub fn client(args: &[String]) -> i32 {
         eprintln!("pingpong: {e}");
         1
     };
+    // what runs in the session of an agent in a sandbox; and in there, all but a few go out through it
+    if args.first().is_some_and(|a| a == "sandbox-run") {
+        return crate::sandbox::run(&args[1..]);
+    }
+    if crate::sandbox::inside() && !args.first().is_some_and(|a| ["turns", "help", "--help", "-h", "instructions", "env"].contains(&a.as_str())) {
+        return crate::sandbox::forward(args);
+    }
     let mut args: Vec<String> = args.to_vec();
     // (the words as given: build's command and workspace's options are its own, whatever they say)
     let raw = args.clone();
@@ -504,13 +639,23 @@ pub fn client(args: &[String]) -> i32 {
     // (pingpong order NAME --after ID TEXT: the order waits until that task is done)
     // (pingpong order NAME --now TEXT: typed into the agent at once, while it works too; the two in
     // either order: taking one moves the next into the first three words)
-    let (mut after, mut now) = (None, false);
-    for _ in 0..2 {
+    // (--priority high|normal|low; --needs WHAT, for the agent called any: whoever can do WHAT)
+    let (mut after, mut now, mut priority, mut needs) = (None, false, None, None);
+    for _ in 0..4 {
         if ordering {
+            priority = priority.or_else(|| take("--priority", true));
+            needs = needs.or_else(|| take("--needs", true));
             after = after.or_else(|| take("--after", true));
             now |= take("--now", false).is_some();
         }
     }
+    if now && priority.is_some() {
+        return fail("--now or --priority, not both: an urgent order goes before all of them".into());
+    }
+    let priority = match priority.as_deref().map(crate::schedule::Priority::read) {
+        Some(None) => return fail("--priority is high, normal or low".into()),
+        given => given.flatten().unwrap_or(crate::schedule::Priority::Normal),
+    };
     if now && after.is_some() {
         return fail("--now or --after, not both: one goes at once, the other waits".into());
     }
@@ -622,6 +767,8 @@ pub fn client(args: &[String]) -> i32 {
         // pingpong task ID [--json]: one task's story (read-only)
         "task" if tab.is_empty() || tab.starts_with('-') => Err("pingpong task ID: which task? (pingpong tasks lists the open ones with their ids)".to_string()),
         "task" => call(verb, "", format!("{tab}{}", if json { "\njson" } else { "" }).as_bytes()),
+        // (its --by isn't chat's)
+        "stats" => crate::stats::client(&own_words("stats"), json),
         // pingpong search WORDS [--board]: the matching chat lines (or the board's posts)
         "search" => {
             let words: Vec<&String> = args[1..].iter().filter(|a| *a != "--board").collect();
@@ -633,10 +780,30 @@ pub fn client(args: &[String]) -> i32 {
         // pingpong blocked [ID] WHY: the task stays open, marked blocked, and whoever gave it is told
         // claims, the merge queue, reminders, dropping a task: the window works them out (the words
         // go a line each, so a branch or an id stays one word)
-        "claim" | "unclaim" | "claims" | "ready" | "queue" | "merged" | "sendback" | "remind" | "every" | "drop" | "dismiss" | "needs" => {
+        "claim" | "unclaim" | "claims" | "ready" | "queue" | "merged" | "sendback" | "remind" | "every" | "drop" | "dismiss" | "reassign" | "needs" => {
             let mut words: Vec<String> = args[1..].to_vec();
             if json {
                 words.push("--json".into());
+            }
+            // (files named one after another are each claimed; what follows them is the note. Where they
+            // are is worked out here: the window may be on Windows, and the files in WSL)
+            if matches!(verb, "claim" | "unclaim") {
+                let anyway = words.iter().any(|w| w == "--anyway");
+                words.retain(|w| w != "--anyway");
+                if words.first().is_some_and(|w| !w.trim().is_empty()) {
+                    let cwd = std::env::current_dir().unwrap_or_default();
+                    let more = if verb == "claim" { words[1..].iter().take_while(|w| cwd.join(w.as_str()).is_file()).count() } else { 0 };
+                    let mut repo = String::new();
+                    for w in &mut words[..=more] {
+                        (*w, repo) = crate::claims_files::area(w, &cwd.display().to_string());
+                    }
+                    if verb == "claim" {
+                        words.insert(0, format!("@files={}:{repo}", more + 1));
+                    }
+                }
+                if anyway {
+                    words.push("--anyway".into());
+                }
             }
             // (a repository with .pingpong-checks runs its command on ready, in a worktree of its own)
             let repo = crate::checks::repo_root(&std::env::current_dir().unwrap_or_default());
@@ -680,7 +847,18 @@ pub fn client(args: &[String]) -> i32 {
             }
         }
         "done" | "failed" | "blocked" if from.is_empty() => Err(format!("pingpong {verb} is for an agent with a task (--from NAME)")),
-        "done" | "failed" | "blocked" => call("close-task", verb, format!("{from}\n{}", args[1..].join(" ")).as_bytes()),
+        "done" | "failed" | "blocked" => {
+            let said = if verb == "done" { crate::report::done(&args[1..], &from) } else { call("close-task", verb, format!("{from}\n{}", args[1..].join(" ")).as_bytes()) };
+            // (which files it changed, now: later git shows what has become of them since)
+            if let (Ok(said), "done" | "failed") = (&said, verb) {
+                crate::changes::keep(said);
+            }
+            said
+        }
+        // what the agents used and what it cost: read here, on their machine (its --by isn't chat's)
+        "cost" => crate::cost::client(&own_words("cost"), &from, json),
+        // which files each task's agent changed: worked out here, on the agent's machine
+        "changes" => crate::changes::client(&args[1..], &from, json),
         // (a link, or a file that's there, is opened on the other machine; anything else names a saved connection)
         "open" if crate::clip::safe_url(&tab) || tab.contains("://") || local_file(&tab).is_some() => {
             let what = local_file(&tab).map(|p| p.display().to_string()).unwrap_or_else(|| tab.clone());
@@ -718,9 +896,16 @@ pub fn client(args: &[String]) -> i32 {
         },
         "say" => call("post", "say", format!("{from}\n\n{}", args[1..].join(" ")).as_bytes()),
         "order" => need_agent("pingpong order NAME TEXT").and_then(|_| {
+            let to = match needs.as_deref().map(crate::schedule::read_needs) {
+                Some(_) if tab != "any" => return Err("--needs picks the agent: pingpong order any --needs edits,images TEXT".into()),
+                Some(needs) => format!("any {}", needs?.join(",")),
+                None => tab.clone(),
+            };
+            // (an order without words stays one: refused, not sent as a priority alone)
+            let rest = if rest.trim().is_empty() { rest } else { priority.text(&rest) };
             let text = after.as_deref().map(|id| crate::chat::after_text(id, &rest)).unwrap_or(rest);
             let text = if now { crate::chat::urgent_text(&text) } else { text };
-            call("post", "order", format!("{from}\n{tab}\n{text}").as_bytes())
+            call("post", "order", format!("{from}\n{to}\n{text}").as_bytes())
         }),
         "stop" | "kill" => need_agent(&format!("pingpong {verb} NAME")).and_then(|_| call("post", verb, format!("{from}\n{tab}\n").as_bytes())),
         // pingpong ask QUESTION -- CHOICE...: the question, then a choice an argument (none: free text)
@@ -750,10 +935,19 @@ pub fn client(args: &[String]) -> i32 {
         "root" if from.is_empty() => Err("pingpong root is for an agent, to ask the user for one root command (--from NAME)".into()),
         "root" => {
             let words = &args[1..];
-            crate::chat::root_words(words).and_then(|_| call("root", &from, words.join("\n").as_bytes()))
+            let here = std::env::current_dir().unwrap_or_default().display().to_string();
+            let rule = crate::rules::Rules::of(&[&here]).root(&from);
+            match rule {
+                Some(v) if v.who == crate::rules::Who::Nobody => Err(format!("the rules let nobody run a root command here ({}): nothing was asked", v.why)),
+                // (whose yes it takes goes first, in a word no command can have in front: it starts with a -)
+                rule => crate::chat::root_words(words).and_then(|_| call("root", &from, format!("{}{}", rule.map_or(String::new(), |v| format!("--{}\n", v.who)), words.join("\n")).as_bytes())),
+            }
         }
         "model" if from.is_empty() => Err("pingpong model is for an agent to say what it runs on (--from NAME)".into()),
         "model" => call("post", "model", format!("{from}\n{from}\n{}", args[1..].join(" ")).as_bytes()),
+        "caps" if tab == "set" && from.is_empty() => Err("pingpong caps set is for an agent to say what it can do (--from NAME)".into()),
+        "caps" if tab == "set" => crate::caps::declared_text(&args[2..]).and_then(|text| call("caps", &from, text.as_bytes())),
+        "caps" => call("caps", "", format!("{}\n{}", tab.trim_start_matches('@').to_lowercase(), if json { "json" } else { "" }).as_bytes()),
         "chat" => {
             // (-n and --by in any order: whichever wasn't among the first words is still here)
             let (mut lines, mut by) = (lines, by);
@@ -802,6 +996,25 @@ pub fn client(args: &[String]) -> i32 {
             let who = if from.is_empty() { crate::chat::own_name().unwrap_or_default() } else { from.clone() };
             let text = if who.is_empty() { String::new() } else { call("inbox-step", &who, b"").unwrap_or_default() };
             Ok(if text.trim().is_empty() { String::new() } else { format!("{{\"hookSpecificOutput\":{{\"hookEventName\":\"{}\",\"additionalContext\":{}}}}}\n", if args.get(2).is_some_and(|e| e == "PostToolUseFailure") { "PostToolUseFailure" } else { "PostToolUse" }, crate::chat::json_str(&format!("Messages from pingpong's chat, arrived while you work (they are read now; see your standing instructions for what to do mid-job):\n{text}"))) })
+        }
+        // (Claude Code's hook before each shell command: see approve.rs)
+        "approve" if tab == "--check" => {
+            let who = if from.is_empty() { crate::chat::own_name().unwrap_or_default() } else { from.clone() };
+            Ok(crate::approve::check(&who))
+        }
+        "approve" if crate::chat::own_name().is_some_and(|own| own != from) => Err(format!("in {}'s session, --from must be {0} (it was {from})", crate::chat::own_name().unwrap_or_default())),
+        "approve" => match (args.get(1), args.get(2)) {
+            (Some(id), Some(choice)) if !from.is_empty() => call("step-lead", id, format!("{from}\n{choice}\n{}", args[3..].join(" ")).as_bytes()),
+            _ => Err("pingpong approve ID run|refuse \"why\" (the lead, where a rule leaves a step to it: pingpong rules)".into()),
+        },
+        "rules" => {
+            let here = std::env::current_dir().unwrap_or_default().display().to_string();
+            let dir = match (args.get(1).map(String::as_str), args.get(2)) {
+                (None, _) => Ok(crate::chat::wsl_path(&here)),
+                (Some("--project"), Some(d)) if args.len() == 3 => Ok(crate::claims_files::whole(d, &crate::chat::wsl_path(&here))),
+                _ => Err("pingpong rules [--project DIR]: who says yes to what there".to_string()),
+            };
+            dir.map(|d| crate::rules::shown(&crate::rules::Rules::of(&[&d]), &from, &crate::config::Config::load().settings.approve_steps))
         }
         "inbox" if from.is_empty() => Err("pingpong inbox is for an agent: whose? (--from NAME)".into()),
         "inbox" => call("inbox", &from, b""),
@@ -881,6 +1094,8 @@ pub fn client(args: &[String]) -> i32 {
                 _ => fail("pingpong turns NAME COMMAND...: each message for NAME is one run of COMMAND with the message as its last argument; what it prints is said in the chat as NAME".into()),
             };
         }
+        // what runs beside an agent that has a memory or process cap
+        "limits" => return crate::limits::client(&own_words("limits")),
         "agents" => Ok(crate::chat::agents().iter().map(|a| format!("{a}\n")).collect()),
         // an agent's notebook: kept on its own machine, beside the settings (no window needed)
         "note" => crate::chat::note(&crate::chat::notes_dir(), &from, &args[1..], &chrono::Local::now().format("%-d %b %H:%M").to_string()),
@@ -891,6 +1106,57 @@ pub fn client(args: &[String]) -> i32 {
                 let notes = crate::chat::notes_shown(&crate::chat::notes_dir(), &from, tab == "--handed");
                 // handed back after a compaction or a restart: with where it stood, which it didn't have to write down
                 Ok(if tab == "--handed" { notes + &handed_state(&from, call("tasks", "", format!("agent {from}").as_bytes()).ok(), git_state()) } else { notes })
+            }
+        }
+        // the audit log: every Claude Code tool call of an agent (written by its hook), read back here;
+        // no window needed (the log is beside the settings)
+        "audit" => {
+            let usage = "pingpong audit [NAME] [--since 2h] [--task ID]";
+            let words = &args[1..];
+            if words.iter().any(|w| w == "--record") {
+                if words.len() != 1 {
+                    return fail("pingpong audit --record reads a tool hook's JSON from standard input and takes no other words".into());
+                }
+                let agent = if from.is_empty() { "unknown".to_string() } else { from.clone() };
+                let mut text = String::new();
+                if let Err(e) = std::io::stdin().read_to_string(&mut text) {
+                    return fail(format!("reading the tool hook's JSON from standard input: {e}"));
+                }
+                let task = crate::audit::open_task_id(&agent);
+                let now = crate::chat::now();
+                let noted = crate::audit::record_hook(&text, &agent, &task, now, &crate::audit::audit_path());
+                // (a file it wrote: the window tells who else is on it)
+                if let (Ok(true), Some((_, path)), false) = (noted.as_ref().map(|e| e.ok), crate::claims_files::written(&text), from.is_empty()) {
+                    // (on Windows the agents, and their temporary folder, are WSL's)
+                    let temp = if cfg!(windows) { "/tmp".into() } else { std::env::temp_dir() };
+                    if !std::path::Path::new(&path).starts_with(temp) {
+                        let at = crate::claims_files::place(&path);
+                        let _ = call("wrote", &from, format!("{task}\n{}\n{}\n{}", at.repo, at.copy, at.path).as_bytes());
+                    }
+                }
+                noted.map(|_| String::new())
+            } else {
+                let (mut name, mut since, mut task): (Option<String>, Option<u64>, Option<String>) = (None, None, None);
+                let mut it = words.iter();
+                while let Some(a) = it.next() {
+                    match a.as_str() {
+                        "--since" => match it.next() {
+                            Some(v) => match crate::chat::parse_span(v) {
+                                Some(secs) => since = Some(secs),
+                                None => return fail(format!("pingpong audit --since wants a span like 2h, 30m or 90s, not '{v}'")),
+                            },
+                            None => return fail(format!("{usage}: --since wants a span like 2h, 30m or 90s")),
+                        },
+                        "--task" => match it.next() {
+                            Some(v) => task = Some(v.clone()),
+                            None => return fail(format!("{usage}: --task wants a task id")),
+                        },
+                        w if w.starts_with('-') => return fail(usage.into()),
+                        _ if name.is_some() => return fail(usage.into()),
+                        w => name = Some(w.to_string()),
+                    }
+                }
+                crate::audit::query(&crate::audit::audit_path(), name.as_deref(), since, task.as_deref(), crate::chat::now()).map(|entries| crate::audit::shown(&entries))
             }
         }
         // what an agent's terminal shows now: here straight from tmux, or through the window from the
@@ -992,6 +1258,11 @@ pub fn client(args: &[String]) -> i32 {
                     None => None,
                 };
                 let asked = rest.iter().position(|a| a == "--bypass" || a == "--ask").map(|i| rest.remove(i).trim_start_matches('-').to_string());
+                // --sandbox read|edit|none, --net or --no-net: kept with its name too
+                let sandbox = match crate::sandbox::asked(&mut rest) {
+                    Ok(s) => s,
+                    Err(e) => return fail(e),
+                };
                 // --run COMMAND: this agent's own program, kept with its name (a restart runs it again)
                 let command = match rest.iter().position(|a| a == "--run") {
                     Some(i) if i + 1 < rest.len() => { rest.remove(i); Some(rest.remove(i)) }
@@ -1000,9 +1271,43 @@ pub fn client(args: &[String]) -> i32 {
                 };
                 // --turns COMMAND: a program run once per message (pingpong turns), as this agent's own
                 let command = match rest.iter().position(|a| a == "--turns") {
-                    Some(i) if i + 1 < rest.len() => { rest.remove(i); Some(format!("pingpong turns {name} {}", rest.remove(i))) }
+                    Some(i) if i + 1 < rest.len() => { rest.remove(i); Some(crate::adapter::Turns::command(name, &rest.remove(i))) }
                     Some(_) => return fail("pingpong agent start NAME [DIR] --turns \"COMMAND\": which command?".into()),
                     None => command,
+                };
+                // --approve on|off: whether its destructive steps wait for the user's yes, kept with its name
+                let approve = match rest.iter().position(|a| a == "--approve") {
+                    Some(i) => match rest.get(i + 1).map(String::as_str) {
+                        Some(v @ ("on" | "off")) => { let on = v == "on"; rest.drain(i..i + 2); Some(on) }
+                        _ => return fail("pingpong agent start NAME [DIR] --approve on|off".into()),
+                    },
+                    None => None,
+                };
+                if approve == Some(true) && command.is_some() {
+                    return fail("--approve on works for Claude Code agents only (not with --run or --turns)".into());
+                }
+                // --model-command COMMAND: how its program's model is switched, kept with its name (see Adapter::set_model)
+                let model_command = match rest.iter().position(|a| a == "--model-command") {
+                    Some(i) if i + 1 < rest.len() => { rest.remove(i); Some(rest.remove(i)) }
+                    Some(_) => return fail("pingpong agent start NAME [DIR] --model-command \"COMMAND\": which command?".into()),
+                    None => None,
+                };
+                // --keep-env NAME[,NAME]: secrets of the environment this agent is given (the rest are dropped)
+                let keep = match rest.iter().position(|a| a == "--keep-env") {
+                    Some(i) if i + 1 < rest.len() => {
+                        rest.remove(i);
+                        match crate::redact::keep_names(&rest.remove(i)) {
+                            Ok(names) => Some(names),
+                            Err(why) => return fail(why),
+                        }
+                    }
+                    Some(_) => return fail("pingpong agent start NAME [DIR] --keep-env NAME[,NAME]: which variables?".into()),
+                    None => None,
+                };
+                // --mem 4G, --procs 512, --minutes 30: its own caps, over the settings (kept with its name)
+                let limits = match crate::limits::take_flags(&mut rest) {
+                    Ok(l) => l,
+                    Err(e) => return fail(e),
                 };
                 // --workspace REPO BRANCH: a branch and worktree of its own, made first, and the agent started in it
                 let made = match rest.iter().position(|a| a == "--workspace") {
@@ -1022,11 +1327,19 @@ pub fn client(args: &[String]) -> i32 {
                 let (role_asked, role_command) = role.as_ref().map(|r| crate::chat::role_launch(r, name)).unwrap_or_default();
                 let (asked, command) = (asked.or(role_asked), command.or(role_command));
                 let dir = made.as_ref().map(|(p, _)| p.clone()).or_else(|| rest.first().cloned()).or_else(|| role.as_ref().map(|r| r.dir.clone()).filter(|d| !d.is_empty())).or(here).unwrap_or_default();
-                if let Err(why) = crate::chat::start_as(name, &dir, asked.as_deref(), command.as_deref()) {
+                if let Err(why) = crate::chat::start_as(name, &dir, asked.as_deref(), command.as_deref(), keep.as_deref(), sandbox.as_deref(), limits) {
                     return fail(match &made {
                         Some((p, b)) => format!("{why} (its workspace {p} is kept: pingpong workspace done {b} removes it)"),
                         None => why,
                     });
+                }
+                if let Some(c) = model_command {
+                    crate::chat::remember_extra(name, "model-command", &c);
+                }
+                if let Some(on) = approve {
+                    if let Err(e) = crate::approve::set(name, on) {
+                        return fail(format!("{name} is starting, but --approve couldn't be kept: {e}"));
+                    }
                 }
                 // (the role's brief: its first order, from the person; it waits in the inbox until the agent is ready)
                 let brief = role.map(|r| r.brief).filter(|b| !b.is_empty());
@@ -1034,15 +1347,19 @@ pub fn client(args: &[String]) -> i32 {
                     Some(b) => call("post", "order", format!("\n{name}\n{b}").as_bytes()).map(|_| " Its brief is its first order.").unwrap_or(" (Its brief couldn't be ordered: is the window open?)"),
                     None => "",
                 };
-                Ok(format!("{}{name} is starting.{ordered} To see it: tmux attach -t pp-{name} (Ctrl+B then D leaves it running)\n", made.as_ref().map(|(p, _)| format!("Made its workspace: {p}\n")).unwrap_or_default()))
+                let without = crate::chat::started_without(name);
+                Ok(format!("{}{name} is starting.{ordered} To see it: tmux attach -t pp-{name} (Ctrl+B then D leaves it running)\n{without}", made.as_ref().map(|(p, _)| format!("Made its workspace: {p}\n")).unwrap_or_default()))
             }
             ("check", _) => Ok(crate::chat::check_shown()),
             ("attach", Some(name)) => call("attach", name, b""),
+            ("model", Some(_)) if !from.is_empty() => Err("only the user can switch an agent's model (pingpong model MODEL says what you run on)".into()),
+            ("model", Some(name)) if args.len() == 4 => call("post", "model", format!("\n{name}\n{}", args[3]).as_bytes()).map(|_| format!("{name}'s model is switched once it's idle: the chat says when.\n")),
+            ("model", _) => Err("pingpong agent model NAME MODEL".into()),
             ("rename", Some(old)) if args.len() == 4 => call("post", "rename", format!("{from}\n{old}\n{}", args[3]).as_bytes()),
             ("start", None) => Err("pingpong agent start NAME [DIR] [--bypass | --ask] [--run \"COMMAND\"]".into()),
             ("attach", None) => Err("pingpong agent attach NAME (pingpong status lists them)".into()),
             ("rename", _) => Err("pingpong agent rename OLD NEW".into()),
-            _ => Err("pingpong agent start NAME [DIR] [--bypass | --ask] [--run \"COMMAND\" | --turns \"COMMAND\"], pingpong agent check, pingpong agent attach NAME, or pingpong agent rename OLD NEW".into()),
+            _ => Err("pingpong agent start NAME [DIR] [--bypass | --ask] [--run \"COMMAND\" | --turns \"COMMAND\"], pingpong agent check, pingpong agent attach NAME, pingpong agent model NAME MODEL, or pingpong agent rename OLD NEW".into()),
         },
         // the other machine's pingpong, over ssh: its new lines (hex, or -) in, ours from line N out (hex)
         "chat-sync" => {
@@ -1149,6 +1466,24 @@ fn run(tab: &str, command: &str, quiet: f64, timeout: f64) -> Result<String, Str
 #[cfg(test)]
 mod tests {
     #[test]
+    fn an_agent_in_windows_is_shown_windows_paths() {
+        let dir = r"C:\Users\you\AppData\Roaming\pingpong\files";
+        let text = "a picture: /mnt/c/Users/you/AppData/Roaming/pingpong/files/7-a.png, and /mnt/c/Users/you/b.png\n";
+        assert_eq!(for_caller(text, dir, || true), text);
+        assert_eq!(for_caller(text, dir, || false), "a picture: C:\\Users\\you\\AppData\\Roaming\\pingpong\\files\\7-a.png, and /mnt/c/Users/you/b.png\n");
+        assert_eq!(for_caller("no file", dir, || panic!("asked for nothing")), "no file");
+    }
+
+    #[test]
+    fn a_command_run_from_wsl_is_told_by_what_started_it() {
+        let all = [(10, 4, "wslhost.exe"), (11, 10, "pp.exe"), (20, 4, "powershell.exe"), (21, 20, "pp.exe"), (31, 30, "pp.exe"), (41, 10, "cmd.exe"), (42, 41, "pp.exe")].map(|(id, parent, exe)| (id, parent, exe.to_string()));
+        assert!(started_by_wsl(&all, 11));
+        assert!(!started_by_wsl(&all, 21));
+        assert!(!started_by_wsl(&all, 42), "a Windows program run from WSL is in Windows all the same");
+        assert!(started_by_wsl(&all, 31) && started_by_wsl(&all, 99), "not known: as before");
+    }
+
+    #[test]
     fn help_for_one_command_and_a_nearest_guess() {
         let tasks = help_for("tasks").unwrap();
         assert!(tasks.starts_with("  pingpong tasks [--agent NAME]") && tasks.contains("--request ID: the whole request"), "{tasks}");
@@ -1156,11 +1491,13 @@ mod tests {
         let task = help_for("task").unwrap();
         assert!(task.starts_with("  pingpong task ID [--json]") && !task.contains("pingpong tasks"), "{task}");
         assert!(help_for("board").unwrap().lines().filter(|l| l.starts_with("  pingpong board")).count() > 3, "every entry of board");
+        let audit = help_for("audit").unwrap();
+        assert!(audit.contains("--since") && audit.contains("--task") && audit.contains("--record"), "{audit}");
         assert!(help_for("nothing-like-it").is_none());
         let names = command_names();
         assert!(names.contains(&"status") && names.contains(&"workspace") && !names.contains(&"[--agent"), "{names:?}");
         assert_eq!(edits("stauts", "status"), 2);
-        assert_eq!(meant("stauts"), " Did you mean pingpong status?");
+        assert_eq!(meant("stauts"), " Did you mean pingpong stats or pingpong status?");
         assert_eq!(meant("zzzzzzzz"), "");
         assert!(meant("taks").contains("pingpong tasks"));
     }

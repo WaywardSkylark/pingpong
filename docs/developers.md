@@ -4,9 +4,11 @@ How to build pingpong, try a build safely, run the tests, and where things are i
 
 ## Build
 
-You need [Rust](https://rustup.rs).
+You need [Rust](https://rustup.rs), git and a C compiler (Debian, Ubuntu: `sudo apt install git gcc libc6-dev`), and
+to run it, [these libraries](getting-started.md#what-linux-needs).
 
 ```sh
+git clone https://github.com/WaywardSkylark/pingpong && cd pingpong
 cargo build --release        # the programs are target/release/pingpong and pp (.exe on Windows)
 ```
 
@@ -43,6 +45,14 @@ under two names.
 run only when `PINGPONG_TEST_PORT` is set (the file's first lines say what else they need).
 `scripts/smoke.sh [BINARY]` runs a staging window with a fresh settings folder and a stand-in agent
 through the chat, tasks, board, files and phone page, and exits with the number of checks that failed.
+`scripts/sync-test.sh run [BINARY [BINARY_B]]` (Linux) runs two windows, each with its own home, settings,
+display and tmux socket, that swap chat over a private SSH server. It cuts the link, loses an answer,
+restarts each side and trims a `chat.log`, then checks that both sides have every line once, in order,
+and that nothing was sent again. With a second binary the two sides run different versions.
+`scripts/sync-test.sh once` sends everything again after restarts and checks that each message reaches
+its agent once, for an agent run per message and for one that reads its inbox. `scripts/sync-test.sh
+expiry` starts the windows on a chat with old tasks in it and checks that they expire and that it's said once; `expiry-off` does it with the machine that made them switched off, in 6 minutes.
+`scripts/sync-test.sh` alone lists the commands for doing the same step by step.
 
 ## Scripting
 
@@ -98,6 +108,16 @@ gives `{"tasks":[{"id","agent","machine","from","age","state","text","last","stu
 - `src/app.rs`: the window, with [egui]. Its state sits behind a lock and is looked after a few
   times a second whether or not the window is drawn (reconnecting, logs, the command).
 - `src/chat.rs`: the chat, tasks, the board, agents and their inboxes.
+- `src/cost.rs`: what agents used and what it cost, from session and usage files and the prices in `assets/models.toml`.
+- `src/stats.rs`: how the work went, worked out from the chat's lines: for the command, the window's Stats tab and
+  the phone's `/stats`.
+- `src/changes.rs`: which files an agent changed for a task, from the audit log and git.
+- `src/adapter.rs`: what differs between the kinds of agent (Claude Code, `--run`, `--turns`, `pingpong listen`): starting,
+  stopping, handing over a message, telling whether it's working. A new kind is one `impl Adapter` with its tests, and a
+  line in `KINDS`; the test-only `Kite` there is an example.
+- `src/schedule.rs`: which orders are handed over now and which wait (limits, priority, free memory), and which agent
+  `order any` picks.
+- `src/turns.rs`: what a `--turns` agent's session runs.
 - `src/phone.rs`: the phone page and the guest page.
 - `src/config.rs`: the saved connections, the settings and the colour themes.
 - `src/control.rs`: the `pingpong` command, and the window's side of it.
