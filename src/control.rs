@@ -846,6 +846,14 @@ pub fn client(args: &[String]) -> i32 {
                 _ => said,
             }
         }
+        "done" | "failed" | "blocked" if args[1..].iter().any(|a| a == "--help" || a == "-h") => {
+            help_for(verb).ok_or_else(|| format!("pingpong {verb}: there's no help for it (pingpong help)"))
+        }
+        "done" | "failed" | "blocked"
+            if args.get(1).is_some_and(|w| w.starts_with('-') && !(verb == "done" && ["--no-report", "--tests", "--results", "--unverified"].contains(&w.as_str()))) =>
+        {
+            Err(format!("pingpong {verb}: {} is not an option, so nothing was closed (pingpong help {verb})", args.get(1).map(String::as_str).unwrap_or_default()))
+        }
         "done" | "failed" | "blocked" if from.is_empty() => Err(format!("pingpong {verb} is for an agent with a task (--from NAME)")),
         "done" | "failed" | "blocked" => {
             let said = if verb == "done" { crate::report::done(&args[1..], &from) } else { call("close-task", verb, format!("{from}\n{}", args[1..].join(" ")).as_bytes()) };
