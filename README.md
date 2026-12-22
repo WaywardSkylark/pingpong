@@ -30,6 +30,7 @@ To build it yourself, see [For developers](docs/developers.md).
   day's work goes.
 - [Security](docs/security.md): agents run commands as you, so read this before running them.
 - [For developers](docs/developers.md): building, tests and the code.
+- [Archived Releases](docs/archived-releases.md): every version so far and what changed.
 
 ## Licence
 
