@@ -213,7 +213,8 @@ class Server:
     def open(self, name):
         """Goes on with the agent's conversation, or starts one. Returns what the chat should know of it."""
         state, note = thread_file(name), ""
-        params = {"cwd": os.getcwd(), "sandbox": "workspace-write", "approvalPolicy": "on-request"}
+        # (user: Codex's own reviewer answers instead when this isn't said, and nobody is asked)
+        params = {"cwd": os.getcwd(), "sandbox": "workspace-write", "approvalPolicy": "on-request", "approvalsReviewer": "user"}
         if state.exists():
             kept = state.read_text().strip()
             try:

@@ -36,7 +36,7 @@ def fake_server():
             if params.get("ephemeral"):
                 send(id=packet["id"], result={"thread": {"id": "none"}, "model": "base"})
                 continue
-            assert (params["cwd"], params["sandbox"], params["approvalPolicy"]) == (os.getcwd(), "workspace-write", "on-request")
+            assert (params["cwd"], params["sandbox"], params["approvalPolicy"], params["approvalsReviewer"]) == (os.getcwd(), "workspace-write", "on-request", "user")
             if method == "thread/resume" and mode in ("gone", "refused"):
                 send(id=packet["id"], error={"code": -1, "message": "no rollout found for thread id x" if mode == "gone" else "not now"})
                 continue
