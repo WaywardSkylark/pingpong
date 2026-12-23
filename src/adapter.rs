@@ -100,7 +100,7 @@ pub trait Adapter: Sync {
             return Pumped::Waiting;
         }
         if chat::deliver_pasted(name, &self.typed(&unread[0])).is_err() {
-            chat::inbox_put_back(dir, name, &unread[0]);
+            if let Err(e) = chat::inbox_put_back(dir, name, &unread[0]) { eprintln!("could not restore {name}’s message: {e}"); }
             return Pumped::Waiting;
         }
         // (what was typed changes the screen: the next waits for it to settle)

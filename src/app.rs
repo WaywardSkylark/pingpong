@@ -2744,6 +2744,17 @@ impl Model {
         let now = chat::now();
         let due: Vec<chat::Reminder> = chat::reminders(&self.chat.lines).into_iter().filter(|r| r.due <= now && self.agents.contains(&r.agent)).collect();
         let (m, dir) = (self.machine(), chat::inbox_dir());
+        // A hook or another process may have recovered an inbox between ticks.
+        for item in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let file = item.file_name();
+            let Some(name) = file.to_str().and_then(|s| s.strip_prefix('.')?.strip_suffix(".recovered")) else { continue };
+            if !chat::good_name(name) { continue; }
+            let text = format!("Unreadable messages for {name} were saved in .{name}.unreadable in the inbox folder.");
+            let note = self.chat.line(&m, "pingpong", false, chat::Kind::Say, "", &text);
+            if self.store_line(note).is_ok() {
+                let _ = std::fs::remove_file(item.path());
+            }
+        }
         for r in due {
             let held = chat::Line { id: format!("{}-due", r.id), time: now, from: "pingpong".into(), human: false, kind: chat::Kind::Say, to: r.agent.clone(), text: chat::reminder_delivered(&r, now) };
             if chat::inbox_add(&dir, &r.agent, &held).is_ok() {
