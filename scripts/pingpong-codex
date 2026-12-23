@@ -50,9 +50,95 @@ def write(path, text):
     os.replace(f.name, path)
 
 
+def required(value):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("missing request detail")
+    return value
+
+
+def approval_details(kind, p, item):
+    cwd = required(p.get("cwd") or item.get("cwd") or os.getcwd())
+    why = p.get("reason") or ""
+    if not isinstance(why, str):
+        raise ValueError("invalid reason")
+    files = []
+    if kind == "commandExecution":
+        if p.get("kind") not in (None, "command"):
+            raise ValueError("unknown command kind")
+        what = p.get("command") or item.get("command")
+        network = p.get("networkApprovalContext")
+        if network is not None:
+            host = required(network["host"])
+            protocol = required(network["protocol"])
+            why = f"Network {protocol} host {host}. {why}"
+            what = what or "Allow this network request"
+        required(what)
+    elif kind == "fileChange":
+        if item.get("type") != "fileChange" or not item.get("changes"):
+            raise ValueError("missing file changes")
+        changes = []
+        for change in item["changes"]:
+            operation = change["kind"]
+            action = operation["type"]
+            if action not in ("add", "delete", "update"):
+                raise ValueError("unknown file operation")
+            path = required(change["path"])
+            move = operation.get("move_path") or operation.get("movePath")
+            names = [path] + ([required(move)] if move else [])
+            paths = [os.path.join(cwd, name) for name in names]
+            files.extend(paths)
+            changes.append(action + " " + " → ".join(paths))
+        what = "File changes: " + ", ".join(changes)
+        if p.get("grantRoot") is not None:
+            why = f"Write root {required(p['grantRoot'])}. {why}"
+    else:
+        profile = p["permissions"]
+        if not isinstance(profile, dict) or profile.keys() - {"network", "fileSystem"}:
+            raise ValueError("unknown permission")
+        grants = []
+        network = profile.get("network")
+        if network is not None:
+            if not isinstance(network, dict) or set(network) != {"enabled"} or network["enabled"] is not True:
+                raise ValueError("unknown network permission")
+            grants.append("network access (all hosts)")
+        fs = profile.get("fileSystem")
+        if fs is not None:
+            if not isinstance(fs, dict) or fs.keys() - {"read", "write", "entries", "globScanMaxDepth"} or fs.get("globScanMaxDepth") is not None:
+                raise ValueError("unknown filesystem permission")
+            def grant(access, path):
+                if access not in ("read", "write") or not os.path.isabs(required(path)):
+                    raise ValueError("unknown path permission")
+                grants.append(f"{access} {path}")
+                if access == "write":
+                    files.append(path)
+            for access in ("read", "write"):
+                paths = fs.get(access)
+                if paths is not None:
+                    if not isinstance(paths, list):
+                        raise ValueError("expected paths")
+                    for path in paths:
+                        grant(access, path)
+            entries = fs.get("entries")
+            if entries is not None and not isinstance(entries, list):
+                raise ValueError("expected entries")
+            for entry in entries or []:
+                if set(entry) != {"access", "path"} or set(entry["path"]) != {"type", "path"} or entry["path"]["type"] != "path":
+                    raise ValueError("unknown filesystem entry")
+                grant(entry["access"], entry["path"]["path"])
+        what = "For this turn: " + required(", ".join(grants))
+    return {"what": what, "cwd": cwd, "why": why.replace("\r", " ").replace("\n", " "), "files": files}
+
+
+def approved(name, details):
+    result = subprocess.run(["pingpong", "--from", name, "approve", "--ask"], input=json.dumps(details),
+                            capture_output=True, text=True, timeout=625)
+    return result.returncode == 0 and result.stdout in ("run", "run\n")
+
+
 class Server:
     def __init__(self):
         self.asked = 0
+        self.active = None
         self.process = subprocess.Popen(["codex", "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         text=True, encoding="utf-8")
         try:
@@ -82,14 +168,36 @@ class Server:
         self.process.stdin.flush()
 
     def receive(self):
-        line = self.process.stdout.readline()
-        if not line:
-            raise ValueError("app-server closed the connection")
-        packet = json.loads(line)
-        if "method" in packet and "id" in packet:
-            # No terminal for approvals. Never grant them on the user's behalf.
-            raise ValueError("unsupported app-server request " + packet["method"])
-        return packet
+        while True:
+            line = self.process.stdout.readline()
+            if not line:
+                raise ValueError("app-server closed the connection")
+            packet = json.loads(line)
+            if "method" not in packet or "id" not in packet:
+                return packet
+            self.respond(packet)
+
+    def respond(self, packet):
+        # Process one approval synchronously, never a session or policy change.
+        method = packet["method"]
+        kinds = ("commandExecution", "fileChange", "permissions")
+        kind = next((k for k in kinds if method == f"item/{k}/requestApproval"), None)
+        if kind is None:
+            self.send({"id": packet["id"], "error": {"code": -32601, "message": "Unsupported request"}})
+            return
+        p = packet.get("params")
+        yes = False
+        try:
+            if self.active and p["threadId"] == self.thread and p["turnId"] == self.active:
+                item = self.items.get(required(p["itemId"]), {})
+                yes = approved(self.name, approval_details(kind, p, item))
+        except (KeyError, ValueError, TypeError, AttributeError, OSError, subprocess.TimeoutExpired):
+            pass
+        if kind == "permissions":
+            result = {"permissions": p["permissions"] if yes else {}, "scope": "turn"}
+        else:
+            result = {"decision": "accept" if yes else "decline"}
+        self.send({"id": packet["id"], "result": result})
 
     def request(self, method, params):
         self.asked += 1
@@ -105,7 +213,7 @@ class Server:
     def open(self, name):
         """Goes on with the agent's conversation, or starts one. Returns what the chat should know of it."""
         state, note = thread_file(name), ""
-        params = {"cwd": os.getcwd(), "sandbox": "workspace-write", "approvalPolicy": "never"}
+        params = {"cwd": os.getcwd(), "sandbox": "workspace-write", "approvalPolicy": "on-request"}
         if state.exists():
             kept = state.read_text().strip()
             try:
@@ -127,21 +235,31 @@ class Server:
         params = {"threadId": self.thread, "input": [{"type": "text", "text": message}]}
         if model_file(name).exists():
             params["model"] = model_file(name).read_text().strip()
-        turn = self.request("turn/start", params)["turn"]["id"]
+        self.name, self.items = name, {}
+        self.active = turn = self.request("turn/start", params)["turn"]["id"]
         final = legacy = ""
         while True:
             packet = self.receive()
             data = packet.get("params", {})
             if data.get("threadId") != self.thread:
                 continue
-            if packet.get("method") == "item/completed" and data["turnId"] == turn:
+            if packet.get("method") == "item/started" and data.get("turnId") == turn:
                 item = data["item"]
+                if item.get("type") in ("fileChange", "commandExecution"):
+                    self.items[item["id"]] = item
+            elif packet.get("method") == "item/fileChange/patchUpdated" and data.get("turnId") == turn:
+                self.items[data["itemId"]] = {"type": "fileChange", "changes": data.get("changes")}
+            elif packet.get("method") == "item/completed" and data["turnId"] == turn:
+                item = data["item"]
+                self.items.pop(item.get("id"), None)
                 if item["type"] == "agentMessage":
                     if item.get("phase") == "final_answer":
                         final = item["text"]
                     elif item.get("phase") is None:
                         legacy = item["text"]
             elif packet.get("method") == "turn/completed" and data["turn"]["id"] == turn:
+                self.active = None
+                self.items.clear()
                 status = data["turn"]["status"]
                 if status != "completed":
                     why = (data["turn"].get("error") or {}).get("message", "")

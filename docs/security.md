@@ -21,6 +21,15 @@ So the real protection is where agents run:
   personal keys or files.
 - Don't keep sudo or root access within an agent's reach (see **Root commands** below).
 
+## Codex approvals
+
+The Codex helper asks through pingpong when the app-server requests permission to go beyond its
+workspace sandbox. **Commands already allowed inside Codex's sandbox are not checked against
+pingpong's destructive-step list**, including commands such as `git push`. No Codex command hook is
+installed. A hook error or timeout could otherwise let a command proceed without a decision.
+The [provider approval command](agents-any-program.md#asking-permission-from-any-program) requires
+an explicit yes even when the destructive-step hook is off.
+
 ## Agents in a sandbox
 
 On Linux (WSL included), `pingpong agent start NAME FOLDER --sandbox edit` runs the agent's program

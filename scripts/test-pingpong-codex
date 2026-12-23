@@ -8,6 +8,8 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import runpy
+from unittest.mock import patch
 
 MESSAGE = '--hello "world"\n\u2600'
 
@@ -34,7 +36,7 @@ def fake_server():
             if params.get("ephemeral"):
                 send(id=packet["id"], result={"thread": {"id": "none"}, "model": "base"})
                 continue
-            assert (params["cwd"], params["sandbox"], params["approvalPolicy"]) == (os.getcwd(), "workspace-write", "never")
+            assert (params["cwd"], params["sandbox"], params["approvalPolicy"]) == (os.getcwd(), "workspace-write", "on-request")
             if method == "thread/resume" and mode in ("gone", "refused"):
                 send(id=packet["id"], error={"code": -1, "message": "no rollout found for thread id x" if mode == "gone" else "not now"})
                 continue
@@ -46,9 +48,34 @@ def fake_server():
             text = params["input"][0]["text"]
             assert params["threadId"] == "thread"
             send(id=packet["id"], result={"turn": {"id": turn}})
-            if mode == "approval":
-                send(id=8, method="item/commandExecution/requestApproval", params={})
-                continue
+            if mode.startswith("approval-"):
+                answer = mode.split("-", 1)[1]
+                profile = {"network": {"enabled": True}, "fileSystem": {"write": ["/tmp/out"], "read": ["/opt/data"]}}
+                cases = [
+                    ("commandExecution", {"command": "git push origin main", "cwd": "/work"}, True),
+                    ("commandExecution", {"networkApprovalContext": {"host": "example.org", "protocol": "https"}}, True),
+                    ("fileChange", {"grantRoot": "/work"}, True),
+                    ("permissions", {"permissions": profile}, True),
+                    ("permissions", {"permissions": {"unknown": {}}}, False),
+                    ("fileChange", {}, False),
+                    ("commandExecution", {"turnId": "stale", "command": "wrong"}, False),
+                    ("commandExecution", {}, False),
+                ]
+                for i, (kind, extra, valid) in enumerate(cases):
+                    common = {"threadId": "thread", "turnId": turn, "itemId": str(i), "reason": "needed for build"}
+                    if kind == "fileChange" and valid:
+                        changes = [{"path": "/work/a", "kind": {"type": "update", "move_path": "/work/b"}},
+                                   {"path": "/work/c", "kind": {"type": "delete"}}]
+                        send(method="item/started", params=dict(common, item={"id": str(i), "type": kind, "changes": changes[:1]}))
+                        send(method="item/fileChange/patchUpdated", params=dict(common, changes=changes))
+                    send(id=i, method=f"item/{kind}/requestApproval", params=dict(common, **extra))
+                    yes = valid and answer == "run"
+                    expected = ({"scope": "turn", "permissions": profile if yes else {}} if kind == "permissions"
+                                else {"decision": "accept" if yes else "decline"})
+                    got = json.loads(next(sys.stdin))
+                    assert got == {"id": i, "result": expected}, got
+                send(id="unknown", method="future/request", params={})
+                assert json.loads(next(sys.stdin))["error"]["code"] == -32601
             if mode == "disconnect":
                 print("server diagnostic", file=sys.stderr)
                 return
@@ -65,6 +92,15 @@ def fake_server():
                  "status": "failed" if failed else "completed", "error": {"message": "limit reached"} if failed else None}})
 
 
+if Path(sys.argv[0]).name == "pingpong":
+    assert sys.argv[1:] == ["--from", "one", "approve", "--ask"]
+    request = json.load(sys.stdin)
+    with open("requests", "a") as f:
+        print(json.dumps(request), file=f)
+    answer = os.environ["MODE"].split("-", 1)[1]
+    print("run" if answer == "error" else answer)
+    sys.exit(int(answer == "error"))
+
 if Path(sys.argv[0]).name == "codex":
     fake_server()
     sys.exit()
@@ -73,12 +109,14 @@ helper = Path(__file__).resolve().with_name("pingpong-codex")
 with tempfile.TemporaryDirectory() as directory:
     root = Path(directory).resolve()
     (root / "codex").symlink_to(Path(__file__).resolve())
-    env = dict(HOME=directory, XDG_CONFIG_HOME=directory, PATH=directory + ":" + os.environ["PATH"])
+    (root / "bin").mkdir()
+    (root / "bin" / "pingpong").symlink_to(Path(__file__).resolve())
+    env = dict(HOME=directory, XDG_CONFIG_HOME=directory, PATH=str(root / "bin") + ":" + directory + ":" + os.environ["PATH"])
     starts = lambda: len((root / "starts").read_text().splitlines())
 
     def run(mode, *words, cwd=root, given=None):
         return subprocess.run([helper, *words], env=dict(env, MODE=mode), cwd=cwd, input=given,
-                              capture_output=True, text=True, timeout=10)
+                              capture_output=True, text=True, timeout=60)
 
     def check(mode, error="", name="one", cwd=root, said=f"turn/start 1 - {MESSAGE}\n", stderr=""):
         result = run(mode, "ask", name, MESSAGE, cwd=cwd)
@@ -87,13 +125,35 @@ with tempfile.TemporaryDirectory() as directory:
         else:
             assert (result.returncode, result.stdout, result.stderr) == (0, said, ""), result
 
+    # A hung approval client must decline, without disconnecting the server or retrying the turn.
+    adapter = runpy.run_path(str(helper))
+    server = adapter["Server"].__new__(adapter["Server"])
+    server.name, server.thread, server.active, server.items = "one", "thread", "turn", {}
+    sent = []
+    server.send = sent.append
+    with patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("pingpong", 625)) as timeout:
+        server.respond({"method": "item/commandExecution/requestApproval", "id": 9,
+                        "params": {"threadId": "thread", "turnId": "turn", "itemId": "x", "command": "echo test"}})
+        assert timeout.called and sent == [{"id": 9, "result": {"decision": "decline"}}]
     check("new")
     check("resume")
     check("refused", "thread/resume failed: not now")
     check("gone", said=f"(Codex no longer has my earlier conversation: this is a new one.)\nturn/start 1 - {MESSAGE}\n")
     check("resume")
     check("failed", "turn failed: limit reached")
-    check("approval", "unsupported app-server request")
+    for answer in ("run", "refused", "timeout", "unknown", "error"):
+        (root / "requests").write_text("")
+        check("approval-" + answer)
+        requests = [json.loads(line) for line in (root / "requests").read_text().splitlines()]
+        assert len(requests) == 4 and all("needed for build" in r["why"] for r in requests)
+        cmd, net, change, perms = requests
+        assert cmd["what"] == "git push origin main" and cmd["cwd"] == "/work"
+        assert "example.org" in net["why"] and "https" in net["why"]
+        assert change["files"] == ["/work/a", "/work/b", "/work/c"] and all(f in change["what"] for f in change["files"])
+        assert "all hosts" in perms["what"] and "read /opt/data" in perms["what"] and "write /tmp/out" in perms["what"]
+    for answer in ("run", "refused"):
+        result = run("approval-" + answer, "ask", "one", "--stay", given='{"ask":"next"}\n')
+        assert result.returncode == 0 and json.loads(result.stdout) == {"answer": "turn/start 1 - next"}, result
     check("disconnect", "closed the connection", stderr="server diagnostic")
     check("old")
     check("new", name="two")
@@ -106,8 +166,8 @@ with tempfile.TemporaryDirectory() as directory:
     replies = [json.loads(line) for line in result.stdout.splitlines()]
     assert result.returncode == 0 and starts() == before + 1, result
     assert replies == [{"answer": "turn/start 1 - a\nb"}, {"error": "pingpong-codex: turn failed: limit reached"}, {"answer": "turn/start 3 - c"}], replies
-    # the app-server gone, or asking what nobody can answer: it ends, for pingpong turns to start again
-    for mode in ("disconnect", "approval"):
+    # the app-server gone: it ends, for pingpong turns to start again
+    for mode in ("disconnect",):
         result = run(mode, "ask", "one", "--stay", given=asks)
         assert result.returncode and not result.stdout, result
 

@@ -6,6 +6,9 @@
   A machine can be protected in Settings: heavy work goes elsewhere first. `pingpong build` also waits
   for memory and free cores, and says why; a second build runs beside the first when there is room for both.
   `pingpong build --drop ID` ends one.
+- Codex asks through the window and phone for commands, file changes and permissions beyond its sandbox.
+  Any provider can use `pingpong approve --ask`. Waiting pauses the run timer, and Esc still stops the run.
+
 - `pingpong-codex`: Codex agents through Codex's app-server, which stays up between messages and is started
   again if it fails. `/model` works for them.
 - `--turns "--stay COMMAND"` keeps any program up between messages, with the same recovery.

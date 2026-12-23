@@ -79,6 +79,7 @@ const AGAIN: &str = "(The connection broke while you were at the message below, 
 /// is only shown. When it ends, by itself or because a run was stopped, the next message starts it again.
 struct Staying {
     child: Child,
+    clock: crate::limits::Clock,
     to: mpsc::Sender<String>,
     lines: mpsc::Receiver<Option<String>>,
     seen: HashSet<u32>,
@@ -86,7 +87,9 @@ struct Staying {
 
 impl Staying {
     fn start(program: &str, first: &[String]) -> std::io::Result<Staying> {
-        let mut child = Command::new(program).args(first).arg(STAY).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+        let mut command = Command::new(program);
+        let clock = crate::limits::Clock::attach(&mut command)?;
+        let mut child = command.args(first).arg(STAY).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
         let (Some(mut input), Some(out)) = (child.stdin.take(), child.stdout.take()) else { return Err(std::io::Error::other("no pipe to it")) };
         // A provider can hang before reading even the first message. Keep the
         // timeout and Esc responsive when the request fills the pipe.
@@ -109,7 +112,7 @@ impl Staying {
             }
             let _ = tx.send(None);
         });
-        Ok(Staying { child, to, lines, seen: HashSet::new() })
+        Ok(Staying { child, clock, to, lines, seen: HashSet::new() })
     }
 
     fn ended(&mut self) -> bool {
@@ -125,7 +128,8 @@ impl Staying {
     /// Its answer to one message; None: it ended instead. A stop and the time limit end it.
     fn ask(&mut self, message: &str, limit: Option<Duration>, most: usize, stop: &AtomicBool) -> Option<Ran> {
         let ran = |ok, out: &str, err: &str| Ran { ok, late: false, stopped: false, out: crate::limits::cut(&crate::redact::redact(out), most), err: err.into() };
-        let (started, mut looked) = (Instant::now(), Instant::now());
+        self.clock.reset();
+        let mut looked = Instant::now();
         self.to.send(serde_json::json!({ "ask": message }).to_string()).ok()?;
         loop {
             match self.lines.recv_timeout(Duration::from_millis(50)) {
@@ -139,7 +143,7 @@ impl Staying {
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
             let stopped = stop.load(Ordering::SeqCst);
-            let late = !stopped && limit.is_some_and(|l| started.elapsed() >= l);
+            let late = !stopped && limit.is_some_and(|l| self.clock.elapsed() >= l);
             if stopped || late {
                 self.end();
                 return Some(Ran { late, stopped, ..ran(false, "", "") });
