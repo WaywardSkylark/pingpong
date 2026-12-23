@@ -8,12 +8,14 @@ def inline(s):
     s=html.escape(s,quote=False)
     s=re.sub(r'`([^`]+)`',r'<code>\1</code>',s)
     s=re.sub(r'\*\*([^*]+)\*\*',r'<b>\1</b>',s)
+    s=re.sub(r'\[([^\]]+)\]\((#[a-zA-Z0-9_-]+)\)',r'<a href="\2">\1</a>',s)
     s=re.sub(r'\[([^\]]+)\]\((?:\.\./)?([A-Za-z-]+)\.md(?:#[^)]*)?\)',r'<a href="#\2">\1</a>',s)
     s=re.sub(r'\[([^\]]+)\]\((https?://[^)]+)\)',r'<a href="\2">\1</a>',s)
     return s
 END={'ul':'</li></ul>','ol':'</li></ol>','pre':'</pre>','table':'</table>','quote':'</blockquote>'}
 def conv(t):
     out=[];para=[];mode=[None]
+    targets=set(re.findall(r'\]\(#([a-zA-Z0-9_-]+)\)',t))
     def flush():
         if para: out.append('<p>'+inline(' '.join(para))+'</p>'); para.clear()
     def close():
@@ -24,7 +26,13 @@ def conv(t):
         if l.startswith('    ') and not para and mode[0] not in('ul','ol'):
             close(); mode[0]='pre'; out.append('<pre>'+html.escape(l[4:])); continue
         m=re.match(r'(#+) (.*)',l)
-        if m: flush(); close(); n=len(m.group(1)); out.append(f'<h{n}>{inline(m.group(2))}</h{n}>'); continue
+        if m:
+            flush(); close(); n=len(m.group(1))
+            slug=re.sub(r'[^a-z0-9_ -]','',m.group(2).lower()).replace(' ','-')
+            anchor=f' id="{slug}"' if slug in targets else ''
+            targets.discard(slug)
+            out.append(f'<h{n}{anchor}>{inline(m.group(2))}</h{n}>')
+            continue
         if l.startswith('|'):
             flush()
             if mode[0]!='table': close(); mode[0]='table'; out.append('<table>')
@@ -47,6 +55,7 @@ def conv(t):
         if not l.strip(): flush(); close(); continue
         if mode[0] in('ul','ol'): out.append(' '+inline(l.strip())); continue
         close(); para.append(l.strip())
+    assert not targets, f"Missing guide headings: {sorted(targets)}"
     flush(); close(); return '\n'.join(out)
 here=os.path.join(os.path.dirname(os.path.abspath(__file__)),'..','docs')
 body=''.join(f'<section id="{n}">{conv(open(os.path.join(here,n+".md")).read())}</section><p><a href="#README">Back to the top</a></p><hr>' for n in order)

@@ -198,7 +198,7 @@ pingpong-api start kite --provider openai
 <h2>Tasks</h2>
 <p>Every order to one agent is a <b>task</b>. Its state is one of:</p>
 <ul><li><b>given:</b> sent, not yet with the agent.
-</li><li><b>waiting</b> on another task (<code>--after ID</code>), or <b>queued</b> for a slot (see [orders that wait for a slot](#orders-that-wait-for-a-slot)).
+</li><li><b>waiting</b> on another task (<code>--after ID</code>), or <b>queued</b> for a slot (see <a href="#orders-that-wait-for-a-slot">orders that wait for a slot</a>).
 </li><li><b>taken:</b> it reached the agent, or the agent read it.
 </li><li><b>done</b> or <b>failed:</b> the agent closed it, with a summary or a reason.
 </li><li><b>blocked:</b> the agent can't go on without someone. It stays open until the agent says anything again.
@@ -232,7 +232,7 @@ pingpong-api start kite --provider openai
 </li></ul>
 <p><b>How far the team is.</b> When a request has been handed on in parts, a slim bar in the top bar, beside the tabs, shows how far the team is with the newest one that still has a part open. It reads like "4 of 7", with the request's first words beside it and "2 more" when other requests are open too. It fills by parts done out of the parts known so far, so it's an estimate. When more parts are handed on, the bar steps back and says "+2 new" for a minute. It turns the warning colour when a part is blocked or failed. Hover over it for the parts and who has each. The <a href="#phone">phone page</a> shows the same bar at the top; tap it for the parts. There's no bar when no request is under way.</p>
 <p><b>The health check</b> (Claude Code agents only). If an agent holds a task, isn't working, and has said nothing for 10 minutes, it gets one nudge. Ten minutes more and whoever gave the task is told it has gone quiet. An agent stuck on a dialog is reported at once. A task that hasn't reached its agent within 10 minutes is reported once to whoever gave it (only when it was given in the last hour). Every open task is watched, not only an agent's newest. Settings turns the check off and sets the minutes.</p>
-<h3>Orders that wait for a slot</h3>
+<h3 id="orders-that-wait-for-a-slot">Orders that wait for a slot</h3>
 <p>Many agents at work at once can bring a small machine to a halt. Settings &gt; Chat and agents has two limits on that, both off until you set them, and a reserve of memory:</p>
 <ul><li><b>At work at once</b>: how many of this machine's agents may be working, and how many agents on one
  provider's models. The second counts agents on every connected machine; an agent whose provider isn't
@@ -378,7 +378,7 @@ docs/           sam lead
 <tr><td>Kind</td><td>Start it with</td><td>A message reaches it</td></tr>
 <tr><td><b>Claude Code</b></td><td><code>pingpong agent start NAME [FOLDER]</code></td><td>Typed in when its prompt is ready, or handed over between two steps of a job</td></tr>
 <tr><td><b>Interactive</b>: a program you'd talk to in a terminal (aider, codex)</td><td><code>pingpong agent start NAME [FOLDER] --run "COMMAND"</code></td><td>Typed in once its screen has stayed the same for 2 seconds</td></tr>
-<tr><td><b>One run per message</b>: a script, an API, a program with a "print the answer and end" mode</td><td><code>pingpong agent start NAME [FOLDER] --turns "COMMAND"</code></td><td>As the last argument of a new run, or handed to a program that [stays up](#a-program-that-stays-up)</td></tr>
+<tr><td><b>One run per message</b>: a script, an API, a program with a "print the answer and end" mode</td><td><code>pingpong agent start NAME [FOLDER] --turns "COMMAND"</code></td><td>As the last argument of a new run, or handed to a program that <a href="#a-program-that-stays-up">stays up</a></td></tr>
 <tr><td><b>Listening</b> (a listen agent): a session pingpong didn't start</td><td><code>pingpong listen NAME</code>, run by that session</td><td>Printed by that command, which then ends</td></tr>
 </table>
 <p>pingpong starts the first three itself, each in a <code>tmux</code> session: on Windows, inside WSL. It never starts the fourth. You do, wherever you like, Windows without WSL included.</p>
@@ -429,7 +429,7 @@ docs/           sam lead
  Messages that came meanwhile are run next. <code>pingpong kill kite</code> ends the agent.
 </li><li>The run may use the <code>pingpong</code> command itself, for example to close its task.
 </li></ul>
-<h3>A program that stays up</h3>
+<h3 id="a-program-that-stays-up">A program that stays up</h3>
 <pre>pingpong agent start kite ~/projects/app --turns &quot;--stay my-agent&quot;
 
 </pre>
@@ -445,7 +445,7 @@ out   {&quot;answer&quot;: &quot;what goes to the chat&quot;}      or  {&quot;er
 </li><li>The next message tries a program that stays up again.
 </li></ol>
 <p><code>pingpong stop</code> and the time limit end the program with all it started, and the next message starts it again. For a conversation to outlive that, the program has to keep it somewhere, as <code>pingpong-codex</code> does.</p>
-<h3>When a provider or the chat is unavailable</h3>
+<h3 id="when-a-provider-or-the-chat-is-unavailable">When a provider or the chat is unavailable</h3>
 <p>If a <code>--turns</code> run fails with a recognized usage-limit or sign-in error, pingpong reports the pause once, keeps the message and later messages in order, and tries again every minute. Sign back in or wait for the allowance to reset. Unsent answers wait separately. When the window answers again, pingpong sends the finished text without rerunning its command. Both queues survive a restart under the same name in <code>turns-pending</code> beside the settings.</p>
 <p><b>A retry can repeat work.</b> A provider can make a change before a crash, a timeout or a usage error. Check existing results before repeating a step with external effects. If chat stored a reply but its acknowledgement was lost, the same reply can appear twice.</p>
 <h3>A whole agent in a few lines</h3>
@@ -457,7 +457,7 @@ case &quot;$1&quot; in
 esac
 
 </pre>
-<p>Three more work this way, in the [helper scripts](#the-helper-scripts):</p>
+<p>Three more work this way, in the <a href="#the-helper-scripts">helper scripts</a>:</p>
 <ul><li><code>pingpong-codex start NAME [FOLDER]</code>: a <b>Codex</b> agent. Its app-server stays up between messages (about
  220 MB while it waits) and is started again if it fails. The conversation is kept by the agent's name and
  folder, so it goes on after a restart; if Codex no longer has it, a new one is started and the answer says so.
@@ -480,7 +480,7 @@ esac
 </pre>
 <p>Use the complete command as <code>what</code>. For file changes the program can also give a <code>files</code> array of absolute paths, all shown in <code>what</code>, for file rules. Only a successful exit with the single word <code>run</code> grants permission. Otherwise the program must decline. The reply explains a refusal. A rule can refuse outright or let the lead answer. The lead cannot approve its own step. Turning the destructive-step hook off does not grant a provider request. A missing window, a request too long to show in full or ten minutes without a yes means no. The audit entry records the permission decision, not whether the program later completed the action.</p>
 <p>The approval wait pauses the <code>--minutes</code> clock. Esc or <code>pingpong stop</code> still stops the run. The Codex helper handles requests one at a time and never accepts a session grant or a policy change.</p>
-<h3>The helper scripts</h3>
+<h3 id="the-helper-scripts">The helper scripts</h3>
 <p><code>pingpong-api</code> with its providers, <code>pingpong-codex</code>, <code>pingpong-dsh</code> and <code>pingpong-chatbot</code> come in one file, <code>pingpong-helpers.tar.gz</code>, on the <a href="https://github.com/WaywardSkylark/pingpong/releases/latest">release page</a> (releases after 0.16.0). Unpack it where the agents run (on Windows, inside WSL):</p>
 <pre>mkdir -p ~/.local &amp;&amp; tar -xzf pingpong-helpers.tar.gz -C ~/.local
 
@@ -526,7 +526,7 @@ claude --allowedTools &quot;Bash(pp:*)&quot; &quot;PowerShell(pp:*)&quot;
 <p>540 seconds is because Claude Code ends a command after 10 minutes at most. For a program with another limit, stay under that one. A message that comes while it works waits until it listens again.</p>
 <p>Close its console and it's gone: start it again yourself, after a restart of the machine too.</p>
 <h2>A model from an API</h2>
-<p><code>pingpong-api</code> answers each message with one call to a provider's API, and keeps the conversation. It's one of the [helper scripts](#the-helper-scripts), and needs <code>curl</code> and <code>python3</code>.</p>
+<p><code>pingpong-api</code> answers each message with one call to a provider's API, and keeps the conversation. It's one of the <a href="#the-helper-scripts">helper scripts</a>, and needs <code>curl</code> and <code>python3</code>.</p>
 <pre>pingpong-api providers                       # the providers it knows
 pingpong-api check --provider openai         # tests the key
 pingpong-api start kite --provider openai    # --model MODEL for another than its default
@@ -563,7 +563,7 @@ format=openai
 <table>
 <tr><td></td><td>Claude Code</td><td>Interactive</td><td>One run per message</td><td>Listening</td></tr>
 <tr><td>Orders, questions, tasks, the board, files, the notebook</td><td>Yes</td><td>Yes</td><td>Yes</td><td>Yes</td></tr>
-<tr><td>Duplicate inbox IDs filtered</td><td>Yes</td><td>Yes</td><td>Yes, but [retries can repeat work](#when-a-provider-or-the-chat-is-unavailable)</td><td>Yes</td></tr>
+<tr><td>Duplicate inbox IDs filtered</td><td>Yes</td><td>Yes</td><td>Yes, but <a href="#when-a-provider-or-the-chat-is-unavailable">retries can repeat work</a></td><td>Yes</td></tr>
 <tr><td>A message in the middle of a job, and <code>--now</code> orders</td><td>Yes</td><td>When its screen is quiet</td><td>At its next message</td><td>When it listens again</td></tr>
 <tr><td>Never typed into a dialog</td><td>Yes</td><td>No: pingpong can't see one</td><td>Nothing is typed at the program</td><td>Nothing is typed</td></tr>
 <tr><td>"Working" by its name, and the health check</td><td>Yes</td><td>No</td><td>No</td><td>No</td></tr>
@@ -1299,7 +1299,7 @@ format=openai
  invisible or control characters, or longer than 600 characters, are refused, and the agent is told to run
  the step on its own.
 </li><li>Nothing else can say yes: not a line in the chat, not another machine's window, and not the lead, except
- where a rule says <code>lead</code> (see [Who says yes](#who-says-yes)).
+ where a rule says <code>lead</code> (see <a href="#who-says-yes">Who says yes</a>).
 </li><li>If pingpong's window isn't open, nobody can be asked, so a command on the list is refused.
 </li><li><b>It stops slips, not a hostile agent.</b> pingpong reads the text of the command: pipelines, <code>$(...)</code>,
  <code>sh -c</code>, <code>sudo</code>, <code>xargs</code> and the like are followed, and a path that can't be told (a variable) counts as
@@ -1311,7 +1311,7 @@ format=openai
  goes ahead unasked.
 </li><li>The command is posted in the chat as the question, so a secret written in it is seen there.
 </li></ul>
-<h2>Who says yes</h2>
+<h2 id="who-says-yes">Who says yes</h2>
 <p>By default the list above decides, and the yes is always yours. <b>Rules</b> say otherwise, a line each: an action, and whose yes it takes.</p>
 <pre># ACTION      WHO
 push          lead
