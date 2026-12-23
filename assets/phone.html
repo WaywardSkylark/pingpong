@@ -115,7 +115,7 @@ header button{background:none;border:0;color:var(--dim);font-size:14px;text-deco
 const $=id=>document.getElementById(id), base=location.pathname.replace(/\/?$/,'/');
 $('guide').href=base+'guide'; $('dguide').href=base+'guide';
 let guide=null, guidePages=null; // the user guide inside the Board tab: null (not open), '' (its contents), or a page's id
-let view='chat', state={ASKS:[],AGENTS:[],CHAT:''}, lastChat=null, board='', thread=null, threadText='', sending=false;
+let view='chat',composer='chat',drafts=new Map(), state={ASKS:[],AGENTS:[],CHAT:''}, lastChat=null, board='', thread=null, threadText='', sending=false;
 let agents=null, requests=[], machines=[], files='', found='', newThread=false, shots={};
 // the merge queue, the claims (a line each), and the notebooks opened on agents' cards (name: text, or null while it comes)
 let queue=[], claims=[], notebooks={}, needs=[];
@@ -242,6 +242,14 @@ function draw(){
   // (the app has no Agents tab: an old #agents opens the drawer over the chat)
   if(isApp&&view=='agents'){view='chat'; document.querySelectorAll('nav button').forEach(x=>x.classList.toggle('on',x.dataset.v=='chat')); setTimeout(openDrawer,0)}
   const typing=view=='chat'||(view=='board'&&thread);
+  const destination=view=='board'&&thread?'thread:'+thread:'chat';
+  if(typing&&composer!==destination){
+    const box=$('t');
+    if(box.value)drafts.set(composer,box.value); else drafts.delete(composer);
+    composer=destination;
+    box.value=drafts.get(composer)||'';
+    drafts.delete(composer);
+  }
   $('t').placeholder=view=='board'&&thread?'reply in this thread':'@name for an agent, or a message';
   $('f').style.display=typing?'flex':'none';
   if(view=='chat'){
@@ -560,7 +568,7 @@ async function poll(){
     try{needs=JSON.parse(await get('needs')).needs||[]}catch(x){needs=[]}
     if(view=='agents'||drawerOpen){queue=JSON.parse(await get('queue')).queue; claims=(await get('claims')).split('\n').filter(l=>l&&l!='no claims');}
     if(view=='agents'||drawerOpen||view=='screens'||!machines.length)machines=(await get('machines')).split('\n').filter(Boolean);
-    if(view=='board'&&!newThread&&guide===null){ if(thread)threadText=await post('thread',thread); else board=await get('board'); }
+    if(view=='board'&&!newThread&&guide===null){ if(thread){const id=thread, body=await post('thread',id); if(thread===id)threadText=body} else board=await get('board'); }
     if(view=='files')files=await get('files');
     if(view=='tools')await toolsPoll();
     if(view=='chat'&&by)byText=await post('by',by);
@@ -630,7 +638,15 @@ function go(v){view=v; guide=null; history.replaceState(null,'',v=='chat'?locati
 document.querySelector('nav').onclick=e=>{const b=e.target.closest('button'); if(b){by=null; go(b.dataset.v)}};
 $('hsearch').onclick=()=>{by=null; go('search')};
 $('f').onsubmit=async e=>{e.preventDefault(); const t=$('t'); if(!t.value.trim()||sending)return; sending=true;
-  try{ if(view=='board'&&thread)await post('reply',thread+'\n'+t.value); else await chat('say',t.value); t.value=''; await poll(); }catch(x){fail(x,view=='board'&&thread?"Couldn't post your reply (it's still in the box)":"Couldn't send your message (it's still in the box)")} sending=false;};
+  const key=composer, text=t.value, reply=view=='board'&&thread;
+  try{
+    if(reply)await post('reply',reply+'\n'+text); else await chat('say',text);
+    if(composer===key){if(t.value===text)t.value=''}
+    else if(drafts.get(key)===text)drafts.delete(key);
+    await poll();
+  }catch(x){fail(x,reply?"Couldn't post your reply. The draft is in its thread.":"Couldn't send your message. The draft is in chat.")}
+  finally{sending=false}
+};
 $('t').onkeydown=e=>{if(e.key=='Enter'&&!e.shiftKey){e.preventDefault();$('f').requestSubmit();}};
 $('upfile').onchange=e=>{const f=e.target.files&&e.target.files[0]; e.target.value=''; if(f)uploadFile(f)};
 $('asks').onclick=async e=>{const b=e.target.closest('button'); if(!b)return; clearErr();
@@ -707,7 +723,7 @@ const onTap=async e=>{
     try{const r=await fetch(base+'screen/'+encodeURIComponent(m),{method:'POST',cache:'no-store',headers:{'X-Pingpong':'1'}}); if(!r.ok)throw new Error(await r.text()); if(shots[m]&&shots[m].startsWith&&shots[m].startsWith('blob:'))URL.revokeObjectURL(shots[m]); shots[m]=URL.createObjectURL(await r.blob())}catch(x){shots[m]={err:String(x.message||x)}} draw(); return}
   if(at('#find')){const q=$('q').value.trim(); if(!q)return; found='looking…'; draw(); try{found=await post('search',$('qw').value+'\n'+q)}catch(x){found=String(x.message||x)} draw(); return}
   const n=at('button[data-n]'), t=at('button[data-id]'), back=at('.back');
-  if(n){closeDrawer(false); go('chat'); const box=$('t'); box.value='@'+n.dataset.n+' '; box.focus();}
+  if(n){closeDrawer(false); go('chat'); const box=$('t'); box.value='@'+n.dataset.n+' '+box.value; box.focus();}
   else if(t){thread=t.dataset.id; threadText=''; draw(); poll();}
   else if(back){thread=null; newThread=false; guide=null; $('main').dataset.v=''; draw(); poll();}
 };

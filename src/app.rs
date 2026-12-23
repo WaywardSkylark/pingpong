@@ -1162,7 +1162,7 @@ pub struct Model {
     asks_open: bool,
     /// The board's thread open (its id), the reply being typed, and a new thread being written.
     board_open: Option<String>,
-    board_reply: String,
+    board_reply: HashMap<String, String>,
     board_new: Option<(String, String, String)>,
     board_new_category: String,
     /// A post being edited (its id, the text), a thread or category being renamed ((true: a thread,
@@ -1789,7 +1789,7 @@ impl Model {
             chat_by: None,
             asks_open: false,
             board_open: None,
-            board_reply: String::new(),
+            board_reply: HashMap::new(),
             board_new: None,
             board_new_category: String::new(),
             board_edit: None,
@@ -3822,7 +3822,7 @@ impl Model {
         if t.closed {
             ui.label(RichText::new("Closed: no more replies (Open lets them in again)").small().weak());
         } else {
-            { let r = ui.add(egui::TextEdit::multiline(reply).desired_width(f32::INFINITY).desired_rows(2).hint_text("A reply")); inset(ui, r) };
+            { let r = ui.add(egui::TextEdit::multiline(reply).id_salt(("reply", &t.id)).desired_width(f32::INFINITY).desired_rows(2).hint_text("A reply")); inset(ui, r) };
             *send |= btn(ui, "Reply").clicked();
         }
         ui.separator();
@@ -3961,7 +3961,7 @@ impl Model {
                     // the reply box sits under the card (with replies newest first, a new one appears
                     // right below it)
                     if i == 1 {
-                        Self::reply_box(ui, &t, &mut self.board_reply, &mut send);
+                        Self::reply_box(ui, &t, self.board_reply.entry(t.id.clone()).or_default(), &mut send);
                     }
                     // a post folds to one line (author, time, the start of its text); a click on that line
                     // opens or folds it (one being edited stays open)
@@ -4006,7 +4006,7 @@ impl Model {
                             ui.close();
                         }
                         if ui.add_enabled_ui(!t.closed, |ui| gel_button(ui, egui::Button::new("Quote in reply"), false, false)).inner.clicked() {
-                            self.board_reply.push_str(&chat::quoted(&p.from, &p.text));
+                            self.board_reply.entry(t.id.clone()).or_default().push_str(&chat::quoted(&p.from, &p.text));
                             ui.close();
                         }
                         if btn(ui, "Edit").clicked() {
@@ -4021,7 +4021,7 @@ impl Model {
                     ui.add_space(6.0);
                 }
                 if count == 1 {
-                    Self::reply_box(ui, &t, &mut self.board_reply, &mut send);
+                    Self::reply_box(ui, &t, self.board_reply.entry(t.id.clone()).or_default(), &mut send);
                 }
             });
             if let Some((id, text)) = save {
@@ -4031,11 +4031,11 @@ impl Model {
                 }
                 self.board_edit = None;
             }
-            if send && !self.board_reply.trim().is_empty() {
-                let text = std::mem::take(&mut self.board_reply);
+            if send && self.board_reply.get(&t.id).is_some_and(|draft| !draft.trim().is_empty()) {
+                let text = self.board_reply.remove(&t.id).unwrap();
                 if let Err(e) = self.board_write(&me, true, chat::Kind::Post, &t.id, "", &text) {
                     self.chat_error = Some(e);
-                    self.board_reply = text;
+                    self.board_reply.insert(t.id.clone(), text);
                 }
             }
             return;

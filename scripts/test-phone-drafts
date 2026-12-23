@@ -1,0 +1,39 @@
+#!/usr/bin/env node
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Run the phone's actual composer code with two input fields and a delayed response.
+const assert = require("node:assert/strict");
+const html = require("node:fs").readFileSync(__dirname+"/../assets/phone.html","utf8");
+const section = (start,end) => html.slice(html.indexOf(start),html.indexOf(end,html.indexOf(start)));
+const setup = section("let view='chat'", "\n");
+const draw = section("  const typing=view==", "  if(view=='chat'){");
+const send = section("$('f').onsubmit=", "$('t').onkeydown=");
+const fields = {f:{style:{}},t:{value:""}};
+let finish;
+const posted=[];
+const api = new Function("$","post","poll","fail",setup+"\n"+send+`
+return id=>{view='board';thread=id;
+${draw}
+};`)(id=>fields[id],(verb,body)=>new Promise(resolve=>{posted.push([verb,body]);finish=resolve}),async()=>{},assert.fail);
+(async()=>{
+    api("first");
+    fields.t.value="draft";
+    api("second");
+    assert.equal(fields.t.value,"");
+    fields.t.value="two";
+    const pending=fields.f.onsubmit({preventDefault(){}});
+    fields.t.value="another";
+    finish();
+    await pending;
+    assert.equal(fields.t.value,"another");
+    api("first");
+    assert.equal(fields.t.value,"draft");
+    assert.deepEqual(posted,[["reply","second\ntwo"]]);
+    const late=fields.f.onsubmit({preventDefault(){}});
+    api("second");
+    finish();
+    await late;
+    assert.equal(fields.t.value,"another");
+    api("first");
+    assert.equal(fields.t.value,"");
+    console.log("phone drafts passed");
+})().catch(e=>{console.error(e);process.exitCode=1});
