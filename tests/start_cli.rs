@@ -48,6 +48,17 @@ fn an_agents_folder_has_to_be_there() {
         assert!(ok && sessions().len() == i + 1 && sessions()[i].contains(&format!("-c {full} ")) && kept().starts_with(&format!("kite\t{full}\t")), "{dir}: {said} {:?} {}", sessions(), kept());
     }
 
+    // a program that ends at once (the stand-in lists no session) is no agent, and it's said how to see why
+    let (ok, said) = run(&["gone", "my app", "--run", "cat -x"]);
+    let full = home.join("work/my app").display().to_string();
+    assert!(!ok && said.contains(&format!("gone ended as soon as it started. To see why, run its command yourself in {full}: cat -x")), "{said}");
+    assert!(kept().contains(&format!("gone\t{full}\t\tcat -x\tended=yes")), "{}", kept());
+    // one that was ended starts again by its name alone: its program, in its folder
+    std::fs::write(config.join("agents"), kept().replace("pingpong turns kite cat", "pingpong turns kite cat\tended=yes")).unwrap();
+    let (ok, said) = run(&["kite"]);
+    assert!(ok && said.contains(&format!("kite is starting in {full} (pingpong turns kite cat)")) && sessions().last().unwrap().contains(&format!("-c {full} ")), "{said}");
+    assert!(!kept().lines().any(|l| l.starts_with("kite") && l.contains("ended")), "{}", kept());
+
     // after a restart: the one whose folder is gone isn't started, stays remembered, and it's said why
     let before = sessions().len();
     std::fs::write(config.join("agents"), kept() + "wren\t/nowhere/app\t\tpingpong turns wren cat\n").unwrap();

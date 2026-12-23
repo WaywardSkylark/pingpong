@@ -1,34 +1,79 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Run one Codex turn for pingpong agent start NAME --turns pingpong-codex."""
+"""pingpong-codex: Codex agents in pingpong's chat, through Codex's app-server.
+
+  pingpong-codex start NAME [FOLDER]    an agent whose app-server stays up between messages
+  pingpong-codex model NAME MODEL       the model it uses from its next message on
+  pingpong-codex ask NAME MESSAGE       one message, with an app-server of its own (run by pingpong turns
+                                        when the one that stays up can't be had)
+  pingpong-codex ask NAME --stay        what pingpong turns keeps running: each line in is {"ask": MESSAGE},
+                                        each line out {"answer": TEXT} or {"error": WHY}
+
+Needs Python 3 and a signed-in Codex CLI on the PATH. The conversation's id and the model are kept in
+~/.config/pingpong/codex, so a restart goes on with them.
+"""
 
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
 
 
-def thread_file():
-    name = os.environ.get("PINGPONG_AGENT")
-    if not name:
-        raise ValueError("missing PINGPONG_AGENT")
+class Refused(Exception):
+    """Codex answered, and the answer is no. (Any other error means the app-server can't be used any more.)"""
+
+
+def state_file(key):
     config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
     folder = config / "pingpong" / "codex"
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    key = hashlib.sha256(os.fsencode(name) + b"\0" + os.getcwdb()).hexdigest()
     return folder / key
 
 
-def run(server, state, message):
-    def send(packet):
-        server.stdin.write(json.dumps(packet) + "\n")
-        server.stdin.flush()
+def thread_file(name):
+    return state_file(hashlib.sha256(os.fsencode(name) + b"\0" + os.getcwdb()).hexdigest())
 
-    def receive():
-        line = server.stdout.readline()
+
+def model_file(name):
+    if not re.fullmatch(r"[a-z0-9_-]+", name):
+        raise Refused(f"{name} isn't an agent's name")
+    return state_file(name + ".model")
+
+
+def write(path, text):
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as f:
+        f.write(text)
+    os.replace(f.name, path)
+
+
+class Server:
+    def __init__(self):
+        self.asked = 0
+        self.process = subprocess.Popen(["codex", "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        text=True, encoding="utf-8")
+        self.request("initialize", {"clientInfo": {"name": "pingpong", "version": "1"}})
+        self.send({"method": "initialized"})
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        try:
+            self.process.stdin.close()
+            self.process.wait(timeout=2)
+        except (OSError, subprocess.TimeoutExpired):
+            self.process.kill()
+
+    def send(self, packet):
+        self.process.stdin.write(json.dumps(packet) + "\n")
+        self.process.stdin.flush()
+
+    def receive(self):
+        line = self.process.stdout.readline()
         if not line:
             raise ValueError("app-server closed the connection")
         packet = json.loads(line)
@@ -37,74 +82,128 @@ def run(server, state, message):
             raise ValueError("unsupported app-server request " + packet["method"])
         return packet
 
-    def request(number, method, params):
-        send({"id": number, "method": method, "params": params})
+    def request(self, method, params):
+        self.asked += 1
+        send_id = self.asked
+        self.send({"id": send_id, "method": method, "params": params})
         while True:
-            packet = receive()
-            if packet.get("id") == number:
+            packet = self.receive()
+            if packet.get("id") == send_id:
                 if "error" in packet:
-                    raise ValueError(method + " failed")
+                    raise Refused(f"{method} failed: {packet['error'].get('message', '')}")
                 return packet["result"]
 
-    request(1, "initialize", {"clientInfo": {"name": "pingpong", "version": "1"}})
-    send({"method": "initialized"})
-    params = {"cwd": os.getcwd(), "sandbox": "workspace-write", "approvalPolicy": "never"}
-    if state.exists():
-        params["threadId"] = state.read_text().strip()
-        thread = request(2, "thread/resume", params)["thread"]["id"]
-        if thread != params["threadId"]:
-            raise ValueError("resumed a different thread")
-    else:
-        thread = request(2, "thread/start", params)["thread"]["id"]
-        # Save before sending the message so a stopped run can still resume.
-        with tempfile.NamedTemporaryFile(mode="w", dir=state.parent, delete=False) as f:
-            f.write(thread)
-        os.replace(f.name, state)
-
-    turn = request(3, "turn/start", {
-        "threadId": thread, "input": [{"type": "text", "text": message}]
-    })["turn"]["id"]
-    final = legacy = ""
-    while True:
-        packet = receive()
-        data = packet.get("params", {})
-        if data.get("threadId") != thread:
-            continue
-        if packet.get("method") == "item/completed" and data["turnId"] == turn:
-            item = data["item"]
-            if item["type"] == "agentMessage":
-                if item.get("phase") == "final_answer":
-                    final = item["text"]
-                elif item.get("phase") is None:
-                    legacy = item["text"]
-        elif packet.get("method") == "turn/completed" and data["turn"]["id"] == turn:
-            status = data["turn"]["status"]
-            if status != "completed":
-                raise ValueError("turn " + status)
-            if not (final or legacy).strip():
-                raise ValueError("turn ended without an answer")
-            return final or legacy
-
-
-def main():
-    if len(sys.argv) != 2:
-        sys.exit("usage: pingpong-codex MESSAGE")
-    state = thread_file()
-    with subprocess.Popen(["codex", "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          text=True, encoding="utf-8") as server:
-        try:
-            answer = run(server, state, sys.argv[1])
-        finally:
-            server.stdin.close()
+    def open(self, name):
+        """Goes on with the agent's conversation, or starts one. Returns what the chat should know of it."""
+        state, note = thread_file(name), ""
+        params = {"cwd": os.getcwd(), "sandbox": "workspace-write", "approvalPolicy": "never"}
+        if state.exists():
+            kept = state.read_text().strip()
             try:
-                server.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                server.kill()
-    print(answer)
+                self.thread = self.request("thread/resume", dict(params, threadId=kept))["thread"]["id"]
+                if self.thread != kept:
+                    raise ValueError("resumed a different thread")
+                return note
+            except Refused as why:
+                if "no rollout found" not in str(why):
+                    raise
+                # Codex no longer has it. Without a new one, every message from here on would fail.
+                note = "(Codex no longer has my earlier conversation: this is a new one.)\n"
+        self.thread = self.request("thread/start", params)["thread"]["id"]
+        # Save before sending the message so a stopped run can still resume.
+        write(state, self.thread)
+        return note
+
+    def turn(self, name, message):
+        params = {"threadId": self.thread, "input": [{"type": "text", "text": message}]}
+        if model_file(name).exists():
+            params["model"] = model_file(name).read_text().strip()
+        turn = self.request("turn/start", params)["turn"]["id"]
+        final = legacy = ""
+        while True:
+            packet = self.receive()
+            data = packet.get("params", {})
+            if data.get("threadId") != self.thread:
+                continue
+            if packet.get("method") == "item/completed" and data["turnId"] == turn:
+                item = data["item"]
+                if item["type"] == "agentMessage":
+                    if item.get("phase") == "final_answer":
+                        final = item["text"]
+                    elif item.get("phase") is None:
+                        legacy = item["text"]
+            elif packet.get("method") == "turn/completed" and data["turn"]["id"] == turn:
+                status = data["turn"]["status"]
+                if status != "completed":
+                    why = (data["turn"].get("error") or {}).get("message", "")
+                    raise Refused(f"turn {status}" + (f": {why}" if why else ""))
+                if not (final or legacy).strip():
+                    raise Refused("turn ended without an answer")
+                return final or legacy
+
+
+def ask(name, message):
+    with Server() as server:
+        note = server.open(name)
+        print(note + server.turn(name, message))
+
+
+def stay(name):
+    def say(**reply):
+        print(json.dumps(reply), flush=True)
+
+    with Server() as server:
+        note = server.open(name)
+        for line in sys.stdin:
+            try:
+                say(answer=note + server.turn(name, json.loads(line)["ask"]))
+                note = ""
+            except Refused as why:
+                say(error=f"pingpong-codex: {why}")
+            # Anything else ends this program: pingpong turns starts it again and goes on with the thread.
+
+
+def model(name, wanted):
+    path = model_file(name)
+    with Server() as server:
+        known, more = [], {}
+        while True:
+            page = server.request("model/list", more)
+            known += [m["model"] for m in page["data"]]
+            if not page.get("nextCursor"):
+                break
+            more = {"cursor": page["nextCursor"]}
+    if wanted == "default":
+        path.unlink(missing_ok=True)
+    elif wanted in known:
+        write(path, wanted)
+    else:
+        raise Refused(f"{wanted} isn't one of Codex's models (default, {', '.join(known)})")
+
+
+def start(name, folder):
+    model_file(name)  # (refuses what can't be a name)
+    os.execvp("pingpong", ["pingpong", "agent", "start", name, str(Path(folder).resolve()),
+                           "--turns", f"--stay pingpong-codex ask {name}"])
+
+
+def main(words):
+    verb, rest = (words or [""])[0], words[1:]
+    if verb == "start" and len(rest) in (1, 2):
+        start(rest[0], rest[1] if len(rest) == 2 else ".")
+    elif verb == "model" and len(rest) == 2:
+        model(*rest)
+    elif verb == "ask" and len(rest) == 2:
+        if rest[1] == "--stay":
+            stay(rest[0])
+        else:
+            ask(*rest)
+    else:
+        sys.exit(__doc__.strip())
 
 
 if __name__ == "__main__":
     try:
-        main()
-    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        main(sys.argv[1:])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, Refused) as error:
         sys.exit(f"pingpong-codex: {error}")

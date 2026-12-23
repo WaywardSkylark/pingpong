@@ -277,8 +277,13 @@ fn signal(pid: u32, sig: i32) {
     }
 }
 
+/// Notes who `root` has started by now: one whose parent has ended is still ended with it.
+pub(crate) fn note_family(root: u32, seen: &mut HashSet<u32>) {
+    family(&processes(), root, seen);
+}
+
 /// Ends `root` and all it started: stopped first, so that nothing new is started meanwhile.
-fn end_family(root: u32, seen: &mut HashSet<u32>) {
+pub(crate) fn end_family(root: u32, seen: &mut HashSet<u32>) {
     #[cfg(unix)]
     {
         const KILL: i32 = 9;
@@ -419,9 +424,8 @@ pub fn run(mut command: Command, limit: Option<Duration>, most: usize, stop: &At
             let _ = child.kill(); // (where there's no /proc: the program itself at least)
             break child.wait()?;
         }
-        // (who it started, noted now and then: one whose parent has ended is still ended with it)
         if looked.elapsed() > Duration::from_secs(5) {
-            family(&processes(), child.id(), &mut seen);
+            note_family(child.id(), &mut seen);
             looked = Instant::now();
         }
         std::thread::sleep(Duration::from_millis(50));

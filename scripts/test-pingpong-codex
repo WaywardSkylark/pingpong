@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Exercise the helper across separate runs with a local stand-in for codex."""
+"""Exercise pingpong-codex, one message a run and staying up, with a local stand-in for codex."""
 
 import json
 import os
@@ -9,81 +9,111 @@ import subprocess
 import sys
 import tempfile
 
+MESSAGE = '--hello "world"\n\u2600'
+
 
 def fake_server():
-    def read(method):
-        packet = json.loads(input())
-        assert packet["method"] == method
-        return packet
+    """Speaks the app-server's side. MODE says what goes wrong; ./starts has a line for each start."""
+    assert sys.argv[1:] == ["app-server"]
+    mode, turns = os.environ["MODE"], 0
+    with open("starts", "a") as f:
+        f.write("up\n")
 
     def send(**packet):
         print(json.dumps(packet), flush=True)
 
-    assert sys.argv[1:] == ["app-server"]
-    send(id=read("initialize")["id"], result={})
-    read("initialized")
-    mode = os.environ["MODE"]
-    packet = read("thread/start" if mode == "new" else "thread/resume")
-    assert packet["params"]["cwd"] == os.getcwd()
-    assert packet["params"]["sandbox"] == "workspace-write"
-    assert packet["params"]["approvalPolicy"] == "never"
-    if mode != "new":
-        assert packet["params"]["threadId"] == "thread"
-    if mode == "missing":
-        send(id=packet["id"], error={"code": -1, "message": "missing"})
-        return
-    send(id=packet["id"], result={"thread": {"id": "thread"}})
-    packet = read("turn/start")
-    assert packet["params"] == {"threadId": "thread", "input": [{"type": "text", "text": MESSAGE}]}
-    send(id=packet["id"], result={"turn": {"id": "current"}})
-    if mode == "approval":
-        send(id=8, method="item/commandExecution/requestApproval", params={})
-        return
-    for thread, turn, phase, text in [
-        ("thread", "current", "commentary", "working"),
-        ("thread", "current", None if mode == "old" else "final_answer", "answer"),
-        ("other", "current", "final_answer", "wrong thread"),
-        ("thread", "other", "final_answer", "wrong turn"),
-        ("thread", "current", "partial_answer", "partial"),
-    ]:
-        send(method="item/completed", params={"threadId": thread, "turnId": turn,
-             "item": {"type": "agentMessage", "phase": phase, "text": text}})
-    if mode == "disconnect":
-        print("server diagnostic", file=sys.stderr)
-        return
-    send(method="turn/completed", params={"threadId": "thread", "turn": {
-        "id": "current", "status": "failed" if mode == "failed" else "completed"}})
-    assert not sys.stdin.read()
+    for line in sys.stdin:
+        packet = json.loads(line)
+        method, params = packet["method"], packet.get("params", {})
+        if method == "initialize":
+            send(id=packet["id"], result={})
+        elif method == "model/list":
+            more = "cursor" not in params
+            send(id=packet["id"], result={"data": [{"model": "big" if more else "small"}], "nextCursor": "2" if more else None})
+        elif method in ("thread/start", "thread/resume"):
+            assert (params["cwd"], params["sandbox"], params["approvalPolicy"]) == (os.getcwd(), "workspace-write", "never")
+            if method == "thread/resume" and mode in ("gone", "refused"):
+                send(id=packet["id"], error={"code": -1, "message": "no rollout found for thread id x" if mode == "gone" else "not now"})
+                continue
+            thread = params.get("threadId", "thread")
+            send(id=packet["id"], result={"thread": {"id": thread}})
+        elif method == "turn/start":
+            turns += 1
+            turn = f"turn{turns}"
+            text = params["input"][0]["text"]
+            assert params["threadId"] == "thread"
+            send(id=packet["id"], result={"turn": {"id": turn}})
+            if mode == "approval":
+                send(id=8, method="item/commandExecution/requestApproval", params={})
+                continue
+            if mode == "disconnect":
+                print("server diagnostic", file=sys.stderr)
+                return
+            for t, u, phase, said in [
+                ("thread", turn, None if mode == "old" else "final_answer", f"{method} {turns} {params.get('model', '-')} {text}"),
+                ("other", turn, "final_answer", "wrong thread"),
+                ("thread", "other", "final_answer", "wrong turn"),
+                ("thread", turn, "partial_answer", "partial"),
+            ]:
+                send(method="item/completed", params={"threadId": t, "turnId": u,
+                     "item": {"type": "agentMessage", "phase": phase, "text": said}})
+            failed = mode == "failed" or "fail" in text
+            send(method="turn/completed", params={"threadId": "thread", "turn": {"id": turn,
+                 "status": "failed" if failed else "completed", "error": {"message": "limit reached"} if failed else None}})
 
 
-MESSAGE = '--hello "world"\n☀'
 if Path(sys.argv[0]).name == "codex":
     fake_server()
     sys.exit()
 
 helper = Path(__file__).resolve().with_name("pingpong-codex")
 with tempfile.TemporaryDirectory() as directory:
-    root = Path(directory)
+    root = Path(directory).resolve()
     (root / "codex").symlink_to(Path(__file__).resolve())
     env = dict(HOME=directory, XDG_CONFIG_HOME=directory, PATH=directory + ":" + os.environ["PATH"])
+    starts = lambda: len((root / "starts").read_text().splitlines())
 
-    def check(mode, error="", name="one", cwd=root):
-        result = subprocess.run([helper, MESSAGE], env=dict(env, MODE=mode, PINGPONG_AGENT=name),
-                                cwd=cwd, capture_output=True, text=True, timeout=10)
+    def run(mode, *words, cwd=root, given=None):
+        return subprocess.run([helper, *words], env=dict(env, MODE=mode), cwd=cwd, input=given,
+                              capture_output=True, text=True, timeout=10)
+
+    def check(mode, error="", name="one", cwd=root, said=f"turn/start 1 - {MESSAGE}\n", stderr=""):
+        result = run(mode, "ask", name, MESSAGE, cwd=cwd)
         if error:
-            assert result.returncode and not result.stdout and error in result.stderr, result
-            if mode == "disconnect":
-                assert "server diagnostic" in result.stderr, result
+            assert result.returncode and not result.stdout and error in result.stderr and stderr in result.stderr, result
         else:
-            assert (result.returncode, result.stdout, result.stderr) == (0, "answer\n", ""), result
+            assert (result.returncode, result.stdout, result.stderr) == (0, said, ""), result
 
     check("new")
     check("resume")
-    check("missing", "thread/resume failed")
-    check("failed", "turn failed")
+    check("refused", "thread/resume failed: not now")
+    check("gone", said=f"(Codex no longer has my earlier conversation: this is a new one.)\nturn/start 1 - {MESSAGE}\n")
+    check("resume")
+    check("failed", "turn failed: limit reached")
     check("approval", "unsupported app-server request")
-    check("disconnect", "closed the connection")
+    check("disconnect", "closed the connection", stderr="server diagnostic")
     check("old")
     check("new", name="two")
     check("new", cwd=root / "pingpong")
+
+    # staying up: several messages, one app-server; a failed turn is an answer, and the next still works
+    asks = "".join(json.dumps({"ask": text}) + "\n" for text in ["a\nb", "fail", "c"])
+    before = starts()
+    result = run("resume", "ask", "one", "--stay", given=asks)
+    replies = [json.loads(line) for line in result.stdout.splitlines()]
+    assert result.returncode == 0 and starts() == before + 1, result
+    assert replies == [{"answer": "turn/start 1 - a\nb"}, {"error": "pingpong-codex: turn failed: limit reached"}, {"answer": "turn/start 3 - c"}], replies
+    # the app-server gone, or asking what nobody can answer: it ends, for pingpong turns to start again
+    for mode in ("disconnect", "approval"):
+        result = run(mode, "ask", "one", "--stay", given=asks)
+        assert result.returncode and not result.stdout, result
+
+    # the model: only one Codex has, from the next message on
+    assert "small" in run("new", "model", "one", "huge").stderr
+    assert run("new", "model", "one", "small").returncode == 0
+    check("resume", said=f"turn/start 1 small {MESSAGE}\n")
+    check("new", name="three")
+    assert run("new", "model", "one", "default").returncode == 0
+    check("resume")
+    assert run("new", "model", "../x", "small").returncode
 print("pingpong-codex passed")

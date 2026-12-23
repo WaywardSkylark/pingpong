@@ -3903,16 +3903,27 @@ pub fn agents_and_busy() -> (Vec<String>, Vec<String>, Vec<String>, Vec<(String,
 
 /// Types a message into the agent's prompt and presses Enter.
 pub fn deliver(name: &str, text: &str) -> Result<(), String> {
-    let session = format!("{}{name}", prefix());
-    let one_line = text.replace(['\r', '\n'], " ");
     let mut c = tmux();
-    c.args(["send-keys", "-t", &session, "-l", "--", &one_line]);
+    c.args(["send-keys", "-t", &format!("{}{name}", prefix()), "-l", "--", &text.replace(['\r', '\n'], " ")]);
     run(c)?;
     // (a moment, or the Enter lands in the middle of the paste)
     std::thread::sleep(std::time::Duration::from_millis(200));
+    press(name, &["Enter"])
+}
+
+/// `deliver`, for a program pingpong doesn't know: as a paste, which says where it ends to a program
+/// that asks for that. Typed fast, some (Codex) take the Enter after a long text for a part of it,
+/// however long it's waited with.
+pub(crate) fn deliver_pasted(name: &str, text: &str) -> Result<(), String> {
+    let buffer = format!("{}{name}", prefix());
     let mut c = tmux();
-    c.args(["send-keys", "-t", &session, "Enter"]);
-    run(c).map(|_| ())
+    c.args(["set-buffer", "-b", &buffer, "--", &text.replace(['\r', '\n'], " ")]);
+    run(c)?;
+    let mut c = tmux();
+    c.args(["paste-buffer", "-d", "-p", "-b", &buffer, "-t", &buffer]);
+    run(c)?;
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    press(name, &["Enter"])
 }
 
 // ---- files shared in the chat, and long reports ----
@@ -4886,6 +4897,14 @@ pub(crate) fn inbox_take_one(dir: &std::path::Path, name: &str, id: &str) -> std
     inbox_write(dir, name, &rest)
 }
 
+/// Takes the waiting messages whose id starts so out of the agent's inbox.
+pub(crate) fn inbox_drop(dir: &std::path::Path, name: &str, id: &str) -> std::io::Result<()> {
+    let _held = hold_inbox(dir);
+    let all = inbox_unread(dir, name);
+    let rest: Vec<Line> = all.iter().filter(|l| !l.id.starts_with(id)).cloned().collect();
+    if rest.len() == all.len() { Ok(()) } else { inbox_write(dir, name, &rest) }
+}
+
 /// Puts a message back at the front of the agent's inbox (typing it didn't work).
 pub(crate) fn inbox_put_back(dir: &std::path::Path, name: &str, line: &Line) {
     let _held = hold_inbox(dir);
@@ -5505,9 +5524,14 @@ fn remembered_text(all: &[Remembered]) -> String {
         .collect()
 }
 
+/// The agents there are, running or to be brought back; not those that were ended (see `forget`).
 pub fn remembered() -> Vec<Remembered> {
-    parse_remembered(&std::fs::read_to_string(agents_path()).unwrap_or_default())
+    let all = parse_remembered(&std::fs::read_to_string(agents_path()).unwrap_or_default());
+    all.into_iter().filter(|a| a.extra(ENDED).is_empty()).collect()
 }
+
+/// The setting that marks an agent that was ended on purpose.
+const ENDED: &str = "ended";
 
 /// Changes that file, one change at a time: agents started at once by several commands would
 /// otherwise each write what they read, and lose each other's lines (a sandbox, a cap).
@@ -5574,17 +5598,61 @@ pub fn remember(agent: Remembered) {
     });
 }
 
-/// Takes an agent out of that file (it was ended on purpose).
+/// An agent was ended on purpose: it's no agent any more, and isn't brought back. Its line stays,
+/// marked, so that starting that name again gives the same program in the same folder (`revive`),
+/// with a new Claude Code session.
 pub fn forget(name: &str) {
-    change_remembered(&agents_path(), |all| all.retain(|a| a.name != name));
+    forget_in(&agents_path(), name);
+}
+
+fn forget_in(path: &std::path::Path, name: &str) {
+    change_remembered(path, |all| {
+        for a in all.iter_mut().filter(|a| a.name == name) {
+            a.session.clear();
+            a.set_extra(ENDED, "yes");
+        }
+    });
+}
+
+/// An agent of this name that was ended counts again. Returns what's kept under the name, and whether
+/// it had been ended.
+pub fn revive(name: &str) -> Option<(Remembered, bool)> {
+    revive_in(&agents_path(), name)
+}
+
+fn revive_in(path: &std::path::Path, name: &str) -> Option<(Remembered, bool)> {
+    let mut found = None;
+    change_remembered(path, |all| {
+        if let Some(a) = all.iter_mut().find(|a| a.name == name) {
+            let ended = !a.extra(ENDED).is_empty();
+            a.set_extra(ENDED, "");
+            found = Some((a.clone(), ended));
+        }
+    });
+    found
+}
+
+/// Whether the agent just started is still there after `wait`: a program that refuses its options, or
+/// isn't signed in, ends at once and takes its message with it.
+pub fn stayed(name: &str, wait: std::time::Duration) -> bool {
+    let until = std::time::Instant::now() + wait;
+    while std::time::Instant::now() < until {
+        if !agents().iter().any(|a| a == name) {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    true
 }
 
 /// A renamed agent keeps its folder and its session under the new name.
 pub fn remember_rename(old: &str, new: &str) {
-    if let Some(a) = remembered().into_iter().find(|a| a.name == old) {
-        forget(old);
-        remember(Remembered { name: new.into(), ..a });
-    }
+    change_remembered(&agents_path(), |all| {
+        if all.iter().any(|a| a.name == old) {
+            all.retain(|a| a.name != new); // (one of that name that was ended)
+        }
+        all.iter_mut().filter(|a| a.name == old).for_each(|a| a.name = new.into());
+    });
     let on = crate::approve::is_on(old);
     let _ = crate::approve::set(old, true).and_then(|_| crate::approve::set(new, on));
     let v = told_version(old);
@@ -7745,6 +7813,39 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap().lines().count(), HAD_KEPT + 1);
         assert!(inbox_had(&dir, "kite", &a.id) && inbox_had(&dir, "kite", &format!("desk-{}", HAD_KEPT * 2 - 1)) && !inbox_had(&dir, "kite", "desk-1"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_ended_agent_starts_again_as_it_was() {
+        let folder = std::env::temp_dir().join(format!("pingpong-ended-{}", std::process::id()));
+        let path = folder.join("agents");
+        change_remembered(&path, |all| {
+            for (name, session, command) in [("kite", "", "pingpong turns kite --stay pingpong-codex ask kite"), ("wren", "0b0f", "")] {
+                all.push(Remembered { name: name.into(), dir: "/w".into(), session: session.into(), command: command.into(), extra: vec![("sandbox".into(), "edit".into())] });
+            }
+        });
+        let kept = || parse_remembered(&std::fs::read_to_string(&path).unwrap());
+        let before = kept();
+        forget_in(&path, "kite");
+        forget_in(&path, "wren");
+        assert!(kept().iter().all(|a| a.extra(ENDED) == "yes" && a.session.is_empty()));
+        assert_eq!(revive_in(&path, "kite"), Some((before[0].clone(), true)));
+        assert_eq!(revive_in(&path, "kite"), Some((before[0].clone(), false)));
+        assert_eq!((kept()[0].extra(ENDED), kept()[1].extra(ENDED)), ("", "yes"));
+        assert_eq!(revive_in(&path, "nobody"), None);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_new_welcome_takes_the_place_of_one_that_waits() {
+        let dir = std::env::temp_dir().join(format!("pingpong-drop-{}", std::process::id()));
+        for id in ["welcome-kite-1", "desk-1", "welcome-kite-old-1"] {
+            let l = Line { id: id.into(), time: 1, from: "pingpong".into(), human: false, kind: Kind::Say, to: "kite".into(), text: "hi".into() };
+            inbox_add(&dir, "kite", &l).unwrap();
+        }
+        inbox_drop(&dir, "kite", "welcome-kite-1").unwrap();
+        assert_eq!(inbox_unread(&dir, "kite").iter().map(|l| l.id.as_str()).collect::<Vec<_>>(), ["desk-1", "welcome-kite-old-1"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

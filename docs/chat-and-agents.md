@@ -73,6 +73,7 @@ waited for, up to 10 minutes; then the chat says which model it runs on, or why 
   its own terminal. If that model is refused then (it's gone, or not for your account), the agent is put on the default, and
   the chat says so.
 - **`pingpong-api`**: any model its provider has, from its next message on.
+- **`pingpong-codex`**: any model Codex lists, from its next message on; `default` goes back to Codex's own.
 - **Another program**: give its command when you start it, `--model-command "COMMAND"`. The model is added at its
   end. For a `--run` program it's typed into it (`/model`, say), again at each start, and pingpong can't tell
   whether the program took it; for a `--turns` program it's run as a command. Without one, the chat says that the program sets its model

@@ -99,7 +99,7 @@ pub trait Adapter: Sync {
         if chat::inbox_take_one(dir, name, &unread[0].id).is_err() {
             return Pumped::Waiting;
         }
-        if chat::deliver(name, &self.typed(&unread[0])).is_err() {
+        if chat::deliver_pasted(name, &self.typed(&unread[0])).is_err() {
             chat::inbox_put_back(dir, name, &unread[0]);
             return Pumped::Waiting;
         }
@@ -176,8 +176,10 @@ impl std::fmt::Debug for dyn Adapter {
     }
 }
 
-/// A line from pingpong itself for an agent's inbox, typed as it is.
+/// A line from pingpong itself for an agent's inbox, typed as it is. It takes the place of an earlier
+/// one of the same sort that still waits there (an agent started twice is welcomed once).
 fn to_inbox(name: &str, what: &str, text: String) {
+    let _ = chat::inbox_drop(&chat::inbox_dir(), name, &format!("{what}-{name}-"));
     let l = Line { id: format!("{what}-{name}-{}", chat::now()), time: chat::now(), from: "pingpong".into(), human: false, kind: Kind::Say, to: name.into(), text };
     let _ = chat::inbox_add(&chat::inbox_dir(), name, &l);
 }
@@ -448,12 +450,17 @@ impl Turns {
         format!("{}{name} {program}", Self::COMMAND)
     }
 
-    /// The shell command that switches the model of what `command` runs, the model as its $0: an agent
-    /// of pingpong-api's has one of its own.
-    fn api_model(command: &str) -> Option<String> {
+    /// pingpong's own helpers that switch their agent's model: run as `HELPER ask NAME` for a message,
+    /// and `HELPER model NAME MODEL` for that.
+    const SWITCHING: &[&str] = &["pingpong-api", "pingpong-codex"];
+
+    /// The shell command that switches the model of what `command` runs, the model as its $0, when
+    /// that's one of these helpers.
+    fn helper_model(command: &str) -> Option<String> {
         let (_, program) = command.strip_prefix(Self::COMMAND)?.split_once(' ')?;
-        let (api, name) = program.rsplit_once(" ask ")?;
-        api.trim_end_matches(['"', '\'']).ends_with("pingpong-api").then(|| format!("{api} model {name} \"$0\""))
+        let (helper, name) = program.strip_prefix(crate::turns::STAY).unwrap_or(program).trim_start().rsplit_once(" ask ")?;
+        let file = helper.trim_end_matches(['"', '\'']).rsplit('/').next()?;
+        Self::SWITCHING.contains(&file).then(|| format!("{helper} model {name} \"$0\""))
     }
 
     /// Runs what switches a model, in the agent's folder, as its message runs are.
@@ -494,7 +501,7 @@ impl Adapter for Turns {
     /// By a command, run beside it: the next message's run finds the new model.
     fn set_model(&self, name: &str, model: &str) -> Result<String, String> {
         let (command, dir) = chat::remembered().into_iter().find(|a| a.name == name).map(|a| (a.command, a.dir)).unwrap_or_default();
-        let script = model_command(name).map(|c| format!("{c} \"$0\"")).or_else(|| Turns::api_model(&command)).ok_or(SETS_ITSELF)?;
+        let script = model_command(name).map(|c| format!("{c} \"$0\"")).or_else(|| Turns::helper_model(&command)).ok_or(SETS_ITSELF)?;
         Turns::switch(&script, model, &dir)
     }
 
@@ -696,8 +703,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_turns_agents_model_is_switched_by_a_command() {
-        assert_eq!(Turns::api_model("pingpong turns robin /home/you/.local/bin/pingpong-api ask robin").unwrap(), "/home/you/.local/bin/pingpong-api model robin \"$0\"");
-        assert_eq!(Turns::api_model("pingpong turns robin python3 bot.py"), None);
+        assert_eq!(Turns::helper_model("pingpong turns robin /home/you/.local/bin/pingpong-api ask robin").unwrap(), "/home/you/.local/bin/pingpong-api model robin \"$0\"");
+        assert_eq!(Turns::helper_model("pingpong turns robin --stay pingpong-codex ask robin").unwrap(), "pingpong-codex model robin \"$0\"");
+        assert_eq!(Turns::helper_model("pingpong turns robin python3 bot.py"), None);
+        assert_eq!(Turns::helper_model("pingpong turns robin my-pingpong-api ask robin"), None);
         assert_eq!(Turns.set_model("nobody-by-this-name", "x"), Err(SETS_ITSELF.into()));
         // (the model is one word to it, whatever is in it)
         assert_eq!(Turns::switch("[ \"$0\" = 'a b' ]", "a b", "/"), Ok("a b".into()));

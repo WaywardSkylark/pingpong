@@ -95,7 +95,9 @@ pub struct Place {
 /// `ids`: the file that keeps each repository's word.
 fn place_in(path: &str, ids: &Path) -> Place {
     let path = slashed(path);
-    let Some(top) = Path::new(&path).ancestors().filter_map(Path::to_str).find(|d| openable(d).join(".git").exists()) else {
+    // (an empty .git is no repository: Codex's sandbox leaves some behind when it's ended halfway)
+    let is_top = |d: &&str| { let git = openable(d).join(".git"); git.is_file() || git.join("HEAD").exists() };
+    let Some(top) = Path::new(&path).ancestors().filter_map(Path::to_str).find(is_top) else {
         return Place { path, ..Place::default() };
     };
     Place { repo: repo_id(top, ids), copy: top.into(), path: path[top.len()..].trim_start_matches('/').into() }
@@ -471,6 +473,7 @@ mod tests {
         assert_eq!(same(&one, &at("other/src/a.rs")), None);
         assert_eq!(std::fs::read_to_string(&ids).unwrap().lines().count(), if cfg!(windows) { 3 } else { 4 }, "git is asked once for each");
         assert_eq!(at("one/src/a.rs"), one);
+        std::fs::create_dir(dir.join(".git")).unwrap();
         assert_eq!(at("loose.txt"), Place { path: slashed(&dir.join("loose.txt").display().to_string()), ..Place::default() });
         let _ = std::fs::remove_dir_all(dir);
     }

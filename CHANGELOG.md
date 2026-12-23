@@ -1,5 +1,14 @@
 # Changes
 
+## Unreleased
+
+- `pingpong-codex`: Codex agents through Codex's app-server, which stays up between messages and is started
+  again if it fails. `/model` works for them.
+- `--turns "--stay COMMAND"` keeps any program up between messages, with the same recovery.
+- An agent's name keeps its program and folder after `pingpong kill`; a program that ends as soon as it's
+  started is reported; a long message typed into a `--run` program is no longer left unsent.
+- A `pingpong` command that a sandbox keeps from the window says so.
+
 ## 0.17.0 (22 December 2026)
 
 - Agents can run in a sandbox (`--sandbox edit|read`, Linux), with caps on memory, processes, run time
