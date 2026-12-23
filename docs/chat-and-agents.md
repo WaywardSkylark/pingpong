@@ -27,7 +27,8 @@ To mention an agent without sending it the message, put the name in single quote
 The same things work from a terminal: `pingpong say "text"` and `pingpong order kite "run the tests"`.
 
 **Settings > Chat and agents > Untagged messages go to** names the agent that gets untagged messages
-(`chat` unless you change it; empty: untagged messages are only shown).
+(`chat` unless you change it). When that agent isn't running, the lead gets them, or the only agent there is.
+Empty: untagged messages are only shown.
 
 ## Controlling agents
 

@@ -176,6 +176,7 @@ pingpong-api start kite --provider openai
  its own terminal. If that model is refused then (it's gone, or not for your account), the agent is put on the default, and
  the chat says so.
 </li><li><b><code>pingpong-api</code></b>: any model its provider has, from its next message on.
+</li><li><b><code>pingpong-codex</code></b>: any model Codex lists, from its next message on; <code>default</code> goes back to Codex's own.
 </li><li><b>Another program</b>: give its command when you start it, <code>--model-command "COMMAND"</code>. The model is added at its
  end. For a <code>--run</code> program it's typed into it (<code>/model</code>, say), again at each start, and pingpong can't tell
  whether the program took it; for a <code>--turns</code> program it's run as a command. Without one, the chat says that the program sets its model
@@ -375,7 +376,7 @@ docs/           sam lead
 <tr><td>Kind</td><td>Start it with</td><td>A message reaches it</td></tr>
 <tr><td><b>Claude Code</b></td><td><code>pingpong agent start NAME [FOLDER]</code></td><td>Typed in when its prompt is ready, or handed over between two steps of a job</td></tr>
 <tr><td><b>Interactive</b>: a program you'd talk to in a terminal (aider, codex)</td><td><code>pingpong agent start NAME [FOLDER] --run "COMMAND"</code></td><td>Typed in once its screen has stayed the same for 2 seconds</td></tr>
-<tr><td><b>One run per message</b>: a script, an API, a program with a "print the answer and end" mode</td><td><code>pingpong agent start NAME [FOLDER] --turns "COMMAND"</code></td><td>As the last argument of a new run</td></tr>
+<tr><td><b>One run per message</b>: a script, an API, a program with a "print the answer and end" mode</td><td><code>pingpong agent start NAME [FOLDER] --turns "COMMAND"</code></td><td>As the last argument of a new run, or handed to a program that [stays up](#a-program-that-stays-up)</td></tr>
 <tr><td><b>Listening</b> (a listen agent): a session pingpong didn't start</td><td><code>pingpong listen NAME</code>, run by that session</td><td>Printed by that command, which then ends</td></tr>
 </table>
 <p>pingpong starts the first three itself, each in a <code>tmux</code> session: on Windows, inside WSL. It never starts the fourth. You do, wherever you like, Windows without WSL included.</p>
@@ -397,8 +398,10 @@ docs/           sam lead
 </pre>
 <ul><li>Set its API key the way the program asks. Variables ending in <code>_API_KEY</code>, <code>_TOKEN</code> or <code>_SECRET</code> aren't
  passed on to an agent unless <code>--keep-env</code> names them.
-</li><li>The command is kept with the agent's name: <code>pingpong agent start kite</code> later, or a restart of the machine,
- runs the same program again. The program starts afresh, so give it its own way to resume if it has one.
+</li><li>The command and the folder are kept with the agent's name: <code>pingpong agent start kite</code> later (after
+ <code>pingpong kill kite</code> too), or a restart of the machine, runs the same program there again. The program
+ starts afresh, so give it its own way to resume if it has one. <code>--run ""</code> goes back to Claude Code.
+</li><li>A program that ends as soon as it's started is reported, with its command: run that yourself to see why.
 </li><li>To make it the program of every new agent, put the command in <b>Settings &gt; Chat and agents &gt; Agents run</b>.
 </li><li>pingpong can't see its prompt. If the program stops at a question of its own, the next message is typed
  as the answer: start it in a mode that doesn't ask (<code>--yes</code> above), or answer in its terminal
@@ -424,7 +427,23 @@ docs/           sam lead
  Messages that came meanwhile are run next. <code>pingpong kill kite</code> ends the agent.
 </li><li>The run may use the <code>pingpong</code> command itself, for example to close its task.
 </li></ul>
-<p>A whole agent can be this short:</p>
+<h3>A program that stays up</h3>
+<pre>pingpong agent start kite ~/projects/app --turns &quot;--stay my-agent&quot;
+
+</pre>
+<p>For a program that is slow to start or holds the conversation itself. pingpong starts it once, as <code>my-agent --stay</code>, at the first message, and keeps it running in the agent's session, under the agent's caps and sandbox. It reads a line of JSON for each message and answers with one:</p>
+<pre>in    {&quot;ask&quot;: &quot;the message&quot;}
+out   {&quot;answer&quot;: &quot;what goes to the chat&quot;}      or  {&quot;error&quot;: &quot;why there&#x27;s no answer&quot;}
+
+</pre>
+<p>Any other line it prints is shown in the session and otherwise passed over. If it breaks off:</p>
+<ol><li>pingpong starts it again and gives it the message once more, with a word that part of it may be done.
+</li><li>If it breaks off again, the message gets a run of its own: <code>my-agent "the message"</code>. So the program has to
+ take a message that way too.
+</li><li>The next message tries a program that stays up again.
+</li></ol>
+<p><code>pingpong stop</code> and the time limit end the program with all it started, and the next message starts it again. For a conversation to outlive that, the program has to keep it somewhere, as <code>pingpong-codex</code> does.</p>
+<h3>A whole agent in a few lines</h3>
 <pre>#!/bin/sh
 # saved as ~/bin/uptime-agent, started with: pingpong agent start up --turns ~/bin/uptime-agent
 case &quot;$1&quot; in
@@ -433,19 +452,33 @@ case &quot;$1&quot; in
 esac
 
 </pre>
-<p>Two more work this way, in the [helper scripts](#the-helper-scripts):</p>
-<ul><li><code>pingpong-dsh start NAME [FOLDER]</code>: a <b>DeepSeek Harness</b> agent. Every message is one <code>dsh headless</code>
+<p>Three more work this way, in the [helper scripts](#the-helper-scripts):</p>
+<ul><li><code>pingpong-codex start NAME [FOLDER]</code>: a <b>Codex</b> agent. Its app-server stays up between messages (about
+ 220 MB while it waits) and is started again if it fails. The conversation is kept by the agent's name and
+ folder, so it goes on after a restart; if Codex no longer has it, a new one is started and the answer says so.
+ Codex may write in that folder and never asks for approval: what would need one is refused. It needs Python 3
+ and a signed-in Codex CLI on your <code>PATH</code>. <code>/model @NAME MODEL</code> switches its model.
+</li><li><code>pingpong-dsh start NAME [FOLDER]</code>: a <b>DeepSeek Harness</b> agent. Every message is one <code>dsh headless</code>
  turn in that folder, in one dsh session that keeps its memory. It needs a DeepSeek API key in
  <code>DEEPSEEK_API_KEY</code> or in the file <code>dsh-api-key</code> in pingpong's settings folder. For a dsh session open in
  the browser, <code>pingpong-dsh listen NAME</code> is its background job.
 </li><li><code>pingpong-chatbot start [NAME]</code>: a chatbot (<code>chat</code>) on the Claude API that only talks.
 </li></ul>
 <h3>The helper scripts</h3>
-<p><code>pingpong-api</code> with its providers, <code>pingpong-dsh</code> and <code>pingpong-chatbot</code> come in one file, <code>pingpong-helpers.tar.gz</code>, on the <a href="https://github.com/WaywardSkylark/pingpong/releases/latest">release page</a> (releases after 0.16.0). Unpack it where the agents run (on Windows, inside WSL):</p>
+<p><code>pingpong-api</code> with its providers, <code>pingpong-codex</code>, <code>pingpong-dsh</code> and <code>pingpong-chatbot</code> come in one file, <code>pingpong-helpers.tar.gz</code>, on the <a href="https://github.com/WaywardSkylark/pingpong/releases/latest">release page</a> (releases after 0.16.0). Unpack it where the agents run (on Windows, inside WSL):</p>
 <pre>mkdir -p ~/.local &amp;&amp; tar -xzf pingpong-helpers.tar.gz -C ~/.local
 
 </pre>
 <p>The scripts go to <code>~/.local/bin</code>, which has to be on your <code>PATH</code>, and the providers to <code>~/.local/share/pingpong/providers</code>. From the source, <code>scripts/helpers.sh pingpong-helpers.tar.gz</code> makes the file.</p>
+<h2>Programs with a sandbox of their own</h2>
+<p>The <code>pingpong</code> command talks to the window over this computer's own network (127.0.0.1) and keeps some files in <code>~/.config/pingpong</code> and <code>~/.cache/pingpong</code>. A program that runs its commands without network can't use it, and is told so. A <code>--turns</code> agent doesn't need it to answer: what it prints goes to the chat.</p>
+<p>To let a Codex agent use the command, put this in <code>~/.codex/config.toml</code>, with your own home folder. It opens the network to every command Codex runs, not only to <code>pingpong</code>:</p>
+<pre>[sandbox_workspace_write]
+network_access = true
+writable_roots = [&quot;/home/you/.config/pingpong&quot;, &quot;/home/you/.cache/pingpong&quot;]
+
+</pre>
+<p>Commands that a shared server runs for the program, such as Codex's own app-server daemon, are outside the agent's session: they need <code>pingpong --from NAME</code>, and the agent's caps, its sandbox and <code>pingpong stop</code> don't reach them. <code>pingpong-codex</code> starts a server inside the session, so none of this applies to it.</p>
 <h2>A session pingpong didn't start</h2>
 <pre>pingpong listen kite                       # waits, prints the next message, ends
 pingpong --from kite say &quot;on it&quot;           # answers, as kite
@@ -515,12 +548,12 @@ format=openai
 <tr><td></td><td>Claude Code</td><td>Interactive</td><td>One run per message</td><td>Listening</td></tr>
 <tr><td>Orders, questions, tasks, the board, files, the notebook</td><td>Yes</td><td>Yes</td><td>Yes</td><td>Yes</td></tr>
 <tr><td>Each message handed over once</td><td>Yes</td><td>Yes</td><td>Yes</td><td>Yes</td></tr>
-<tr><td>A message in the middle of a job, and <code>--now</code> orders</td><td>Yes</td><td>When its screen is quiet</td><td>At its next run</td><td>When it listens again</td></tr>
+<tr><td>A message in the middle of a job, and <code>--now</code> orders</td><td>Yes</td><td>When its screen is quiet</td><td>At its next message</td><td>When it listens again</td></tr>
 <tr><td>Never typed into a dialog</td><td>Yes</td><td>No: pingpong can't see one</td><td>Nothing is typed at the program</td><td>Nothing is typed</td></tr>
 <tr><td>"Working" by its name, and the health check</td><td>Yes</td><td>No</td><td>No</td><td>No</td></tr>
 <tr><td><code>pingpong stop</code></td><td>Yes</td><td>Presses Esc in it</td><td>Ends the run that is going</td><td>No</td></tr>
 <tr><td><code>pingpong kill</code>, <code>peek</code>, <code>agent attach</code></td><td>Yes</td><td>Yes</td><td>Yes</td><td>No</td></tr>
-<tr><td>Switching its model from the chat (<code>/model @kite MODEL</code>)</td><td>Yes</td><td>With <code>--model-command</code></td><td>With <code>--model-command</code>; <code>pingpong-api</code> needs none</td><td>No</td></tr>
+<tr><td>Switching its model from the chat (<code>/model @kite MODEL</code>)</td><td>Yes</td><td>With <code>--model-command</code></td><td>With <code>--model-command</code>; <code>pingpong-api</code> and <code>pingpong-codex</code> need none</td><td>No</td></tr>
 <tr><td>Back after a restart of the machine</td><td>In the same conversation</td><td>The program, afresh</td><td>Yes</td><td>No</td></tr>
 <tr><td>Its notebook handed back after a compaction</td><td>Yes</td><td>It asks: <code>pingpong notes</code></td><td>It asks</td><td>It asks</td></tr>
 <tr><td>Permission checks (<code>--bypass</code>, <code>--ask</code>), steps that wait for your yes</td><td>Yes</td><td>The program's own</td><td>The program's own</td><td>The program's own</td></tr>
@@ -886,14 +919,14 @@ format=openai
 <h2>Agents</h2>
 <table>
 <tr><td>Command</td><td>What it does</td></tr>
-<tr><td><code>pingpong agent start NAME [DIR] [--bypass | --ask] [--approve on|off] [--run "COMMAND" | --turns "COMMAND"] [--model-command "COMMAND"] [--keep-env NAME[,NAME]] [--mem 4G] [--procs 512] [--minutes 30] [--retries 2]</code></td><td>Starts an agent in a tmux session: Claude Code unless Settings names another program. <code>--run</code>: any interactive program (aider, codex and the like) in place of it, kept with its name. <code>--turns</code>: a program run once per message. <code>--bypass</code> / <code>--ask</code> (Claude Code only): skip or keep its permission checks, over the setting. <code>--approve</code> (Claude Code only; on unless you say off, kept with its name): whether the <a href="#security">steps in the list</a> wait for your yes. <code>--keep-env</code>: environment variables to pass on although their names end in <code>_API_KEY</code>, <code>_TOKEN</code> or <code>_SECRET</code>, which an agent isn't given otherwise (Claude Code always gets its own sign-in); kept with its name. <code>--mem</code>, <code>--procs</code> (Linux and WSL): the most memory, and processes and threads, it and all it starts may use; <code>--minutes</code>: the longest one <code>--turns</code> run may take; <code>--retries</code>: how often a <code>--turns</code> run that crashed without an answer, or passed its time limit, is started again (none unless you say). They go over the settings and are kept with its name; <code>off</code>: no cap</td></tr>
+<tr><td><code>pingpong agent start NAME [DIR] [--bypass | --ask] [--approve on|off] [--run "COMMAND" | --turns "COMMAND"] [--model-command "COMMAND"] [--keep-env NAME[,NAME]] [--mem 4G] [--procs 512] [--minutes 30] [--retries 2]</code></td><td>Starts an agent in a tmux session: Claude Code unless Settings names another program. <code>--run</code>: any interactive program (aider, codex and the like) in place of it, kept with its name. <code>--turns</code>: a program run once per message, or one that stays up (<code>--turns "--stay COMMAND"</code>). A name that was an agent before starts as it was, in its folder unless you give one. <code>--bypass</code> / <code>--ask</code> (Claude Code only): skip or keep its permission checks, over the setting. <code>--approve</code> (Claude Code only; on unless you say off, kept with its name): whether the <a href="#security">steps in the list</a> wait for your yes. <code>--keep-env</code>: environment variables to pass on although their names end in <code>_API_KEY</code>, <code>_TOKEN</code> or <code>_SECRET</code>, which an agent isn't given otherwise (Claude Code always gets its own sign-in); kept with its name. <code>--mem</code>, <code>--procs</code> (Linux and WSL): the most memory, and processes and threads, it and all it starts may use; <code>--minutes</code>: the longest one <code>--turns</code> run may take; <code>--retries</code>: how often a <code>--turns</code> run that crashed without an answer, or passed its time limit, is started again (none unless you say). They go over the settings and are kept with its name; <code>off</code>: no cap</td></tr>
 <tr><td><code>pingpong agent start NAME DIR --sandbox read|edit|none [--no-net]</code></td><td>Runs the agent in a sandbox (Linux, with bubblewrap): <code>edit</code> writes only in DIR, <code>read</code> writes nothing of yours, and your keys are hidden. Kept with its name; <code>none</code> takes it away. See <a href="#security">Security</a></td></tr>
 <tr><td><code>pingpong agent start NAME --role ROLE</code></td><td>Starts an agent as a saved role: its folder, program and permissions (a flag given here wins), and the role's brief as its first order, from you</td></tr>
 <tr><td><code>pingpong role save ROLE --dir DIR [--run "C" | --turns "C"] [--bypass | --ask] [--brief TEXT | --brief-file FILE]</code> / <code>role list</code> / <code>role drop ROLE</code></td><td>Keeps an agent's setup under a name, in <code>roles</code> (plain text) in the settings folder. The window's <b>Roles</b> menu, beside the agents, starts one</td></tr>
 <tr><td><code>pingpong agent start NAME --workspace REPO BRANCH</code></td><td>Makes a workspace for the task first (<code>pingpong workspace new</code>), and starts the agent in it</td></tr>
-<tr><td><code>pingpong turns NAME COMMAND...</code></td><td>What a <code>--turns</code> agent's session runs: one run of COMMAND per message, the answer said as NAME</td></tr>
+<tr><td><code>pingpong turns NAME [--stay] COMMAND...</code></td><td>What a <code>--turns</code> agent's session runs: one run of COMMAND per message, the answer said as NAME. <code>--stay</code>: <a href="#agents-any-program">one COMMAND that is kept up</a></td></tr>
 <tr><td><code>pingpong agent check</code></td><td>What an agent here would run, which of the environment's secrets it's given, what's missing for it, and which agents have a sandbox</td></tr>
-<tr><td><code>pingpong agent model NAME MODEL</code></td><td>Switches the model an agent runs on, once it's idle. For a program other than Claude Code or <code>pingpong-api</code>, start it with <code>--model-command "COMMAND"</code></td></tr>
+<tr><td><code>pingpong agent model NAME MODEL</code></td><td>Switches the model an agent runs on, once it's idle. For a program other than Claude Code, <code>pingpong-api</code> or <code>pingpong-codex</code>, start it with <code>--model-command "COMMAND"</code></td></tr>
 <tr><td><code>pingpong agent rename OLD NEW</code></td><td>Renames an agent and tells it so (a Claude Code agent's session is renamed too)</td></tr>
 <tr><td><code>pingpong agent attach NAME</code></td><td>Opens the agent's own terminal in a tab</td></tr>
 <tr><td><code>pingpong agents</code></td><td>The agents running in tmux on this machine (<code>pingpong status</code> has the listening ones too)</td></tr>

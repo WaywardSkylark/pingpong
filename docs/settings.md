@@ -33,7 +33,7 @@ always in view.
 | In the window | In hosts.toml | Starts as | What it does |
 |---|---|---|---|
 | **This machine's name in the chat** | `machine_name` | empty (the computer's own name) | How this machine is called in the chat (`you@NAME`) |
-| **Untagged messages go to** | `untagged_to` | `chat` | The agent that gets what you say without a tag; else the only agent, if just one runs |
+| **Untagged messages go to** | `untagged_to` | `chat` | The agent that gets what you say without a tag; when it isn't running, the lead, or the only agent there is |
 | **Play a sound when an agent needs you** | `attention_sound` | on | The sound with the yellow bar |
 | **Watch agents that go quiet on a task, after** | `health_watch`, `health_minutes` | on, 10 min | Claude Code agents only. The health check: a nudge, then whoever gave the task is told |
 | **Close open tasks with nothing on them after** | `task_days` | 3 days | The task closes as expired and whoever gave it is told. 0: never |

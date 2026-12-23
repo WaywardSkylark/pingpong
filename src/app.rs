@@ -2749,22 +2749,10 @@ impl Model {
     }
 
     /// The agent a message the person sends with no @ in it is handed to: the one that keeps the
-    /// room (Settings, Untagged messages go to) when it's running; with no such agent and only one
-    /// agent anywhere, that one (a newcomer's first agent answers what they type, tag or not); an
-    /// empty setting: nobody (it's only shown). The chat box says so before Enter (see box_hint).
-    fn untagged_target(&self) -> Option<String> {
-        let keeper = self.cfg.settings.untagged_to.trim().to_lowercase();
-        if keeper.is_empty() {
-            return None;
-        }
-        let all = self.running_names();
-        if all.contains(&keeper) {
-            Some(keeper)
-        } else if let [only] = all.as_slice() {
-            Some(only.clone())
-        } else {
-            None
-        }
+    /// room (see chat::room_keeper). The chat box says so before Enter (see box_hint).
+    fn untagged_target(&mut self) -> Option<String> {
+        let lead = self.derived().lead.clone();
+        chat::room_keeper(&self.cfg.settings.untagged_to, &self.running_names(), &lead)
     }
 
     /// Every running agent, on both machines, as (machine, agent): this machine's first.
@@ -4887,7 +4875,8 @@ impl Model {
             let r = { let r = ui.add(egui::TextEdit::singleline(&mut self.chat_input).id(box_id).lock_focus(true).desired_width(ui.available_width() - 16.0).hint_text("a message, or @name and a task")); inset(ui, r) };
             // what Enter will do, outside the box where it stays in view (it was the placeholder,
             // gone at the first key and cut short in a narrow panel)
-            let mut hint = chat::box_hint(&self.chat_input, self.untagged_target().as_deref(), !no_agents);
+            let untagged = self.untagged_target();
+            let mut hint = chat::box_hint(&self.chat_input, untagged.as_deref(), !no_agents);
             // (in a narrow panel, the first part only: the whole hint wrapped to four lines and the box grew over the chat)
             let narrow = ui.available_width() < 420.0;
             if narrow {
@@ -6947,7 +6936,7 @@ impl Model {
                     });
                     ui.horizontal(|ui| {
                         ui.label("Untagged messages go to");
-                        { let r = ui.add(egui::TextEdit::singleline(&mut s.untagged_to).desired_width(90.0).hint_text("nobody")); inset(ui, r) }.on_hover_text("What you say in the chat without tagging anyone is handed to this agent, when it's running, so it can pass it to the right one; when it isn't and only one agent is running, that one has it. Empty: untagged messages are only shown.");
+                        { let r = ui.add(egui::TextEdit::singleline(&mut s.untagged_to).desired_width(90.0).hint_text("nobody")); inset(ui, r) }.on_hover_text("What you say in the chat without tagging anyone is handed to this agent, when it's running, so it can pass it to the right one. When it isn't, the lead has it, or the only agent there is. Empty: untagged messages are only shown.");
                     });
                     ui.checkbox(&mut s.attention_sound, "Play a sound when an agent needs you").on_hover_text("An agent that tags @you in the chat gets a bar across the top of this window, and this sound with it.");
                     ui.horizontal(|ui| {

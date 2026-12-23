@@ -3297,6 +3297,18 @@ pub fn box_hint(typed: &str, untagged: Option<&str>, any_agent: bool) -> String 
     }
 }
 
+/// Who gets what the person says to nobody in particular: the agent the setting names, when it's
+/// running; else the lead; else the only agent there is (a newcomer's first agent answers what they
+/// type, tag or not). An empty setting: nobody.
+pub fn room_keeper(setting: &str, running: &[String], lead: &str) -> Option<String> {
+    let keeper = setting.trim().to_lowercase();
+    if keeper.is_empty() {
+        return None;
+    }
+    let up = |name: &str| running.iter().find(|a| *a == name).cloned();
+    up(&keeper).or_else(|| up(lead)).or_else(|| if let [only] = running { Some(only.clone()) } else { None })
+}
+
 /// "from @NAME" or "/from @NAME" typed in the chat box: whose lines to show (None: it isn't that).
 pub fn from_view(text: &str) -> Option<String> {
     let rest = text.trim().strip_prefix("/from").or_else(|| text.trim().strip_prefix("from "))?;
@@ -7813,6 +7825,16 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap().lines().count(), HAD_KEPT + 1);
         assert!(inbox_had(&dir, "kite", &a.id) && inbox_had(&dir, "kite", &format!("desk-{}", HAD_KEPT * 2 - 1)) && !inbox_had(&dir, "kite", "desk-1"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn what_is_said_to_nobody_goes_to_the_keeper_or_the_lead() {
+        let running = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let to = |setting: &str, names: &[&str], lead: &str| room_keeper(setting, &running(names), lead);
+        assert_eq!(to(" Chat ", &["kite", "chat"], "kite").as_deref(), Some("chat"));
+        assert_eq!(to("chat", &["wren", "kite"], "kite").as_deref(), Some("kite"));
+        assert_eq!(to("chat", &["wren"], "kite").as_deref(), Some("wren"));
+        assert_eq!((to("chat", &["wren", "robin"], "kite"), to("chat", &["wren", "robin"], ""), to("", &["wren"], "wren")), (None, None, None));
     }
 
     #[test]

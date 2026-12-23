@@ -7,6 +7,7 @@
 - `--turns "--stay COMMAND"` keeps any program up between messages, with the same recovery.
 - An agent's name keeps its program and folder after `pingpong kill`; a program that ends as soon as it's
   started is reported; a long message typed into a `--run` program is no longer left unsent.
+- A chat message that tags nobody goes to the lead when the agent set for that isn't running.
 - A `pingpong` command that a sandbox keeps from the window says so.
 
 ## 0.17.0 (22 December 2026)
