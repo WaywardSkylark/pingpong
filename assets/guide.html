@@ -145,7 +145,7 @@ pingpong-api start kite --provider openai
 <p>The line under the box says what Enter will do with what you've typed: which agent gets it as a task, or that nobody does. Typing <code>/</code> lists the commands there. <code>/kill @name</code>, or <b>End it...</b> in an agent's menu (click its name above the chat), asks first, because it ends the agent's session: <b>Keep it</b> (or Esc) leaves the agent alone.</p>
 <p>To mention an agent without sending it the message, put the name in single quotes or backticks (<code>'@kite'</code>), or put a backslash before it.</p>
 <p>The same things work from a terminal: <code>pingpong say "text"</code> and <code>pingpong order kite "run the tests"</code>.</p>
-<p><b>Settings &gt; Chat and agents &gt; Untagged messages go to</b> names the agent that gets untagged messages (<code>chat</code> unless you change it; empty: untagged messages are only shown).</p>
+<p><b>Settings &gt; Chat and agents &gt; Untagged messages go to</b> names the agent that gets untagged messages (<code>chat</code> unless you change it). When that agent isn't running, the lead gets them, or the only agent there is. Empty: untagged messages are only shown.</p>
 <h2>Controlling agents</h2>
 <table>
 <tr><td>In the chat box</td><td>From a terminal</td><td>What it does</td></tr>
@@ -1042,7 +1042,7 @@ format=openai
 <table>
 <tr><td>In the window</td><td>In hosts.toml</td><td>Starts as</td><td>What it does</td></tr>
 <tr><td><b>This machine's name in the chat</b></td><td><code>machine_name</code></td><td>empty (the computer's own name)</td><td>How this machine is called in the chat (<code>you@NAME</code>)</td></tr>
-<tr><td><b>Untagged messages go to</b></td><td><code>untagged_to</code></td><td><code>chat</code></td><td>The agent that gets what you say without a tag; else the only agent, if just one runs</td></tr>
+<tr><td><b>Untagged messages go to</b></td><td><code>untagged_to</code></td><td><code>chat</code></td><td>The agent that gets what you say without a tag; when it isn't running, the lead, or the only agent there is</td></tr>
 <tr><td><b>Play a sound when an agent needs you</b></td><td><code>attention_sound</code></td><td>on</td><td>The sound with the yellow bar</td></tr>
 <tr><td><b>Watch agents that go quiet on a task, after</b></td><td><code>health_watch</code>, <code>health_minutes</code></td><td>on, 10 min</td><td>Claude Code agents only. The health check: a nudge, then whoever gave the task is told</td></tr>
 <tr><td><b>Close open tasks with nothing on them after</b></td><td><code>task_days</code></td><td>3 days</td><td>The task closes as expired and whoever gave it is told. 0: never</td></tr>
