@@ -101,7 +101,7 @@ make test`); after that they'd be part of the text.
 | `pingpong remind WHEN TEXT` / `remind` / `remind --cancel ID` | A message to itself later (90s, 20m, 2h, 1h30m) |
 | `pingpong every WHEN order NAME TEXT` / `every` / `every --cancel ID` | A standing job: TEXT ordered to NAME at each WHEN (10 minutes at least), skipped while the last one it gave is still open. Alone: the jobs, with when each fires next. It's fired by the machine it was made on, and kept over a restart |
 | `pingpong note TEXT` / `note --drop N` / `note --clear` / `notes` | Its notebook, handed back after a restart, and after a compaction (Claude Code) |
-| `pingpong build [--wait] COMMAND...` / `build --drop ID` / `builds` | A build in turn, in turn on this machine: one, or two when memory and load leave room |
+| `pingpong build [--wait] COMMAND...` / `build --drop ID` / `builds` | A build in turn, in turn on this machine: one, or two when memory and load leave room. For `&&` or a pipe, the whole command in quotes: `pingpong build "cd x && make"` |
 | `pingpong load [--for WORK] [--json]` | How loaded each machine is, and where to work: here, there, or wait |
 | `pingpong workspace NAME [--base REF] [--window [BINARY]]` | A worktree, its own settings folder, and a staging window |
 | `pingpong workspace new REPO BRANCH [--base B]` | A workspace for one task: branch BRANCH from B (else develop, else main or master) and its worktree at `~/build/REPONAME-BRANCH`; prints the folder. Refuses a branch or folder that's there. REPO is a path, or a name under `~/projects`. Linux, and WSL from Windows (a repository on the Windows side isn't supported yet) |

@@ -509,7 +509,8 @@ The chat (shared with the pingpong on your other machine) and the agents:
                                      (-n: with that many lines of what scrolled past)
   pingpong build [--wait] COMMAND... run COMMAND here when it's its turn: one build at a time on this
                                      machine, or two when there is room for both, at low priority; you're told in your prompt when it's
-                                     over (--wait: wait for it, and print the end of its log)
+                                     over (--wait: wait for it, and print the end of its log). For && or a
+                                     pipe, give it in quotes as one: pingpong build 'cd x && make'
   pingpong build --drop ID           end a build that waits or runs here: your own (the user and the
                                      lead: any; whoever asked for it is told)
   pingpong builds                    the builds running and waiting here, in turn, and the last ones
@@ -1261,7 +1262,7 @@ pub fn client(args: &[String]) -> i32 {
                 Some("--list") => Ok(crate::tools::builds_shown()),
                 _ => {
                     let wait = words.first().is_some_and(|w| w == "--wait");
-                    let command = words[usize::from(wait)..].join(" ");
+                    let command = crate::tools::command_text(&words[usize::from(wait)..]);
                     let dir = std::env::current_dir().unwrap_or_default();
                     match machines().ok().as_deref().and_then(crate::load::refused) {
                         Some(why) if !command.is_empty() => Err(why),

@@ -77,6 +77,19 @@ fn quote(word: &str) -> String {
     format!("'{}'", word.replace('\'', "'\\''"))
 }
 
+/// The shell text of a build's command. One word is shell text already ("cd x && make"); of several,
+/// each reaches the command as it was given. (The shell is sh on Windows too: a build runs in WSL.)
+pub fn command_text(words: &[String]) -> String {
+    let safe = |w: &str| w.chars().all(|c| c.is_ascii_alphanumeric() || "_./=:@%+,-".contains(c));
+    let word = |w: &String| match w.split_once('=') {
+        _ if !w.is_empty() && safe(w) => w.clone(),
+        // (quoted whole, NAME=VALUE before the command would be the command)
+        Some((name, value)) if name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') => format!("{name}={}", quote(value)),
+        _ => quote(w),
+    };
+    if let [text] = words { text.clone() } else { words.iter().map(word).collect::<Vec<_>>().join(" ") }
+}
+
 /// The script a build's tmux session runs ($0: the command). It waits for its turn (the oldest
 /// ticket whose session is still there goes first; one whose session has gone is dropped), runs the
 /// command under nice with its output in the log, writes "STATUS SECONDS", then runs `me --done`
@@ -759,6 +772,24 @@ mod tests {
         assert_eq!(may, [true, true, true, false]);
         // the user's own build, and no lead named
         assert!(may_drop("", "", "") && !may_drop("kim", "", "") && !may_drop("kim", "robin", ""));
+    }
+
+    #[test]
+    fn a_builds_words_reach_it_as_given() {
+        let text = |words: &[&str]| command_text(&words.iter().map(|w| w.to_string()).collect::<Vec<_>>());
+        // one is shell text, several are words
+        assert_eq!(text(&["cd x && make A=\"b c\""]), "cd x && make A=\"b c\"");
+        assert_eq!(text(&["./build.sh", "test", "-j4", "A=1"]), "./build.sh test -j4 A=1");
+        assert_eq!(text(&["env", "DIR=/x/Quake 2", "./build.sh", "test"]), "env DIR='/x/Quake 2' ./build.sh test");
+        assert_eq!(text(&[]), "");
+        #[cfg(unix)]
+        {
+            let said = |words: &[&str]| String::from_utf8(Command::new("sh").args(["-c", &text(words)]).env("HOME", "/h").output().unwrap().stdout).unwrap();
+            let odd = ["a b", "$HOME", "it's", "say \"hi\"", "back\\slash", "", "*", "x;y", "&&", "A=b c", "two\nlines", "~", "zoë"];
+            assert_eq!(said(&[&["printf", "<%s>"][..], &odd].concat()), odd.map(|w| format!("<{w}>")).concat());
+            assert_eq!(said(&["DIR=/x/Quake 2", "sh", "-c", "echo $DIR"]), "/x/Quake 2\n");
+            assert_eq!(said(&["echo one && echo $HOME"]), "one\n/h\n");
+        }
     }
 
     /// The runner, for real, in a tmux of its own (whose server ends with its last build): the second
