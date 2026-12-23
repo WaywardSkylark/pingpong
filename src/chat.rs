@@ -4941,10 +4941,13 @@ pub enum Pumped {
 static PUMPING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Takes one message out of the agent's inbox (by its id), before it's typed.
-pub(crate) fn inbox_take_one(dir: &std::path::Path, name: &str, id: &str) -> std::io::Result<()> {
+pub(crate) fn inbox_take_one(dir: &std::path::Path, name: &str, id: &str) -> std::io::Result<Line> {
     let _held = hold_inbox(dir)?;
-    let rest: Vec<Line> = read_inbox(dir, name)?.into_iter().filter(|l| l.id != id).collect();
-    inbox_write(dir, name, &rest)
+    let mut lines = read_inbox(dir, name)?;
+    let i = lines.iter().position(|l| l.id == id).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "message already taken"))?;
+    let line = lines.remove(i);
+    inbox_write(dir, name, &lines)?;
+    Ok(line)
 }
 
 /// Takes the waiting messages whose id starts so out of the agent's inbox.
@@ -4995,7 +4998,9 @@ pub(crate) fn deliver_at_prompt(dir: &std::path::Path, name: &str, unread: &[Lin
     // an urgent order goes in at once, while the agent works too (Claude Code reads it at its next
     // step); never over a dialog or a question, where it waits like the rest
     if let Some(u) = unread.iter().find(|l| is_urgent(l)) {
-        if pane_styled(name).is_ok_and(|s| prompt_open(&strip_codes(&s), true)) && inbox_take_one(dir, name, &u.id).is_ok() {
+        if pane_styled(name).is_ok_and(|s| prompt_open(&strip_codes(&s), true)) {
+            let Ok(claimed) = inbox_take_one(dir, name, &u.id) else { return Pumped::Waiting };
+            let u = &claimed;
             if deliver_checked(name, &as_typed(u).replace(['\r', '\n'], " ")).is_ok() {
                 return Pumped::Typed;
             }
@@ -5029,9 +5034,8 @@ pub(crate) fn deliver_at_prompt(dir: &std::path::Path, name: &str, unread: &[Lin
     }
     let one = &unread[0];
     if unread.len() == 1 && before == 0 && as_typed(one).chars().count() <= TYPED_IN_FULL {
-        if inbox_take_one(dir, name, &one.id).is_err() {
-            return Pumped::Waiting;
-        }
+        let Ok(claimed) = inbox_take_one(dir, name, &one.id) else { return Pumped::Waiting };
+        let one = &claimed;
         if deliver_checked(name, &as_typed(one)).is_ok() {
             return Pumped::Typed;
         }
@@ -7836,6 +7840,17 @@ mod tests {
         std::fs::write(&file, [0xff]).unwrap();
         assert!(inbox_take_step(&dir, "kite").is_err());
         assert_eq!(std::fs::read(&file).unwrap(), [0xff]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn audit_stale_snapshot_cannot_claim_again() {
+        let dir = temp_dir("inbox-claim");
+        let line = Chat::load(None).line("desk", "you@desk", true, Kind::Order, "kite", "go");
+        inbox_add(&dir, "kite", &line).unwrap();
+        let snapshot = inbox_unread(&dir, "kite");
+        inbox_take(&dir, "kite").unwrap();
+        assert!(inbox_take_one(&dir, "kite", &snapshot[0].id).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -94,3 +94,61 @@ fn a_run_that_crashed_is_tried_again_as_often_as_it_may() {
     assert!(said.contains("\nfine\n") && said.contains("(no answer: no) (tried 3 times)") && said.contains("\nwrong\n"), "{said}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn audit_unsent_long_answer_survives_restart_without_rerunning() {
+    let dir = std::env::temp_dir().join(format!("pp-unsent-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let run = |input: &[u8]| {
+        let mut p = Command::new(env!("CARGO_BIN_EXE_pingpong"))
+            .args(["turns", "kite", "sh", "-c", "echo run >> runs; yes 'long answer' | head -300", "sh"])
+            .current_dir(&dir).env("PINGPONG_CONFIG_DIR", &dir).env("HOME", &dir)
+            .env_remove("TMUX").env_remove("PINGPONG_AGENT")
+            .stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+        p.stdin.take().unwrap().write_all(input).unwrap();
+        assert!(p.wait().unwrap().success());
+    };
+    run(b"first\n");
+    let window = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    std::fs::write(dir.join("control"), format!("{} tok\n", window.local_addr().unwrap().port())).unwrap();
+    let heard = Arc::new(Mutex::new(String::new()));
+    let saved = heard.clone();
+    std::thread::spawn(move || {
+        for socket in window.incoming() {
+            let mut s = socket.unwrap();
+            let mut request = String::new();
+            s.read_to_string(&mut request).unwrap();
+            saved.lock().unwrap().push_str(&request);
+            let _ = s.write_all(b"ok\n");
+        }
+    });
+    run(b"");
+    run(b"");
+    assert_eq!(std::fs::read_to_string(dir.join("runs")).unwrap(), "run\n");
+    assert_eq!(heard.lock().unwrap().matches("long answer").count(), 300);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn audit_a_provider_outage_keeps_the_original_message() {
+    let dir = std::env::temp_dir().join(format!("pp-outage-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = r#"echo "$1" >> runs
+if [ ! -e back ]; then echo "You've hit your usage limit" >&2; exit 1; fi
+echo finished"#;
+    for n in 0..2 {
+        let mut p = Command::new(env!("CARGO_BIN_EXE_pingpong"))
+            .args(["turns", "kite", "sh", "-c", script, "sh"])
+            .current_dir(&dir).env("PINGPONG_CONFIG_DIR", &dir).env("HOME", &dir)
+            .env_remove("TMUX").env_remove("PINGPONG_AGENT")
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        if n == 0 {
+            p.stdin.take().unwrap().write_all(b"kept\n").unwrap();
+        }
+        let out = p.wait_with_output().unwrap();
+        assert!(out.status.success());
+        std::fs::write(dir.join("back"), "").unwrap();
+    }
+    assert_eq!(std::fs::read_to_string(dir.join("runs")).unwrap(), "kept\nkept\n");
+    let _ = std::fs::remove_dir_all(dir);
+}

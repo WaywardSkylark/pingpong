@@ -445,6 +445,9 @@ out   {&quot;answer&quot;: &quot;what goes to the chat&quot;}      or  {&quot;er
 </li><li>The next message tries a program that stays up again.
 </li></ol>
 <p><code>pingpong stop</code> and the time limit end the program with all it started, and the next message starts it again. For a conversation to outlive that, the program has to keep it somewhere, as <code>pingpong-codex</code> does.</p>
+<h3>When a provider or the chat is unavailable</h3>
+<p>If a <code>--turns</code> run fails with a recognized usage-limit or sign-in error, pingpong reports the pause once, keeps the message and later messages in order, and tries again every minute. Sign back in or wait for the allowance to reset. Unsent answers wait separately. When the window answers again, pingpong sends the finished text without rerunning its command. Both queues survive a restart under the same name in <code>turns-pending</code> beside the settings.</p>
+<p><b>A retry can repeat work.</b> A provider can make a change before a crash, a timeout or a usage error. Check existing results before repeating a step with external effects. If chat stored a reply but its acknowledgement was lost, the same reply can appear twice.</p>
 <h3>A whole agent in a few lines</h3>
 <pre>#!/bin/sh
 # saved as ~/bin/uptime-agent, started with: pingpong agent start up --turns ~/bin/uptime-agent
@@ -560,7 +563,7 @@ format=openai
 <table>
 <tr><td></td><td>Claude Code</td><td>Interactive</td><td>One run per message</td><td>Listening</td></tr>
 <tr><td>Orders, questions, tasks, the board, files, the notebook</td><td>Yes</td><td>Yes</td><td>Yes</td><td>Yes</td></tr>
-<tr><td>Each message handed over once</td><td>Yes</td><td>Yes</td><td>Yes</td><td>Yes</td></tr>
+<tr><td>Duplicate inbox IDs filtered</td><td>Yes</td><td>Yes</td><td>Yes, but [retries can repeat work](#when-a-provider-or-the-chat-is-unavailable)</td><td>Yes</td></tr>
 <tr><td>A message in the middle of a job, and <code>--now</code> orders</td><td>Yes</td><td>When its screen is quiet</td><td>At its next message</td><td>When it listens again</td></tr>
 <tr><td>Never typed into a dialog</td><td>Yes</td><td>No: pingpong can't see one</td><td>Nothing is typed at the program</td><td>Nothing is typed</td></tr>
 <tr><td>"Working" by its name, and the health check</td><td>Yes</td><td>No</td><td>No</td><td>No</td></tr>

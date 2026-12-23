@@ -96,11 +96,11 @@ pub trait Adapter: Sync {
             return Pumped::Waiting;
         }
         // (out of the inbox first, so `pingpong inbox` meanwhile can't show it too; back if typing fails)
-        if chat::inbox_take_one(dir, name, &unread[0].id).is_err() {
+        let Ok(claimed) = chat::inbox_take_one(dir, name, &unread[0].id) else {
             return Pumped::Waiting;
-        }
-        if chat::deliver_pasted(name, &self.typed(&unread[0])).is_err() {
-            if let Err(e) = chat::inbox_put_back(dir, name, &unread[0]) { eprintln!("could not restore {name}’s message: {e}"); }
+        };
+        if chat::deliver_pasted(name, &self.typed(&claimed)).is_err() {
+            if let Err(e) = chat::inbox_put_back(dir, name, &claimed) { eprintln!("could not restore {name}’s message: {e}"); }
             return Pumped::Waiting;
         }
         // (what was typed changes the screen: the next waits for it to settle)
