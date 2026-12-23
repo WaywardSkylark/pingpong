@@ -159,6 +159,9 @@ pub fn handed_state(name: &str, tasks: Option<String>, git: Option<String>) -> S
     out
 }
 
+/// What's said when the system refuses the connection itself: a sandbox without network does.
+const BOXED_IN: &str = "this program isn't allowed to connect to pingpong's window (127.0.0.1): it runs in a sandbox without network. The window itself may be fine. What to allow: https://github.com/WaywardSkylark/pingpong/blob/HEAD/docs/agents-any-program.md#programs-with-a-sandbox-of-their-own";
+
 /// Asks the open window. Err: there's no window, or it said no.
 pub fn call(verb: &str, tab: &str, arg: &[u8]) -> Result<String, String> {
     let file = endpoint_file();
@@ -166,7 +169,10 @@ pub fn call(verb: &str, tab: &str, arg: &[u8]) -> Result<String, String> {
     let text = std::fs::read_to_string(&file).map_err(|_| no_window())?;
     let mut words = text.split_whitespace();
     let (Some(port), Some(token)) = (words.next().and_then(|p| p.parse::<u16>().ok()), words.next()) else { return Err(no_window()) };
-    let mut tcp = std::net::TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_secs(3)).map_err(|_| no_window())?;
+    let mut tcp = std::net::TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_secs(3)).map_err(|e| match e.kind() {
+        std::io::ErrorKind::PermissionDenied => BOXED_IN.to_string(),
+        _ => no_window(),
+    })?;
     let _ = tcp.set_read_timeout(Some(Duration::from_secs(40)));
     let mut req = format!("{token}\n{verb}\n{tab}\n").into_bytes();
     req.extend_from_slice(arg);
@@ -1334,8 +1340,25 @@ pub fn client(args: &[String]) -> i32 {
                 let here = if cfg!(windows) { None } else { std::env::current_dir().ok().map(|d| d.display().to_string()) };
                 let (role_asked, role_command) = role.as_ref().map(|r| crate::chat::role_launch(r, name)).unwrap_or_default();
                 let (asked, command) = (asked.or(role_asked), command.or(role_command));
-                let dir = made.as_ref().map(|(p, _)| p.clone()).or_else(|| rest.first().cloned()).or_else(|| role.as_ref().map(|r| r.dir.clone()).filter(|d| !d.is_empty())).or(here).unwrap_or_default();
-                if let Err(why) = crate::chat::start_as(name, &dir, asked.as_deref(), command.as_deref(), keep.as_deref(), sandbox.as_deref(), limits) {
+                // (a name that was an agent before goes on as it was, one that was ended too: its program, and its folder unless one is given)
+                let running = crate::chat::agents().iter().any(|a| a == name);
+                let (before, mut end) = if role.is_some() || running { None } else { crate::chat::revive(name) }.unzip();
+                let kept = before.map(|a| a.dir).filter(|d| !d.is_empty());
+                let dir = made.as_ref().map(|(p, _)| p.clone()).or_else(|| rest.first().cloned()).or_else(|| role.as_ref().map(|r| r.dir.clone()).filter(|d| !d.is_empty())).or(kept).or(here).unwrap_or_default();
+                let mut started = crate::chat::start_as(name, &dir, asked.as_deref(), command.as_deref(), keep.as_deref(), sandbox.as_deref(), limits);
+                let (dir, program) = crate::chat::remembered().into_iter().find(|a| a.name == *name).map(|a| (a.dir, a.command)).unwrap_or((dir, String::new()));
+                let program = Some(program).filter(|c| !c.is_empty());
+                if let (Ok(()), Some(c)) = (&started, &program) {
+                    if crate::adapter::started_by(c).kind() == "interactive" && !crate::chat::stayed(name, Duration::from_secs(3)) {
+                        started = Err(format!("{name} ended as soon as it started. To see why, run its command yourself in {dir}: {c}"));
+                        end = Some(true);
+                    }
+                }
+                if let Err(why) = started {
+                    // (not brought back by the next window either)
+                    if end == Some(true) {
+                        crate::chat::forget(name);
+                    }
                     return fail(match &made {
                         Some((p, b)) => format!("{why} (its workspace {p} is kept: pingpong workspace done {b} removes it)"),
                         None => why,
@@ -1356,7 +1379,9 @@ pub fn client(args: &[String]) -> i32 {
                     None => "",
                 };
                 let without = crate::chat::started_without(name);
-                Ok(format!("{}{name} is starting.{ordered} To see it: tmux attach -t pp-{name} (Ctrl+B then D leaves it running)\n{without}", made.as_ref().map(|(p, _)| format!("Made its workspace: {p}\n")).unwrap_or_default()))
+                let what = program.map(|c| format!(" ({c})")).unwrap_or_default();
+                let place = if dir.is_empty() { String::new() } else { format!(" in {dir}") };
+                Ok(format!("{}{name} is starting{place}{what}.{ordered} To see it: tmux attach -t pp-{name} (Ctrl+B then D leaves it running)\n{without}", made.as_ref().map(|(p, _)| format!("Made its workspace: {p}\n")).unwrap_or_default()))
             }
             ("check", _) => Ok(crate::chat::check_shown()),
             ("attach", Some(name)) => call("attach", name, b""),

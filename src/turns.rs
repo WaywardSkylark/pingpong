@@ -4,14 +4,18 @@
 //! message pingpong types in is one run of COMMAND with the message as its last argument, and what
 //! the run prints is said in the chat as NAME. Keeping a conversation between runs is the program's
 //! own business (its session flag, a file).
+//!
+//! `pingpong turns NAME --stay COMMAND...` keeps the program up between messages, for one that's slow
+//! to start or holds a conversation: see `Staying`.
 
 use crate::adapter::{Adapter, Turns};
 use crate::limits::{Limits, Ran};
-use std::io::Read;
-use std::process::{Command, Stdio};
+use std::collections::HashSet;
+use std::io::{BufRead, Read, Write};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// What a line typed into the session is.
 #[derive(Debug, PartialEq)]
@@ -62,6 +66,120 @@ pub fn answer(ok: bool, stdout: &str, stderr: &str) -> Option<String> {
     }
     let why: String = stderr.trim().chars().take(300).collect();
     Some(if ok && why.is_empty() { "(no answer: the run printed nothing)".into() } else { format!("(no answer: {})", if why.is_empty() { "the run failed and said nothing" } else { &why }) })
+}
+
+/// The word before a command that stays up, and the last word such a command is started with.
+pub const STAY: &str = "--stay";
+
+/// Goes before a message that is given a second time, since the program broke off while it was at it.
+const AGAIN: &str = "(The connection broke while you were at the message below, so part of it may be done already. Look at what's there first, then finish it.) ";
+
+/// A program that is kept up: started once as `COMMAND --stay`, it's given each message as a line of
+/// JSON, {"ask": TEXT}, and answers with one, {"answer": TEXT} or {"error": WHY}. Whatever else it prints
+/// is only shown. When it ends, by itself or because a run was stopped, the next message starts it again.
+struct Staying {
+    child: Child,
+    to: mpsc::Sender<String>,
+    lines: mpsc::Receiver<Option<String>>,
+    seen: HashSet<u32>,
+}
+
+impl Staying {
+    fn start(program: &str, first: &[String]) -> std::io::Result<Staying> {
+        let mut child = Command::new(program).args(first).arg(STAY).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+        let (Some(mut input), Some(out)) = (child.stdin.take(), child.stdout.take()) else { return Err(std::io::Error::other("no pipe to it")) };
+        // A provider can hang before reading even the first message. Keep the
+        // timeout and Esc responsive when the request fills the pipe.
+        let (to, requests) = mpsc::channel::<String>();
+        let (tx, lines) = mpsc::sync_channel(16);
+        let failed = tx.clone();
+        std::thread::spawn(move || {
+            for request in requests {
+                if writeln!(input, "{request}").and_then(|_| input.flush()).is_err() {
+                    let _ = failed.send(None);
+                    break;
+                }
+            }
+        });
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(out).lines() {
+                if line.is_err() || line.is_ok_and(|l| tx.send(Some(l)).is_err()) {
+                    break;
+                }
+            }
+            let _ = tx.send(None);
+        });
+        Ok(Staying { child, to, lines, seen: HashSet::new() })
+    }
+
+    fn ended(&mut self) -> bool {
+        !matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn end(&mut self) {
+        crate::limits::end_family(self.child.id(), &mut self.seen);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
+    /// Its answer to one message; None: it ended instead. A stop and the time limit end it.
+    fn ask(&mut self, message: &str, limit: Option<Duration>, most: usize, stop: &AtomicBool) -> Option<Ran> {
+        let ran = |ok, out: &str, err: &str| Ran { ok, late: false, stopped: false, out: crate::limits::cut(&crate::redact::redact(out), most), err: err.into() };
+        let (started, mut looked) = (Instant::now(), Instant::now());
+        self.to.send(serde_json::json!({ "ask": message }).to_string()).ok()?;
+        loop {
+            match self.lines.recv_timeout(Duration::from_millis(50)) {
+                Ok(None) => return None,
+                Ok(Some(line)) => match serde_json::from_str::<serde_json::Value>(&line) {
+                    Ok(v) if v["answer"].is_string() => return Some(ran(true, v["answer"].as_str()?, "")),
+                    Ok(v) if v["error"].is_string() => return Some(ran(false, "", v["error"].as_str()?)),
+                    _ => println!("{}", crate::redact::redact(&line)),
+                },
+                Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            let stopped = stop.load(Ordering::SeqCst);
+            let late = !stopped && limit.is_some_and(|l| started.elapsed() >= l);
+            if stopped || late {
+                self.end();
+                return Some(Ran { late, stopped, ..ran(false, "", "") });
+            }
+            if looked.elapsed() > Duration::from_secs(5) {
+                crate::limits::note_family(self.child.id(), &mut self.seen);
+                looked = Instant::now();
+            }
+        }
+    }
+}
+
+/// One message for a program that's kept up (`kept`: the one that is). If it breaks off, it's started
+/// again and given the message once more; if that breaks off too, the message gets a run of its own.
+fn ask_staying(kept: &mut Option<Staying>, program: &str, first: &[String], message: &str, limit: Option<Duration>, most: usize, stop: &AtomicBool) -> std::io::Result<Ran> {
+    let mut text = message.to_string();
+    for _ in 0..2 {
+        if kept.as_mut().is_some_and(Staying::ended) {
+            *kept = None;
+        }
+        if kept.is_none() {
+            *kept = Staying::start(program, first).ok();
+        }
+        let Some(up) = kept else { break };
+        if let Some(ran) = up.ask(&text, limit, most, stop) {
+            return Ok(ran);
+        }
+        up.end();
+        *kept = None;
+        println!("[{program} broke off]");
+        text = format!("{AGAIN}{message}");
+        // (a stop that came as it broke off)
+        if stop.load(Ordering::SeqCst) {
+            return Ok(Ran { ok: false, late: false, stopped: true, out: String::new(), err: String::new() });
+        }
+    }
+    println!("[{program} doesn't stay up: a run of its own for this message]");
+    let mut c = Command::new(program);
+    c.args(first).arg(&text);
+    crate::limits::run(c, limit, most, stop)
 }
 
 /// Whether a run ended without an answer of the program's own: it broke off saying nothing, ran out
@@ -129,7 +247,9 @@ fn typed_in(mut from: impl Read + Send + 'static, stop: Arc<AtomicBool>) -> mpsc
 
 /// The loop. Returns the exit status (it ends when its input does).
 pub fn run(name: &str, command: &[String]) -> i32 {
-    let Some((program, first)) = command.split_first() else {
+    let stays = command.first().is_some_and(|w| w == STAY);
+    let mut kept = None;
+    let Some((program, first)) = command[stays as usize..].split_first() else {
         eprintln!("pingpong: pingpong turns NAME COMMAND...: each message for NAME is one run of COMMAND with the message as its last argument; what it prints is said in the chat");
         return 1;
     };
@@ -140,7 +260,8 @@ pub fn run(name: &str, command: &[String]) -> i32 {
     let limits = Limits::parse(&std::env::var(crate::limits::ENV).unwrap_or_default()).over(Limits::from_settings(&crate::config::Config::load().settings));
     let timeout = Turns.timeout(&limits);
     let stop = Arc::new(AtomicBool::new(false));
-    println!("This is {name}. Each message addressed to @{name} is one run of: {}", command.join(" "));
+    let what = if stays { "goes to one program that stays up" } else { "is one run of" };
+    println!("This is {name}. Each message addressed to @{name} {what}: {}", command[stays as usize..].join(" "));
     println!("{READY}");
     for line in typed_in(std::io::stdin(), stop.clone()) {
         let (line, id) = crate::chat::split_id(&line);
@@ -163,9 +284,14 @@ pub fn run(name: &str, command: &[String]) -> i32 {
                 println!("{RUNNING}");
                 let (mut tries, most) = (1, 1 + limits.retries.unwrap_or(0));
                 let ran = loop {
-                    let mut c = Command::new(program);
-                    c.args(first).arg(line.trim());
-                    let ran = crate::limits::run(c, timeout, limits.output.unwrap_or(0) as usize, &stop);
+                    let bytes = limits.output.unwrap_or(0) as usize;
+                    let ran = if stays {
+                        ask_staying(&mut kept, program, first, line.trim(), timeout, bytes, &stop)
+                    } else {
+                        let mut c = Command::new(program);
+                        c.args(first).arg(line.trim());
+                        crate::limits::run(c, timeout, bytes, &stop)
+                    };
                     if tries >= most || !failed(&ran) || !pause(&stop) {
                         break ran;
                     }
@@ -238,6 +364,66 @@ mod tests {
         assert_eq!(answer(true, "-\n", ""), None);
         assert_eq!(answer(false, "", "boom\n"), Some("(no answer: boom)".into()));
         assert_eq!(answer(true, "", ""), Some("(no answer: the run printed nothing)".into()));
+    }
+
+    /// A stand-in that stays up, as a shell script: `up` is what it does with each line it's given, and
+    /// a run of its own prints "alone: MESSAGE". `starts` in its folder has a line for each start.
+    #[cfg(unix)]
+    fn standin(folder: &std::path::Path, up: &str) -> Vec<String> {
+        let script = format!("cd {} || exit 1\n[ \"$1\" = --stay ] || {{ echo \"alone: $1\"; exit; }}\necho up >>starts\nwhile read -r line; do\n{up}\ndone", folder.display());
+        ["-c", &script, "standin"].map(String::from).to_vec()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_stays_up_is_started_again_when_it_breaks_off() {
+        let folder = tempfile_dir("staying");
+        let starts = || std::fs::read_to_string(folder.join("starts")).unwrap_or_default().lines().count();
+        let stop = AtomicBool::new(false);
+        let ask = |kept: &mut Option<Staying>, up: &str, message: &str| ask_staying(kept, "sh", &standin(&folder, up), message, Some(Duration::from_secs(20)), 1000, &stop).unwrap();
+
+        // two messages, one start; what isn't an answer is passed over, and a refusal isn't a crash
+        let fine = r#"echo noise; case "$line" in *no*) echo '{"error":"not that"}';; *) echo '{"answer":"done"}';; esac"#;
+        let mut kept = None;
+        assert_eq!(ask(&mut kept, fine, "one").out, "done");
+        let refused = ask(&mut kept, fine, "no");
+        assert_eq!((refused.ok, refused.err.as_str(), ask(&mut kept, fine, "two").out.as_str(), starts()), (false, "not that", "done", 1));
+        // gone between two messages: the next starts it again, and isn't told that anything broke
+        kept.as_mut().unwrap().end();
+        assert_eq!((ask(&mut kept, r#"case "$line" in *broke*) echo '{"answer":"told"}';; *) echo '{"answer":"plain"}';; esac"#, "three").out.as_str(), starts()), ("plain", 2));
+        kept.as_mut().unwrap().end();
+
+        // breaks off at its first message only: given it again, with the word that it was
+        let once = r#"[ -e broke ] || { touch broke; exit 1; }; case "$line" in *"broke while"*four*) echo '{"answer":"finished"}';; esac"#;
+        let mut kept = None;
+        assert_eq!((ask(&mut kept, once, "four").out.as_str(), starts()), ("finished", 4));
+        kept.as_mut().unwrap().end();
+
+        // never stays up: a run of its own, after two starts
+        let mut kept = None;
+        let alone = ask(&mut kept, "exit 1", "five");
+        assert!(alone.ok && alone.out.trim() == format!("alone: {AGAIN}five") && kept.is_none(), "{}", alone.out);
+        assert_eq!(starts(), 6);
+
+        // a stop and the time limit end it
+        let mut kept = None;
+        stop.store(true, Ordering::SeqCst);
+        assert!(ask(&mut kept, "sleep 30", "six").stopped && kept.as_mut().unwrap().ended());
+        stop.store(false, Ordering::SeqCst);
+        let late = ask_staying(&mut kept, "sh", &standin(&folder, "sleep 30"), "seven", Some(Duration::from_millis(300)), 1000, &stop).unwrap();
+        assert!(late.late && kept.as_mut().unwrap().ended());
+        let blocked = ["-c".to_string(), "exec sleep 30".to_string()];
+        let late = ask_staying(&mut kept, "sh", &blocked, &"x".repeat(1024 * 1024), Some(Duration::from_millis(300)), 1000, &stop).unwrap();
+        assert!(late.late && kept.as_mut().unwrap().ended());
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[cfg(unix)]
+    fn tempfile_dir(name: &str) -> std::path::PathBuf {
+        let folder = std::env::temp_dir().join(format!("pingpong-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        folder
     }
 
     /// What's typed a byte at a time, as a terminal gives it, each when the test says.

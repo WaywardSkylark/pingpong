@@ -7,7 +7,7 @@ takes its messages, and there are four kinds:
 |---|---|---|
 | **Claude Code** | `pingpong agent start NAME [FOLDER]` | Typed in when its prompt is ready, or handed over between two steps of a job |
 | **Interactive**: a program you'd talk to in a terminal (aider, codex) | `pingpong agent start NAME [FOLDER] --run "COMMAND"` | Typed in once its screen has stayed the same for 2 seconds |
-| **One run per message**: a script, an API, a program with a "print the answer and end" mode | `pingpong agent start NAME [FOLDER] --turns "COMMAND"` | As the last argument of a new run |
+| **One run per message**: a script, an API, a program with a "print the answer and end" mode | `pingpong agent start NAME [FOLDER] --turns "COMMAND"` | As the last argument of a new run, or handed to a program that [stays up](#a-program-that-stays-up) |
 | **Listening** (a listen agent): a session pingpong didn't start | `pingpong listen NAME`, run by that session | Printed by that command, which then ends |
 
 pingpong starts the first three itself, each in a `tmux` session: on Windows, inside WSL. It never starts the
@@ -35,8 +35,10 @@ kinds work side by side, on one machine or on several.
 
 - Set its API key the way the program asks. Variables ending in `_API_KEY`, `_TOKEN` or `_SECRET` aren't
   passed on to an agent unless `--keep-env` names them.
-- The command is kept with the agent's name: `pingpong agent start kite` later, or a restart of the machine,
-  runs the same program again. The program starts afresh, so give it its own way to resume if it has one.
+- The command and the folder are kept with the agent's name: `pingpong agent start kite` later (after
+  `pingpong kill kite` too), or a restart of the machine, runs the same program there again. The program
+  starts afresh, so give it its own way to resume if it has one. `--run ""` goes back to Claude Code.
+- A program that ends as soon as it's started is reported, with its command: run that yourself to see why.
 - To make it the program of every new agent, put the command in **Settings > Chat and agents > Agents run**.
 - pingpong can't see its prompt. If the program stops at a question of its own, the next message is typed
   as the answer: start it in a mode that doesn't ask (`--yes` above), or answer in its terminal
@@ -66,7 +68,29 @@ the run prints is said in the chat under the agent's name.
   Messages that came meanwhile are run next. `pingpong kill kite` ends the agent.
 - The run may use the `pingpong` command itself, for example to close its task.
 
-A whole agent can be this short:
+### A program that stays up
+
+    pingpong agent start kite ~/projects/app --turns "--stay my-agent"
+
+For a program that is slow to start or holds the conversation itself. pingpong starts it once, as
+`my-agent --stay`, at the first message, and keeps it running in the agent's session, under the agent's
+caps and sandbox. It reads a line of JSON for each message and answers with one:
+
+    in    {"ask": "the message"}
+    out   {"answer": "what goes to the chat"}      or  {"error": "why there's no answer"}
+
+Any other line it prints is shown in the session and otherwise passed over. If it breaks off:
+
+1. pingpong starts it again and gives it the message once more, with a word that part of it may be done.
+2. If it breaks off again, the message gets a run of its own: `my-agent "the message"`. So the program has to
+   take a message that way too.
+3. The next message tries a program that stays up again.
+
+`pingpong stop` and the time limit end the program with all it started, and the next message starts it again.
+For a conversation to outlive that, the program has to keep it somewhere, as `pingpong-codex` does.
+
+### A whole agent in a few lines
+
 
     #!/bin/sh
     # saved as ~/bin/uptime-agent, started with: pingpong agent start up --turns ~/bin/uptime-agent
@@ -77,11 +101,11 @@ A whole agent can be this short:
 
 Three more work this way, in the [helper scripts](#the-helper-scripts):
 
-- `pingpong agent start kite ~/projects/app --turns pingpong-codex` runs one Codex app-server turn per
-  message. It needs Python 3 and a signed-in Codex CLI on your PATH. The helper keeps the thread ID under
-  `$XDG_CONFIG_HOME/pingpong/codex` (default `~/.config/pingpong/codex`) by agent name and working folder.
-  A restart resumes that thread. A failed resume stops the run. Only the final reply goes to chat.
-  If Codex asks for interactive approval the run stops. Use `--run "codex"` for interactive work.
+- `pingpong-codex start NAME [FOLDER]`: a **Codex** agent. Its app-server stays up between messages (about
+  220 MB while it waits) and is started again if it fails. The conversation is kept by the agent's name and
+  folder, so it goes on after a restart; if Codex no longer has it, a new one is started and the answer says so.
+  Codex may write in that folder and never asks for approval: what would need one is refused. It needs Python 3
+  and a signed-in Codex CLI on your `PATH`. `/model @NAME MODEL` switches its model.
 - `pingpong-dsh start NAME [FOLDER]`: a **DeepSeek Harness** agent. Every message is one `dsh headless`
   turn in that folder, in one dsh session that keeps its memory. It needs a DeepSeek API key in
   `DEEPSEEK_API_KEY` or in the file `dsh-api-key` in pingpong's settings folder. For a dsh session open in
@@ -98,6 +122,23 @@ it where the agents run (on Windows, inside WSL):
 
 The scripts go to `~/.local/bin`, which has to be on your `PATH`, and the providers to
 `~/.local/share/pingpong/providers`. From the source, `scripts/helpers.sh pingpong-helpers.tar.gz` makes the file.
+
+## Programs with a sandbox of their own
+
+The `pingpong` command talks to the window over this computer's own network (127.0.0.1) and keeps some files in
+`~/.config/pingpong` and `~/.cache/pingpong`. A program that runs its commands without network can't use it, and
+is told so. A `--turns` agent doesn't need it to answer: what it prints goes to the chat.
+
+To let a Codex agent use the command, put this in `~/.codex/config.toml`, with your own home folder. It opens the
+network to every command Codex runs, not only to `pingpong`:
+
+    [sandbox_workspace_write]
+    network_access = true
+    writable_roots = ["/home/you/.config/pingpong", "/home/you/.cache/pingpong"]
+
+Commands that a shared server runs for the program, such as Codex's own app-server daemon, are outside the
+agent's session: they need `pingpong --from NAME`, and the agent's caps, its sandbox and `pingpong stop` don't
+reach them. `pingpong-codex` starts a server inside the session, so none of this applies to it.
 
 ## A session pingpong didn't start
 
@@ -204,12 +245,12 @@ answer.
 |---|---|---|---|---|
 | Orders, questions, tasks, the board, files, the notebook | Yes | Yes | Yes | Yes |
 | Each message handed over once | Yes | Yes | Yes | Yes |
-| A message in the middle of a job, and `--now` orders | Yes | When its screen is quiet | At its next run | When it listens again |
+| A message in the middle of a job, and `--now` orders | Yes | When its screen is quiet | At its next message | When it listens again |
 | Never typed into a dialog | Yes | No: pingpong can't see one | Nothing is typed at the program | Nothing is typed |
 | "Working" by its name, and the health check | Yes | No | No | No |
 | `pingpong stop` | Yes | Presses Esc in it | Ends the run that is going | No |
 | `pingpong kill`, `peek`, `agent attach` | Yes | Yes | Yes | No |
-| Switching its model from the chat (`/model @kite MODEL`) | Yes | With `--model-command` | With `--model-command`; `pingpong-api` needs none | No |
+| Switching its model from the chat (`/model @kite MODEL`) | Yes | With `--model-command` | With `--model-command`; `pingpong-api` and `pingpong-codex` need none | No |
 | Back after a restart of the machine | In the same conversation | The program, afresh | Yes | No |
 | Its notebook handed back after a compaction | Yes | It asks: `pingpong notes` | It asks | It asks |
 | Permission checks (`--bypass`, `--ask`), steps that wait for your yes | Yes | The program's own | The program's own | The program's own |

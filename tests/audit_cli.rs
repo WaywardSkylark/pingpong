@@ -5,7 +5,7 @@ use pingpong::chat::{Kind, Line};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 fn temp_dir() -> std::path::PathBuf {
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
@@ -121,18 +121,16 @@ fn record_records_dash_when_the_window_does_not_answer_in_time() {
         let (mut tcp, _) = listener.accept().unwrap();
         let mut request = String::new();
         let _ = tcp.read_to_string(&mut request);
-        // hold the connection open past the lookup timeout; detached so the test doesn't wait
+        // A successful but late answer must be ignored. Start the delay here so a
+        // slow binary launch or log write cannot change what the test measures.
         std::thread::sleep(Duration::from_secs(3));
-        let _ = tcp;
+        let _ = tcp.write_all(b"ok\ntask-42  sbx-audit  from you@test, 1 min ago, taken  audit this\n");
     });
 
     let json = r#"{"hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"ls -la"}}"#;
-    let started = Instant::now();
     let (ok, stdout, stderr) = run(&dir, &["--from", "sbx-audit", "audit", "--record"], Some(json));
-    let elapsed = started.elapsed();
     assert!(ok, "record failed: {stderr}");
     assert!(stdout.is_empty() && stderr.is_empty(), "record is silent: {stdout:?} {stderr:?}");
-    assert!(elapsed < Duration::from_millis(2500), "record waited on the window: {elapsed:?}");
 
     let log = std::fs::read_to_string(dir.join("audit.log")).unwrap();
     assert_eq!(log.lines().count(), 1, "{log}");
