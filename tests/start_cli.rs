@@ -65,6 +65,21 @@ fn an_agents_folder_has_to_be_there() {
     let failed = pingpong::chat::bring_back();
     assert!(failed.len() == 1 && failed[0].0 == "wren" && failed[0].1.starts_with("wren wasn't brought back after the restart: the folder /nowhere/app isn't there"), "{failed:?}");
     assert!(sessions().len() == before + 1 && sessions()[before].contains("pp-kite") && kept().contains("wren\t/nowhere/app\t"), "{:?} {}", sessions(), kept());
+    // A replace leaves readers of the old inode with a complete copy.
+    let hosts = config.join("hosts.toml");
+    let old = config.join("previous");
+    std::fs::write(&hosts, "[settings]\nmachine_name='old'\n").unwrap();
+    std::fs::hard_link(&hosts, &old).unwrap();
+    let mut edited = pingpong::config::Config::load();
+    edited.settings.machine_name = "new".into();
+    edited.save().unwrap();
+    assert_eq!(std::fs::read_to_string(old).unwrap(), "[settings]\nmachine_name='old'\n");
+    assert_eq!(pingpong::config::Config::load().settings.machine_name, "new");
+    std::fs::write(&hosts, [0xff]).unwrap();
+    let broken = pingpong::config::Config::load();
+    assert!(broken.unreadable.is_some());
+    assert!(broken.save().is_err());
+    assert_eq!(std::fs::read(hosts).unwrap(), [0xff]);
     // Stopped agents can still have data, even when there is no tmux session to collide with.
     std::fs::create_dir_all(config.join("notes")).unwrap();
     let book = config.join("notes/spare.txt");
