@@ -69,8 +69,9 @@ impl Load {
 const LOOK: &str = r#"echo "L $(cat /proc/loadavg)"; echo "C $(nproc)"; grep -E '^(MemAvailable|SwapTotal|SwapFree):' /proc/meminfo
 sed -n 's/^some .*avg60=\([0-9.]*\).*/P \1/p' /proc/pressure/memory 2>/dev/null
 "$0" list-panes -a -F 'A #{session_name} #{pane_pid}' 2>/dev/null
+echo "U $(cat /proc/uptime)"; cat /proc/[0-9]*/stat 2>/dev/null | sed -n 's/^\([0-9]*\) .*) /T \1 /p'
 all=$(ps -eo pid=,ppid=,rss=,pcpu=,comm= 2>/dev/null); printf '%s\n' "$all" | sed 's/^/R /'
-for i in $(printf '%s\n' "$all" | awk '$3 > 204800 || $4 >= 50 {print $1}'); do
+for i in $(printf '%s\n' "$all" | awk '$3 > 204800 || $4 >= 10 {print $1}'); do
   tr '\0' '\n' 2>/dev/null < "/proc/$i/environ" | sed -n "s/^PINGPONG_AGENT=/E $i /p"
 done 2>/dev/null
 :"#;
@@ -79,14 +80,20 @@ const BIG_MB: u64 = 300;
 const BIG_CORES: f32 = 0.5;
 const PROGRAMS: usize = 3;
 
+/// The last look's processor time: how long the machine had been up (s), and each process's (known by
+/// its id and when it started) in hundredths of a second.
+type Spent = Option<(f32, HashMap<(u32, u64), u64>)>;
+
 /// What LOOK printed: the figures, and the builds' sessions that are there. `owner` says who asked
-/// for a build, `agent` and `build` are what those sessions' names start with.
-fn read_look(text: &str, agent: &str, build: &str, owner: impl Fn(&str) -> String) -> Option<(Load, Vec<String>)> {
+/// for a build, `agent` and `build` are what those sessions' names start with. What a program uses is
+/// what it used since the look before, kept in `spent`; on the first look, its average since it started.
+fn read_look(text: &str, spent: &mut Spent, agent: &str, build: &str, owner: impl Fn(&str) -> String) -> Option<(Load, Vec<String>)> {
     let mut l = Load::default();
     let (mut swap, mut loads) = ([0u64; 2], None);
     let mut panes: HashMap<u32, &str> = HashMap::new();
     let mut names: HashMap<u32, &str> = HashMap::new();
     let mut all: HashMap<u32, (u32, u64, f32, String)> = HashMap::new();
+    let (mut up, mut times): (f32, HashMap<u32, (u64, u64)>) = (0.0, HashMap::new());
     for line in text.lines() {
         let mut w = line.split_whitespace();
         let first = w.next().unwrap_or("");
@@ -106,12 +113,26 @@ fn read_look(text: &str, agent: &str, build: &str, owner: impl Fn(&str) -> Strin
             "E" if w.len() == 2 => {
                 names.insert(n(0).unwrap_or(0) as u32, w[1]);
             }
+            "U" => up = f(0).unwrap_or(0.0),
+            // (/proc/PID/stat from its state on: user and system time, and when it started)
+            "T" if w.len() > 20 => {
+                times.insert(n(0).unwrap_or(0) as u32, (n(20).unwrap_or(0), n(12).unwrap_or(0) + n(13).unwrap_or(0)));
+            }
             "R" if w.len() >= 5 => {
                 all.insert(n(0).unwrap_or(0) as u32, (n(1).unwrap_or(0) as u32, n(2).unwrap_or(0) >> 10, f(3).unwrap_or(0.0) / 100.0, w[4..].join("-")));
             }
             _ => {}
         }
     }
+    let now: HashMap<(u32, u64), u64> = times.iter().map(|(pid, (start, t))| ((*pid, *start), *t)).collect();
+    // (WSL may have started again since)
+    if let Some((up0, before)) = spent.as_ref().filter(|(up0, _)| up - up0 >= 1.0) {
+        for (pid, p) in &mut all {
+            let Some((start, t)) = times.get(pid) else { continue };
+            p.2 = t.saturating_sub(before.get(&(*pid, *start)).copied().unwrap_or(0)) as f32 / 100.0 / (up - up0);
+        }
+    }
+    *spent = Some((up, now));
     let (load1, load5) = loads?;
     if l.cores == 0 {
         return None;
@@ -152,6 +173,7 @@ fn safe(name: &str) -> String {
 
 /// This machine as last seen, and when.
 static HERE: Mutex<Option<(Load, Instant)>> = Mutex::new(None);
+static SPENT: Mutex<Spent> = Mutex::new(None);
 const LOOK_EVERY: Duration = Duration::from_secs(4);
 
 /// Looks at this machine, if the last look isn't fresh. It can take seconds on Windows, so not on
@@ -171,7 +193,7 @@ pub fn look(wsl: bool) {
         }
         let dir = crate::tools::builds_dir();
         let owner = |id: &str| std::fs::read_to_string(dir.join(format!("{id}.ticket"))).map(|t| crate::tools::read_ticket(id, &t).who).unwrap_or_default();
-        found = crate::chat::run(c).ok().and_then(|text| read_look(&text, crate::chat::prefix(), crate::tools::build_prefix(), owner));
+        found = crate::chat::run(c).ok().and_then(|text| read_look(&text, &mut SPENT.lock().unwrap_or_else(|e| e.into_inner()), crate::chat::prefix(), crate::tools::build_prefix(), owner));
         let Some((l, sessions)) = &mut found else { return }; // (what was seen last stands, and its age tells)
         (l.building_secs, l.builds_running, l.builds_waiting, l.usual_secs) = crate::tools::line_now(&dir, sessions);
     }
@@ -544,14 +566,35 @@ mod tests {
 
     #[test]
     fn a_look_gives_the_figures_and_whose_the_big_programs_are() {
-        let (l, builds) = read_look(SAVED, "pp-", "ppbuild-", |id| if id == "0017-9" { "wren".into() } else { String::new() }).unwrap();
+        let (l, builds) = read_look(SAVED, &mut None, "pp-", "ppbuild-", |id| if id == "0017-9" { "wren".into() } else { String::new() }).unwrap();
         assert_eq!((l.cores, l.load1, l.load5, l.free_mb, l.swap_mb, l.pressure), (8, 1.75, 1.0, Some(5741), 586, Some(0.25)));
         let p: Vec<(&str, &str, u64, bool)> = l.programs.iter().map(|p| (p.name.as_str(), p.who.as_str(), p.mb, p.build)).collect();
         // by its terminal, by its build's ticket (which goes before the name it was given), by its name
         assert_eq!(p, [("q3map2", "robin", 1200, false), ("rustc", "wren", 2000, true), ("odinrm", "kite", 683, false)]);
         assert_eq!(builds, ["0017-9"]);
         assert_eq!(l.unlined().unwrap().name, "q3map2");
-        assert!(read_look("sh: nproc: not found\n", "pp-", "ppbuild-", |_| String::new()).is_none());
+        assert!(read_look("sh: nproc: not found\n", &mut None, "pp-", "ppbuild-", |_| String::new()).is_none());
+    }
+
+    #[test]
+    fn a_program_is_judged_by_what_it_uses_now() {
+        let look = |up: u32, old: (u32, f32), fresh: (u32, f32), start: u32| {
+            let t = |pid: u32, ticks: u32, start: u32| format!("T {pid} S 1 {}{ticks} 0 {}{start} 0 0\n", "0 ".repeat(9), "0 ".repeat(6));
+            format!("L 1 1 1\nC 8\nU {up}.00 1.00\n{}{}R 10 1 700000 {} old\nR 20 1 700000 {} fresh\n", t(10, old.0, 5), t(20, fresh.0, start), old.1, fresh.1)
+        };
+        let mut spent = None;
+        let mut cores = |text: String| {
+            let l = read_look(&text, &mut spent, "pp-", "ppbuild-", |_| String::new()).unwrap().0;
+            let of = |n: &str| l.programs.iter().find(|p| p.name == n).unwrap().cores;
+            (of("old"), of("fresh"))
+        };
+        // the first look has only the averages
+        assert_eq!(cores(look(1000, (90000, 90.0), (0, 0.0), 7)), (0.9, 0.0));
+        // then the one that was busy once is idle, and the other uses three cores
+        assert_eq!(cores(look(1010, (90000, 89.0), (3000, 20.0), 7)), (0.0, 3.0));
+        // another program with a number used before starts from nothing; a machine started again, too
+        assert_eq!(cores(look(1020, (90100, 88.0), (4000, 99.0), 9)), (0.1, 4.0));
+        assert_eq!(cores(look(5, (10, 2.0), (20, 4.0), 9)), (0.02, 0.04));
     }
 
     #[cfg(target_os = "linux")]
@@ -564,13 +607,15 @@ mod tests {
             c
         })
         .unwrap();
-        let (l, _) = read_look(&text, "pp-", "ppbuild-", |_| String::new()).unwrap();
+        let mut spent = None;
+        let (l, _) = read_look(&text, &mut spent, "pp-", "ppbuild-", |_| String::new()).unwrap();
+        assert!(spent.is_some_and(|(up, times)| up > 0.0 && times.keys().any(|(pid, start)| *pid == std::process::id() && *start > 0)));
         assert!(l.cores > 0 && l.free_mb.is_some_and(|m| m > 0), "{l:?}");
     }
 
     #[test]
     fn the_word_comes_back_and_is_safe_on_a_command_line() {
-        let (mut l, _) = read_look(SAVED, "pp-", "ppbuild-", |_| "t".repeat(60)).unwrap();
+        let (mut l, _) = read_look(SAVED, &mut None, "pp-", "ppbuild-", |_| "t".repeat(60)).unwrap();
         (l.wsl_free_mb, l.building_secs, l.builds_running, l.builds_waiting, l.usual_secs, l.protect, l.headroom_mb) = (Some(900), Some(65), 1, 3, Some(844), true, 512);
         let word = packed(&l, 7);
         assert_eq!(unpacked(&format!("120 desk sam - - {word} seq:a:1:2:b:3")), Some((l.clone(), 7)));

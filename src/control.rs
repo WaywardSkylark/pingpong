@@ -509,6 +509,8 @@ The chat (shared with the pingpong on your other machine) and the agents:
   pingpong build [--wait] COMMAND... run COMMAND here when it's its turn: one build at a time on this
                                      machine, or two when there is room for both, at low priority; you're told in your prompt when it's
                                      over (--wait: wait for it, and print the end of its log)
+  pingpong build --drop ID           end a build that waits or runs here: your own (the user and the
+                                     lead: any; whoever asked for it is told)
   pingpong builds                    the builds running and waiting here, in turn, and the last ones
   pingpong load [--for build|tests|light] [--json]
                                      how loaded each machine is (cores, load, free memory, swap, builds,
@@ -1244,6 +1246,7 @@ pub fn client(args: &[String]) -> i32 {
             match words.first().map(String::as_str) {
                 Some("--held") => crate::tools::build_held(words.get(1).map(String::as_str).unwrap_or("")),
                 Some("--done") => crate::tools::build_done(words.get(1).map(String::as_str).unwrap_or("")),
+                Some("--drop") => crate::tools::build_drop(&from, words.get(1).map(String::as_str).unwrap_or(""), || call("lead-name", "", b"").unwrap_or_default().trim().to_string()),
                 Some("--list") => Ok(crate::tools::builds_shown()),
                 _ => {
                     let wait = words.first().is_some_and(|w| w == "--wait");

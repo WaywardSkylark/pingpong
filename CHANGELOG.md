@@ -5,6 +5,7 @@
 - `pingpong load`: how loaded each machine is, and whether to work here, on another machine, or wait.
   A machine can be protected in Settings: heavy work goes elsewhere first. `pingpong build` also waits
   for memory and free cores, and says why; a second build runs beside the first when there is room for both.
+  `pingpong build --drop ID` ends one.
 - `pingpong-codex`: Codex agents through Codex's app-server, which stays up between messages and is started
   again if it fails. `/model` works for them.
 - `--turns "--stay COMMAND"` keeps any program up between messages, with the same recovery.
