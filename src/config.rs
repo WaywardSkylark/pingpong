@@ -518,7 +518,7 @@ impl Config {
             Ok(text) => Self::parse(&text).unwrap_or_else(|why| {
                 let aside = path().with_extension("toml.unreadable");
                 let kept = std::fs::copy(path(), &aside).is_ok();
-                Config { unreadable: Some(format!("Your saved connections ({}) couldn't be read: {why}\n\npingpong has started with none.{}", path().display(), if kept { format!(" The file was kept as {}.", aside.display()) } else { String::new() })), ..Default::default() }
+                Config { unreadable: Some(format!("Your saved connections ({}) couldn't be read: {why}\n\npingpong has started with none. Nothing will be saved until the file is repaired or removed.{}", path().display(), if kept { format!(" The file was kept as {}.", aside.display()) } else { String::new() })), ..Default::default() }
             }),
         };
         c.settings.tidy();
@@ -583,7 +583,14 @@ impl Config {
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
-        let p = path();
+        // Replace the file in its own directory, preserving a dotfiles link.
+        // A dangling link must not be mistaken for absent settings.
+        let p = match std::fs::symlink_metadata(path()) {
+            Ok(meta) if meta.is_symlink() => std::fs::canonicalize(path())?,
+            Ok(_) => path(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => path(),
+            Err(e) => return Err(e.into()),
+        };
         if let Some(dir) = p.parent() {
             std::fs::create_dir_all(dir)?;
         }
