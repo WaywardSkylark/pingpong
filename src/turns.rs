@@ -12,7 +12,7 @@ use crate::adapter::{Adapter, Turns};
 use crate::limits::{Limits, Ran};
 use std::collections::HashSet;
 use std::io::{BufRead, Read, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
@@ -79,22 +79,35 @@ const AGAIN: &str = "(The connection broke while you were at the message below, 
 /// is only shown. When it ends, by itself or because a run was stopped, the next message starts it again.
 struct Staying {
     child: Child,
-    to: ChildStdin,
-    lines: mpsc::Receiver<String>,
+    to: mpsc::Sender<String>,
+    lines: mpsc::Receiver<Option<String>>,
     seen: HashSet<u32>,
 }
 
 impl Staying {
     fn start(program: &str, first: &[String]) -> std::io::Result<Staying> {
         let mut child = Command::new(program).args(first).arg(STAY).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
-        let (Some(to), Some(out)) = (child.stdin.take(), child.stdout.take()) else { return Err(std::io::Error::other("no pipe to it")) };
-        let (tx, lines) = mpsc::channel();
+        let (Some(mut input), Some(out)) = (child.stdin.take(), child.stdout.take()) else { return Err(std::io::Error::other("no pipe to it")) };
+        // A provider can hang before reading even the first message. Keep the
+        // timeout and Esc responsive when the request fills the pipe.
+        let (to, requests) = mpsc::channel::<String>();
+        let (tx, lines) = mpsc::sync_channel(16);
+        let failed = tx.clone();
         std::thread::spawn(move || {
-            for line in std::io::BufReader::new(out).lines() {
-                if line.is_err() || line.is_ok_and(|l| tx.send(l).is_err()) {
-                    return;
+            for request in requests {
+                if writeln!(input, "{request}").and_then(|_| input.flush()).is_err() {
+                    let _ = failed.send(None);
+                    break;
                 }
             }
+        });
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(out).lines() {
+                if line.is_err() || line.is_ok_and(|l| tx.send(Some(l)).is_err()) {
+                    break;
+                }
+            }
+            let _ = tx.send(None);
         });
         Ok(Staying { child, to, lines, seen: HashSet::new() })
     }
@@ -113,13 +126,14 @@ impl Staying {
     fn ask(&mut self, message: &str, limit: Option<Duration>, most: usize, stop: &AtomicBool) -> Option<Ran> {
         let ran = |ok, out: &str, err: &str| Ran { ok, late: false, stopped: false, out: crate::limits::cut(&crate::redact::redact(out), most), err: err.into() };
         let (started, mut looked) = (Instant::now(), Instant::now());
-        writeln!(self.to, "{}", serde_json::json!({ "ask": message })).and_then(|_| self.to.flush()).ok()?;
+        self.to.send(serde_json::json!({ "ask": message }).to_string()).ok()?;
         loop {
             match self.lines.recv_timeout(Duration::from_millis(50)) {
-                Ok(line) => match serde_json::from_str::<serde_json::Value>(&line) {
+                Ok(None) => return None,
+                Ok(Some(line)) => match serde_json::from_str::<serde_json::Value>(&line) {
                     Ok(v) if v["answer"].is_string() => return Some(ran(true, v["answer"].as_str()?, "")),
                     Ok(v) if v["error"].is_string() => return Some(ran(false, "", v["error"].as_str()?)),
-                    _ => println!("{line}"),
+                    _ => println!("{}", crate::redact::redact(&line)),
                 },
                 Err(mpsc::RecvTimeoutError::Disconnected) => return None,
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -397,6 +411,9 @@ mod tests {
         assert!(ask(&mut kept, "sleep 30", "six").stopped && kept.as_mut().unwrap().ended());
         stop.store(false, Ordering::SeqCst);
         let late = ask_staying(&mut kept, "sh", &standin(&folder, "sleep 30"), "seven", Some(Duration::from_millis(300)), 1000, &stop).unwrap();
+        assert!(late.late && kept.as_mut().unwrap().ended());
+        let blocked = ["-c".to_string(), "exec sleep 30".to_string()];
+        let late = ask_staying(&mut kept, "sh", &blocked, &"x".repeat(1024 * 1024), Some(Duration::from_millis(300)), 1000, &stop).unwrap();
         assert!(late.late && kept.as_mut().unwrap().ended());
         let _ = std::fs::remove_dir_all(&folder);
     }
