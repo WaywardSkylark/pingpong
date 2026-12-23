@@ -458,14 +458,25 @@ esac
 <ul><li><code>pingpong-codex start NAME [FOLDER]</code>: a <b>Codex</b> agent. Its app-server stays up between messages (about
  220 MB while it waits) and is started again if it fails. The conversation is kept by the agent's name and
  folder, so it goes on after a restart; if Codex no longer has it, a new one is started and the answer says so.
- Codex may write in that folder and never asks for approval: what would need one is refused. It needs Python 3
- and a signed-in Codex CLI on your <code>PATH</code>. <code>/model @NAME MODEL</code> switches its model.
+ Codex runs with <code>workspace-write</code> and <code>on-request</code>. When it asks to go further, pingpong shows the command,
+ affected files, network host or requested permissions and Codex's reason in the window and on the phone.
+ Run approves one command or file change. Requested permissions last only for the current turn. A network
+ permission for all hosts is broader than a request for one named host. A refusal lets the turn continue.
+ This covers requests Codex sends. It does not check every command already allowed inside its sandbox.
+ It needs Python 3 and a signed-in Codex CLI on your <code>PATH</code>. <code>/model @NAME MODEL</code> switches its model.
 </li><li><code>pingpong-dsh start NAME [FOLDER]</code>: a <b>DeepSeek Harness</b> agent. Every message is one <code>dsh headless</code>
  turn in that folder, in one dsh session that keeps its memory. It needs a DeepSeek API key in
  <code>DEEPSEEK_API_KEY</code> or in the file <code>dsh-api-key</code> in pingpong's settings folder. For a dsh session open in
  the browser, <code>pingpong-dsh listen NAME</code> is its background job.
 </li><li><code>pingpong-chatbot start [NAME]</code>: a chatbot (<code>chat</code>) on the Claude API that only talks.
 </li></ul>
+<h3>Asking permission from any program</h3>
+<p>Run <code>pingpong approve --ask</code> in the agent's session. Feed it one JSON object on standard input, for example</p>
+<pre>{&quot;what&quot;:&quot;git push origin main&quot;,&quot;cwd&quot;:&quot;/work/project&quot;,&quot;why&quot;:&quot;Publish the reviewed changes&quot;}
+
+</pre>
+<p>Use the complete command as <code>what</code>. For file changes the program can also give a <code>files</code> array of absolute paths, all shown in <code>what</code>, for file rules. Only a successful exit with the single word <code>run</code> grants permission. Otherwise the program must decline. The reply explains a refusal. A rule can refuse outright or let the lead answer. The lead cannot approve its own step. Turning the destructive-step hook off does not grant a provider request. A missing window, a request too long to show in full or ten minutes without a yes means no. The audit entry records the permission decision, not whether the program later completed the action.</p>
+<p>The approval wait pauses the <code>--minutes</code> clock. Esc or <code>pingpong stop</code> still stops the run. The Codex helper handles requests one at a time and never accepts a session grant or a policy change.</p>
 <h3>The helper scripts</h3>
 <p><code>pingpong-api</code> with its providers, <code>pingpong-codex</code>, <code>pingpong-dsh</code> and <code>pingpong-chatbot</code> come in one file, <code>pingpong-helpers.tar.gz</code>, on the <a href="https://github.com/WaywardSkylark/pingpong/releases/latest">release page</a> (releases after 0.16.0). Unpack it where the agents run (on Windows, inside WSL):</p>
 <pre>mkdir -p ~/.local &amp;&amp; tar -xzf pingpong-helpers.tar.gz -C ~/.local
@@ -935,7 +946,7 @@ format=openai
 <tr><td><code>pingpong cost [--by task|agent|project|model] [--since 1d] [--json]</code></td><td>What this machine's agents used (tokens in, from and to a cache, and out) and what it cost, over the last 7 days unless <code>--since</code> says otherwise. By task unless <code>--by</code> says otherwise: an answer goes to the newest task its agent had open then. Read from Claude Code's session files (each agent's current conversation), <code>pingpong-api</code>'s usage files and <code>pingpong cost add</code>; the first call reads whole files, the next ones what's new in them. Four kinds of cost, never added together: <b>reported</b> by the provider; <b>estimated</b> from the standard prices built in (dated in <code>assets/models.toml</code>); <b>subscription</b>, for Claude Code signed in with an account, where no answer has a price; <b>unknown</b>. For prices of your own, put them in <code>prices.toml</code> in the settings folder: <code>[[price]]</code>, then lines <code>names = ["opus-5-6"]</code>, <code>input = 4</code>, <code>output = 20</code> and, if you like, <code>cache_read</code>, <code>cache_write</code>, <code>cache_write_1h</code> (US dollars for a million tokens). They go before the built-in ones, and a subscription's answers are estimated by them too</td></tr>
 <tr><td><code>pingpong cost add NAME in=1200 out=300 [cached=900] [model=NAME] [usd=0.004]</code></td><td>For a program run as an agent: what one answer used, where pingpong can't know. <code>cached</code> is the part of <code>in</code> that came from a cache, <code>usd</code> what the provider said it cost</td></tr>
 <tr><td><code>pingpong changes [ID|NAME] [--json]</code></td><td>Which files an agent changed for a task: task ID, NAME's open tasks, or all open ones on this machine. Files its edit tools wrote come from the audit log. Where it ran shell commands, and for a program that isn't Claude Code, git says what changed in its work copies while it was on the task: committed there, or changed and not committed; those are marked (by git), and another agent or you in the same work copy can't be told apart from it. A task's list is kept when it closes. Git isn't asked about a sandboxed agent</td></tr>
-<tr><td><code>pingpong audit [NAME] [--since 2h] [--task ID]</code></td><td>What Claude Code agents' tools did, from <code>audit.log</code> in the settings folder: time, agent, open task, tool, command or file paths, ok or fail. <code>--since</code> takes a span like 2h, 30m or 90s; <code>--task</code> one task; NAME one agent. <code>--record</code> reads a hook's JSON from standard input (run by the tool hook). Rotates at 20 MB, keeping one old file</td></tr>
+<tr><td><code>pingpong audit [NAME] [--since 2h] [--task ID]</code></td><td>Provider approval decisions and what Claude Code agents' tools did, from <code>audit.log</code> in the settings folder: time, agent, open task, tool, command or file paths, ok or fail. <code>--since</code> takes a span like 2h, 30m or 90s; <code>--task</code> one task; NAME one agent. <code>--record</code> reads a hook's JSON from standard input (run by the tool hook). Rotates at 20 MB, keeping one old file</td></tr>
 <tr><td><code>pingpong order NAME TEXT...</code></td><td>Gives an agent (or <code>all</code>) a task</td></tr>
 <tr><td><code>pingpong order NAME --now TEXT...</code></td><td>Urgent (Claude Code agents only): typed into the agent at once, while it works too (it reads it at its next step), never over a dialog or a question. In the window: <code>!@NAME TEXT</code>. A program agent (<code>--turns</code>, <code>--run</code>) has no way in mid-run, and you're told so</td></tr>
 <tr><td><code>pingpong order NAME --after ID TEXT...</code></td><td>A task that waits: listed as waiting on task ID, and handed over once ID is done. If ID fails or is dropped or dismissed, you're told, and it's held until you drop it or order it again</td></tr>
@@ -970,6 +981,7 @@ format=openai
 <tr><td><code>pingpong ask QUESTION -- CHOICE...</code></td><td>Asks you, with a button per choice (no choices: you answer in the chat)</td></tr>
 <tr><td><code>pingpong root COMMAND [ARGS...]</code></td><td>Asks you to run one command as root (when turned on)</td></tr>
 <tr><td><code>pingpong root-answer ID run|refuse WHY</code></td><td>The lead, for you, after the wait</td></tr>
+<tr><td><code>pingpong approve --ask</code></td><td>Any provider can ask for one step. Reads JSON with <code>what</code>, <code>cwd</code>, <code>why</code> on stdin. Only a successful <code>run</code> reply means yes. <a href="#agents-any-program">Details</a></td></tr>
 <tr><td><code>pingpong approve ID run|refuse WHY</code></td><td>The lead: answers a step that a rule leaves to it</td></tr>
 <tr><td><code>pingpong rules [--project DIR]</code></td><td><a href="#security">Who says yes</a> to what in a folder's project, and by which rule</td></tr>
 <tr><td><code>pingpong claim AREA... [NOTE]</code> / <code>unclaim [AREA]</code> / <code>claims</code></td><td>Says what it's working on, until its task closes; who holds what, and the files two agents have both changed (<code>--anyway</code>: claim it even though someone else holds it)</td></tr>
@@ -1104,6 +1116,8 @@ format=openai
  personal keys or files.
 </li><li>Don't keep sudo or root access within an agent's reach (see <b>Root commands</b> below).
 </li></ul>
+<h2>Codex approvals</h2>
+<p>The Codex helper asks through pingpong when the app-server requests permission to go beyond its workspace sandbox. <b>Commands already allowed inside Codex's sandbox are not checked against pingpong's destructive-step list</b>, including commands such as <code>git push</code>. No Codex command hook is installed. A hook error or timeout could otherwise let a command proceed without a decision. The <a href="#agents-any-program">provider approval command</a> requires an explicit yes even when the destructive-step hook is off.</p>
 <h2>Agents in a sandbox</h2>
 <p>On Linux (WSL included), <code>pingpong agent start NAME FOLDER --sandbox edit</code> runs the agent's program under <a href="https://github.com/containers/bubblewrap">bubblewrap</a> (<code>bwrap</code>), which must be installed. The sandbox is kept with the agent's name: a restart keeps it, <code>--sandbox none</code> takes it away, and <code>pingpong agent check</code> lists the agents that have one. It needs <code>dev.tty.legacy_tiocsti=0</code> (Linux 6.2 or later; <code>sudo sysctl dev.tty.legacy_tiocsti=0</code> sets it): without it a program could type its way out through its terminal, so pingpong refuses to start the agent and says why.</p>
 <table>

@@ -693,18 +693,90 @@ pub fn check(agent: &str) -> String {
     }
 }
 
+/// An explicit request is never satisfied by disabling the destructive-step hook.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    what: String,
+    cwd: String,
+    why: String,
+    #[serde(default)]
+    files: Vec<String>,
+}
+
+pub fn provider(agent: &str) -> String {
+    if !crate::chat::good_name(agent) {
+        return "an approval needs an agent name\n".into();
+    }
+    let Ok(request) = serde_json::from_reader::<_, Request>(std::io::stdin().lock()) else {
+        return "expected JSON with what, cwd and why\n".into();
+    };
+    let result = provider_decision(agent, &request);
+    let detail = match &result {
+        Ok(()) => format!("allowed: {}", request.what),
+        Err(why) => format!("refused ({why}): {}", request.what),
+    };
+    let hook = serde_json::json!({"tool_name":"Approval", "tool_input":detail, "is_error":result.is_err()});
+    let task = crate::audit::open_task_id(agent);
+    if crate::audit::record_hook(&hook.to_string(), agent, &task, crate::chat::now(), &crate::audit::audit_path()).is_err() {
+        return "the approval could not be recorded\n".into();
+    }
+    match result {
+        Ok(()) => "run\n".into(),
+        Err(why) => format!("refused: {why}\n"),
+    }
+}
+
+fn provider_decision(agent: &str, r: &Request) -> Result<(), String> {
+    if r.what.trim().is_empty() || r.cwd.trim().is_empty() || [&r.cwd, &r.why].iter().any(|s| {
+        s.chars().any(|c| c.is_control() || crate::chat::hidden_mark(c))
+    }) {
+        return Err("the step or its folder or reason cannot be shown".into());
+    }
+    let mut found = command_rule(agent, &r.what, &r.cwd);
+    for path in &r.files {
+        if !std::path::Path::new(path).is_absolute() || !r.what.contains(path) {
+            return Err("each file needs its full path in the request".into());
+        }
+        found = found.into_iter().chain(file_rule(agent, path)).max_by_key(|v| v.who);
+    }
+    let mut v = found.unwrap_or(Verdict { who: Who::Person, why: "provider request".into() });
+    if v.who == Who::Nobody {
+        return Err(format!("the rules let nobody do that ({})", v.why));
+    }
+    if !r.why.is_empty() {
+        v.why.push_str(&format!(" — {}", r.why));
+    }
+    // Even a lead requesting its own step needs the person's explicit yes.
+    if v.who == Who::Lead && lead() == agent {
+        v.who = Who::Person;
+    }
+    if v.why.chars().count() + r.cwd.chars().count() + r.what.chars().count() > MOST {
+        return Err("the request is too long to show in full".into());
+    }
+    ask(agent, &v, &r.cwd, &r.what)
+}
+
 fn decide(agent: &str, input: &str) -> Result<(), String> {
     if let Some((tool, path)) = crate::claims_files::written(input) {
-        let owned = crate::claims_files::owned_by_another(&path, agent, lead);
         let dir = path.rsplit_once('/').map_or("/", |(dir, _)| dir);
-        let others = || {
-            let at = crate::claims_files::place(&path);
-            crate::control::call("others-on", agent, format!("{}\n{}\n{}", at.repo, at.copy, at.path).as_bytes()).ok().filter(|t| !t.is_empty())
-        };
-        return settle(agent, crate::rules::on_file(&Rules::of(&[dir]), agent, &path, owned, others), dir, &format!("{tool} {path}"));
+        return settle(agent, file_rule(agent, &path), dir, &format!("{tool} {path}"));
     }
     let (command, cwd) = hook_command(input).ok_or("the hook's input couldn't be read, so there was no telling what the command does")?;
-    let (command, cwd) = (command.as_str(), cwd.as_str());
+    settle(agent, command_rule(agent, &command, &cwd), &cwd, &command)
+}
+
+fn file_rule(agent: &str, path: &str) -> Option<Verdict> {
+    let owned = crate::claims_files::owned_by_another(path, agent, lead);
+    let dir = path.rsplit_once('/').map_or("/", |(dir, _)| dir);
+    let others = || {
+        let at = crate::claims_files::place(path);
+        crate::control::call("others-on", agent, format!("{}\n{}\n{}", at.repo, at.copy, at.path).as_bytes()).ok().filter(|t| !t.is_empty())
+    };
+    crate::rules::on_file(&Rules::of(&[dir]), agent, path, owned, others)
+}
+
+fn command_rule(agent: &str, command: &str, cwd: &str) -> Option<Verdict> {
     let folder = crate::chat::remembered().into_iter().find(|a| a.name == agent).map(|a| a.dir).filter(|d| d.starts_with('/')).unwrap_or_else(|| cwd.to_string());
     // (on Windows the agents' home is WSL's, not this program's)
     let home = if cfg!(windows) { String::new() } else { dirs::home_dir().map(|h| h.display().to_string()).unwrap_or_default() };
@@ -712,7 +784,7 @@ fn decide(agent: &str, input: &str) -> Result<(), String> {
     let goes = crate::changes::folders(command, &home);
     let places: Vec<&str> = [cwd].into_iter().chain(goes.iter().map(String::as_str)).collect();
     let at = crate::rules::At { folder: &folder, cwd, home: &home };
-    settle(agent, crate::rules::on_command(&Rules::of(&places), agent, command, &crate::config::Config::load().settings.approve_steps, &at), cwd, command)
+    crate::rules::on_command(&Rules::of(&places), agent, command, &crate::config::Config::load().settings.approve_steps, &at)
 }
 
 /// The lead's name, as the window has it (empty: there's none).
@@ -735,6 +807,7 @@ fn ask(agent: &str, v: &Verdict, cwd: &str, command: &str) -> Result<(), String>
     let rule = &v.why;
     // (looked at here first, so a command that can't be shown is refused with no window open too)
     question("", rule, cwd, command)?;
+    let _pause = crate::limits::approval_pause();
     let id = crate::control::call("approve", agent, format!("{}{rule}\n{cwd}\n{command}", if v.who == Who::Lead { LEAD } else { "" }).as_bytes()).map_err(|e| format!("it needs the user's yes ({rule}), and they couldn't be asked: {e}"))?;
     let end = Instant::now() + Duration::from_secs(WAIT_SECS + 20);
     while Instant::now() < end {

@@ -104,13 +104,33 @@ Three more work this way, in the [helper scripts](#the-helper-scripts):
 - `pingpong-codex start NAME [FOLDER]`: a **Codex** agent. Its app-server stays up between messages (about
   220 MB while it waits) and is started again if it fails. The conversation is kept by the agent's name and
   folder, so it goes on after a restart; if Codex no longer has it, a new one is started and the answer says so.
-  Codex may write in that folder and never asks for approval: what would need one is refused. It needs Python 3
-  and a signed-in Codex CLI on your `PATH`. `/model @NAME MODEL` switches its model.
+  Codex runs with `workspace-write` and `on-request`. When it asks to go further, pingpong shows the command,
+  affected files, network host or requested permissions and Codex's reason in the window and on the phone.
+  Run approves one command or file change. Requested permissions last only for the current turn. A network
+  permission for all hosts is broader than a request for one named host. A refusal lets the turn continue.
+  This covers requests Codex sends. It does not check every command already allowed inside its sandbox.
+  It needs Python 3 and a signed-in Codex CLI on your `PATH`. `/model @NAME MODEL` switches its model.
 - `pingpong-dsh start NAME [FOLDER]`: a **DeepSeek Harness** agent. Every message is one `dsh headless`
   turn in that folder, in one dsh session that keeps its memory. It needs a DeepSeek API key in
   `DEEPSEEK_API_KEY` or in the file `dsh-api-key` in pingpong's settings folder. For a dsh session open in
   the browser, `pingpong-dsh listen NAME` is its background job.
 - `pingpong-chatbot start [NAME]`: a chatbot (`chat`) on the Claude API that only talks.
+
+### Asking permission from any program
+
+Run `pingpong approve --ask` in the agent's session. Feed it one JSON object on standard input, for example
+
+    {"what":"git push origin main","cwd":"/work/project","why":"Publish the reviewed changes"}
+
+Use the complete command as `what`. For file changes the program can also give a `files` array of absolute paths,
+all shown in `what`, for file rules. Only a successful exit with the single word `run` grants permission. Otherwise
+the program must decline. The reply explains a refusal. A rule can refuse outright or let the lead answer.
+The lead cannot approve its own step. Turning the destructive-step hook off does not grant a provider request.
+A missing window, a request too long to show in full or ten minutes without a yes means no. The audit entry
+records the permission decision, not whether the program later completed the action.
+
+The approval wait pauses the `--minutes` clock. Esc or `pingpong stop` still stops the run. The Codex helper
+handles requests one at a time and never accepts a session grant or a policy change.
 
 ### The helper scripts
 

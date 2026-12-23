@@ -72,7 +72,7 @@ pub fn refused(args: &[String]) -> Option<String> {
     // (its hook adds each tool call to the audit log; reading the log would show the other agents' too)
     // (and its hook before a shell command waits for the person's yes to a destructive one)
     // (and it may say what it used itself; what the others did isn't its to see)
-    if args.starts_with(&["cost".to_string(), "add".to_string()]) || args == ["audit", "--record"] || args == ["approve", "--check"] {
+    if args.starts_with(&["cost".to_string(), "add".to_string()]) || args == ["audit", "--record"] || args == ["approve", "--check"] || args == ["approve", "--ask"] {
         return None;
     }
     if !RELAYED.contains(&verb) {
@@ -362,9 +362,10 @@ mod on_linux {
         let args = if args.first().is_some_and(|a| a == "--from") { args.get(2..).unwrap_or_default() } else { args };
         let go = || -> std::io::Result<i32> {
             let mut stdin = Vec::new();
-            if args.last().is_some_and(|a| ["-", "--record", "--check"].contains(&a.as_str())) {
+            if args.last().is_some_and(|a| ["-", "--record", "--check", "--ask"].contains(&a.as_str())) {
                 std::io::stdin().read_to_end(&mut stdin)?;
             }
+            let _pause = (args == ["approve", "--ask"]).then(crate::limits::approval_pause);
             let mut s = UnixStream::connect(format!("{INSIDE}/sock"))?;
             put_part(&mut s, &stdin)?;
             s.write_all(&(args.len() as u32).to_le_bytes())?;
@@ -500,7 +501,7 @@ mod tests {
 
     #[test]
     fn only_the_chats_commands_go_out() {
-        for ok in ["say hello", "done x-1 it's in", "board read", "inbox --step", "note --drop 2", "audit --record", "approve --check", "cost add kite in=1"] {
+        for ok in ["say hello", "done x-1 it's in", "board read", "inbox --step", "note --drop 2", "audit --record", "approve --check", "approve --ask", "cost add kite in=1"] {
             assert_eq!(refused(&words(ok)), None, "{ok}");
         }
         for no in ["", "send tab ls", "run tab ls", "agent start x", "open /etc/passwd", "screen", "root id", "phone", "workspace new", "audit", "audit other", "cost", "cost --by agent", "approve", "--from claude say hi", "say --file /etc/passwd hi"] {

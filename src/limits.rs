@@ -406,19 +406,75 @@ fn reader(mut from: impl Read + Send + 'static, most: usize) -> std::sync::mpsc:
     rx
 }
 
+/// A per-process file, held by the approval client only while waiting. The OS
+/// releases the lock even on Esc. No provider output can accidentally pause a run.
+const PAUSE: &str = "PINGPONG_APPROVAL_CLOCK";
+
+pub(crate) fn approval_pause() -> Option<std::fs::File> {
+    let id = std::env::var(PAUSE).ok()?;
+    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let f = std::fs::File::open(std::env::temp_dir().join(format!("pingpong-clock-{id}"))).ok()?;
+    f.lock_shared().ok()?;
+    Some(f)
+}
+
+pub(crate) struct Clock {
+    path: std::path::PathBuf,
+    file: std::fs::File,
+    last: Instant,
+    used: Duration,
+}
+
+impl Clock {
+    pub(crate) fn attach(command: &mut Command) -> std::io::Result<Self> {
+        let id = crate::control::token();
+        let path = std::env::temp_dir().join(format!("pingpong-clock-{id}"));
+        let file = std::fs::File::create_new(&path)?;
+        command.env(PAUSE, id);
+        Ok(Self { path, file, last: Instant::now(), used: Duration::ZERO })
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.last = Instant::now();
+        self.used = Duration::ZERO;
+    }
+
+    pub(crate) fn elapsed(&mut self) -> Duration {
+        let now = Instant::now();
+        let delta = now.duration_since(self.last);
+        self.last = now;
+        match self.file.try_lock() {
+            Err(std::fs::TryLockError::WouldBlock) => return self.used,
+            Ok(()) => { let _ = self.file.unlock(); }
+            Err(_) => {}
+        }
+        self.used += delta;
+        self.used
+    }
+}
+
+impl Drop for Clock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 /// Runs a command to its end, or to `limit`, or until `stop` is set, when it and what it started are ended.
 pub fn run(mut command: Command, limit: Option<Duration>, most: usize, stop: &AtomicBool) -> std::io::Result<Ran> {
+    let mut clock = limit.map(|_| Clock::attach(&mut command)).transpose()?;
     let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let (Some(out), Some(err)) = (child.stdout.take(), child.stderr.take()) else { return Err(std::io::Error::other("no pipe to it")) };
     let (out, err) = (reader(out, most), reader(err, most));
-    let started = Instant::now();
+    let mut elapsed = || clock.as_mut().map_or(Duration::ZERO, Clock::elapsed);
     let (mut seen, mut late, mut stopped, mut looked) = (HashSet::new(), false, false, Instant::now());
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
         }
         stopped = stop.load(Ordering::SeqCst);
-        late = !stopped && limit.is_some_and(|l| started.elapsed() >= l);
+        late = !stopped && limit.is_some_and(|l| elapsed() >= l);
         if stopped || late {
             end_family(child.id(), &mut seen);
             let _ = child.kill(); // (where there's no /proc: the program itself at least)
@@ -434,7 +490,7 @@ pub fn run(mut command: Command, limit: Option<Duration>, most: usize, stop: &At
     // was ended isn't waited for)
     let least = Duration::from_secs(2);
     let mut text = |rx: std::sync::mpsc::Receiver<String>| {
-        let wait = if late || stopped { Some(least) } else { limit.map(|l| l.saturating_sub(started.elapsed()).max(least)) };
+        let wait = if late || stopped { Some(least) } else { limit.map(|l| l.saturating_sub(elapsed()).max(least)) };
         let from = Instant::now();
         loop {
             match rx.recv_timeout(Duration::from_millis(50)) {
@@ -453,6 +509,18 @@ pub fn run(mut command: Command, limit: Option<Duration>, most: usize, stop: &At
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approval_wait_does_not_consume_run_time() {
+        let mut clock = Clock::attach(&mut Command::new("unused")).unwrap();
+        let waiting = std::fs::File::open(&clock.path).unwrap();
+        waiting.lock_shared().unwrap();
+        clock.last -= Duration::from_secs(600);
+        assert_eq!(clock.elapsed(), Duration::ZERO);
+        drop(waiting);
+        clock.last -= Duration::from_secs(1);
+        assert!(clock.elapsed() >= Duration::from_secs(1));
+    }
 
     fn words(w: &[&str]) -> Vec<String> {
         w.iter().map(|s| s.to_string()).collect()

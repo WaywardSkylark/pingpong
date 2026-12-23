@@ -403,6 +403,7 @@ The chat (shared with the pingpong on your other machine) and the agents:
                                      Settings turns it on (off by default)
   pingpong rules [--project DIR]     who says yes to what (merge, push, release, install...) in this
                                      folder's project, and by which rule
+  pingpong approve --ask             request one approval with JSON on stdin (what, cwd, why). Only run means yes
   pingpong approve ID run|refuse WHY (the lead) answer a step that a rule leaves to the lead
   pingpong root-answer ID run|refuse WHY   (the lead) answer a root command for the user, once they
                                      haven't for the minutes Settings give (10); never your own; said
@@ -1064,6 +1065,10 @@ pub fn client(args: &[String]) -> i32 {
             Ok(if text.trim().is_empty() { String::new() } else { format!("{{\"hookSpecificOutput\":{{\"hookEventName\":\"{}\",\"additionalContext\":{}}}}}\n", if args.get(2).is_some_and(|e| e == "PostToolUseFailure") { "PostToolUseFailure" } else { "PostToolUse" }, crate::chat::json_str(&format!("Messages from pingpong's chat, arrived while you work (they are read now; see your standing instructions for what to do mid-job):\n{text}"))) })
         }
         // (Claude Code's hook before each shell command: see approve.rs)
+        "approve" if tab == "--ask" => {
+            let who = crate::chat::own_name().unwrap_or_else(|| from.clone());
+            Ok(crate::approve::provider(&who))
+        }
         "approve" if tab == "--check" => {
             let who = if from.is_empty() { crate::chat::own_name().unwrap_or_default() } else { from.clone() };
             Ok(crate::approve::check(&who))
