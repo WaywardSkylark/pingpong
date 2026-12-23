@@ -68,13 +68,13 @@ impl Load {
 
 // ---- looking at this machine ----
 
-/// Prints the figures of a Linux (or WSL), a line each; $0 is tmux. The environment is read only of
+/// Prints the figures of a Linux (or WSL), a line each (its own ps left out); $0 is tmux. The environment is read only of
 /// what is big, and only for the agent's name in it.
 const LOOK: &str = r#"echo "L $(cat /proc/loadavg)"; echo "C $(nproc)"; grep -E '^(MemFree|MemAvailable|SwapTotal|SwapFree):' /proc/meminfo
 sed -n 's/^some .*avg60=\([0-9.]*\).*/P \1/p' /proc/pressure/memory 2>/dev/null
 "$0" list-panes -a -F 'A #{session_name} #{pane_pid}' 2>/dev/null
 echo "U $(cat /proc/uptime)"; cat /proc/[0-9]*/stat 2>/dev/null | sed -n 's/^\([0-9]*\) .*) /T \1 /p'
-all=$(ps -eo pid=,ppid=,rss=,pcpu=,comm= 2>/dev/null); printf '%s\n' "$all" | sed 's/^/R /'
+all=$(ps -eo pid=,ppid=,rss=,pcpu=,comm= 2>/dev/null | sed '/ ps$/d'); printf '%s\n' "$all" | sed 's/^/R /'
 for i in $(printf '%s\n' "$all" | awk '$3 > 204800 || $4 >= 10 {print $1}'); do
   tr '\0' '\n' 2>/dev/null < "/proc/$i/environ" | sed -n "s/^PINGPONG_AGENT=/E $i /p"
 done 2>/dev/null
