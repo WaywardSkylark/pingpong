@@ -31,6 +31,8 @@ pub struct Load {
     pub free_mb: Option<u64>,
     /// On Windows, what WSL has free (it has a cap of its own).
     pub wsl_free_mb: Option<u64>,
+    /// Of that, what holds files read before: Windows counts it as used, but work in WSL can have it.
+    pub wsl_cache_mb: Option<u64>,
     pub swap_mb: u64,
     /// The share of the last minute, in percent, in which something stood still for want of memory.
     pub pressure: Option<f32>,
@@ -47,9 +49,11 @@ pub struct Load {
 }
 
 impl Load {
-    /// Memory that can still be given out: the lower of the two on Windows.
+    /// Memory that can still be given out: the lower of the two on Windows, where WSL's cache counts
+    /// too as long as Windows isn't short itself.
     pub fn free(&self) -> Option<u64> {
-        self.free_mb.into_iter().chain(self.wsl_free_mb).min()
+        let system = self.free_mb.map(|mb| if mb < SHORT_MB { mb } else { mb + self.wsl_cache_mb.unwrap_or(0) });
+        system.into_iter().chain(self.wsl_free_mb).min()
     }
 
     fn builds(&self) -> u64 {
@@ -66,7 +70,7 @@ impl Load {
 
 /// Prints the figures of a Linux (or WSL), a line each; $0 is tmux. The environment is read only of
 /// what is big, and only for the agent's name in it.
-const LOOK: &str = r#"echo "L $(cat /proc/loadavg)"; echo "C $(nproc)"; grep -E '^(MemAvailable|SwapTotal|SwapFree):' /proc/meminfo
+const LOOK: &str = r#"echo "L $(cat /proc/loadavg)"; echo "C $(nproc)"; grep -E '^(MemFree|MemAvailable|SwapTotal|SwapFree):' /proc/meminfo
 sed -n 's/^some .*avg60=\([0-9.]*\).*/P \1/p' /proc/pressure/memory 2>/dev/null
 "$0" list-panes -a -F 'A #{session_name} #{pane_pid}' 2>/dev/null
 echo "U $(cat /proc/uptime)"; cat /proc/[0-9]*/stat 2>/dev/null | sed -n 's/^\([0-9]*\) .*) /T \1 /p'
@@ -77,6 +81,8 @@ done 2>/dev/null
 :"#;
 
 const BIG_MB: u64 = 300;
+/// With less than this free, a Windows is short of memory.
+const SHORT_MB: u64 = 1000;
 const BIG_CORES: f32 = 0.5;
 const PROGRAMS: usize = 3;
 
@@ -89,7 +95,7 @@ type Spent = Option<(f32, HashMap<(u32, u64), u64>)>;
 /// what it used since the look before, kept in `spent`; on the first look, its average since it started.
 fn read_look(text: &str, spent: &mut Spent, agent: &str, build: &str, owner: impl Fn(&str) -> String) -> Option<(Load, Vec<String>)> {
     let mut l = Load::default();
-    let (mut swap, mut loads) = ([0u64; 2], None);
+    let (mut swap, mut loads, mut unused) = ([0u64; 2], None, None);
     let mut panes: HashMap<u32, &str> = HashMap::new();
     let mut names: HashMap<u32, &str> = HashMap::new();
     let mut all: HashMap<u32, (u32, u64, f32, String)> = HashMap::new();
@@ -103,7 +109,11 @@ fn read_look(text: &str, spent: &mut Spent, agent: &str, build: &str, owner: imp
         match first {
             "L" => loads = f(0).zip(f(1)),
             "C" => l.cores = n(0).unwrap_or(0),
-            "MemAvailable:" => l.free_mb = n(0).map(|kb| kb >> 10),
+            "MemFree:" => unused = n(0),
+            "MemAvailable:" => {
+                l.free_mb = n(0).map(|kb| kb >> 10);
+                l.wsl_cache_mb = n(0).zip(unused).map(|(all, unused)| all.saturating_sub(unused) >> 10).filter(|_| cfg!(windows));
+            }
             "SwapTotal:" => swap[0] = n(0).unwrap_or(0),
             "SwapFree:" => swap[1] = n(0).unwrap_or(0),
             "P" => l.pressure = f(0),
@@ -270,8 +280,8 @@ pub fn packed(l: &Load, age: u64) -> String {
     let n = |v: Option<u64>| v.map_or("-".to_string(), |v| v.to_string());
     let hundredths = |v: f32| (v * 100.0).round().max(0.0) as u64;
     let mut out = format!(
-        "{WORD}{},{age},{},{},{},{},{},{},{},{},{},{},{},{}",
-        l.cores, hundredths(l.load1), hundredths(l.load5), n(l.free_mb), n(l.wsl_free_mb), l.swap_mb, n(l.pressure.map(hundredths)), n(l.building_secs), l.builds_running, l.builds_waiting, n(l.usual_secs), u8::from(l.protect), l.headroom_mb
+        "{WORD}{},{age},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+        l.cores, hundredths(l.load1), hundredths(l.load5), n(l.free_mb), n(l.wsl_free_mb), n(l.wsl_cache_mb), l.swap_mb, n(l.pressure.map(hundredths)), n(l.building_secs), l.builds_running, l.builds_waiting, n(l.usual_secs), u8::from(l.protect), l.headroom_mb
     );
     for p in &l.programs {
         out += &format!(",{}:{}:{}:{}:{}", p.name, p.who, p.mb, hundredths(p.cores), u8::from(p.build));
@@ -291,17 +301,18 @@ pub fn unpacked(line: &str) -> Option<(Load, u64)> {
         load5: share(3)?,
         free_mb: n(4),
         wsl_free_mb: n(5),
-        swap_mb: n(6)?,
-        pressure: share(7),
-        building_secs: n(8),
-        builds_running: n(9)?,
-        builds_waiting: n(10)?,
-        usual_secs: n(11),
-        protect: n(12)? == 1,
-        headroom_mb: n(13)?,
+        wsl_cache_mb: n(6),
+        swap_mb: n(7)?,
+        pressure: share(8),
+        building_secs: n(9),
+        builds_running: n(10)?,
+        builds_waiting: n(11)?,
+        usual_secs: n(12),
+        protect: n(13)? == 1,
+        headroom_mb: n(14)?,
         programs: Vec::new(),
     };
-    for p in f[14..].iter().take(PROGRAMS) {
+    for p in f[15..].iter().take(PROGRAMS) {
         let p: Vec<&str> = p.split(':').collect();
         let [name, who, mb, cores, build] = p[..] else { continue };
         let (Ok(mb), Ok(cores)) = (mb.parse(), cores.parse::<u32>()) else { continue };
@@ -616,17 +627,17 @@ mod tests {
     #[test]
     fn the_word_comes_back_and_is_safe_on_a_command_line() {
         let (mut l, _) = read_look(SAVED, &mut None, "pp-", "ppbuild-", |_| "t".repeat(60)).unwrap();
-        (l.wsl_free_mb, l.building_secs, l.builds_running, l.builds_waiting, l.usual_secs, l.protect, l.headroom_mb) = (Some(900), Some(65), 1, 3, Some(844), true, 512);
+        (l.wsl_free_mb, l.wsl_cache_mb, l.building_secs, l.builds_running, l.builds_waiting, l.usual_secs, l.protect, l.headroom_mb) = (Some(900), Some(300), Some(65), 1, 3, Some(844), true, 512);
         let word = packed(&l, 7);
         assert_eq!(unpacked(&format!("120 desk sam - - {word} seq:a:1:2:b:3")), Some((l.clone(), 7)));
         assert!(word.len() < 300 && word.chars().all(|c| c.is_ascii_alphanumeric() || "._-:,".contains(c)), "{word}");
         // nothing known, an older pingpong, and nonsense
         let bare = Load { cores: 1, ..Default::default() };
         assert_eq!(unpacked(&packed(&bare, 0)), Some((bare, 0)));
-        for bad in ["120 desk sam - - seq:a:1:2:b:3", "load:1,", "load:1,8,x", "load:1,0,1,1,1,1,1,1,1,1,1,1,1,1", "load:2,8"] {
+        for bad in ["120 desk sam - - seq:a:1:2:b:3", "load:1,", "load:1,8,x", "load:1,0,1,1,1,1,1,1,1,1,1,1,1,1,1", "load:2,8"] {
             assert_eq!(unpacked(bad), None, "{bad}");
         }
-        assert_eq!(unpacked("load:1,8,0,1,1,1,1,1,1,1,1,1,1,1,1,a:b,$(x):`y`:1:2:0").unwrap().0.programs, [Program { name: "x".into(), who: "y".into(), mb: 1, cores: 0.02, build: false }]);
+        assert_eq!(unpacked("load:1,8,0,1,1,1,1,1,1,1,1,1,1,1,1,1,a:b,$(x):`y`:1:2:0").unwrap().0.programs, [Program { name: "x".into(), who: "y".into(), mb: 1, cores: 0.02, build: false }]);
     }
 
     #[test]
@@ -666,6 +677,10 @@ mod tests {
         let low = |mb| Load { wsl_free_mb: Some(mb), ..load() };
         assert_eq!((advise(small.clone(), low(2400), "tower", Work::Build).0, advise(small.clone(), low(2400), "tower", Work::Tests).0), (4, 0));
         assert_eq!((advise(small.clone(), low(1400), "tower", Work::Tests).0, advise(small.clone(), low(400), "tower", Work::Light).0), (4, 0 + 3));
+        // what WSL holds of files read before is there for a build, unless Windows itself is short
+        let cached = |mb| Load { free_mb: Some(mb), wsl_free_mb: Some(6800), wsl_cache_mb: Some(2900), ..load() };
+        assert_eq!((cached(2000).free(), cached(900).free(), cached(5000).free()), (Some(4900), Some(900), Some(6800)));
+        assert_eq!((advise(small.clone(), cached(2000), "tower", Work::Build).0, advise(small.clone(), cached(900), "tower", Work::Build).0), (0, 4));
         assert_eq!(advise(small, Load { pressure: Some(30.0), ..load() }, "tower", Work::Build).0, 4);
     }
 
