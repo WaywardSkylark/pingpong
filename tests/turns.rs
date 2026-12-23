@@ -152,3 +152,33 @@ echo finished"#;
     assert_eq!(std::fs::read_to_string(dir.join("runs")).unwrap(), "kept\nkept\n");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn a_renamed_queue_stays_with_the_agent_during_an_outage() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("pp-held-rename-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("tmux"), "#!/bin/sh\ncat session\n").unwrap();
+    std::fs::set_permissions(dir.join("tmux"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(dir.join("session"), "pp-kite").unwrap();
+    let mut p = Command::new(env!("CARGO_BIN_EXE_pingpong"))
+        .args(["turns", "kite", "sh", "-c", "echo 'not signed in' >&2; exit 1", "sh"])
+        .current_dir(&dir).env("PINGPONG_CONFIG_DIR", &dir).env("HOME", &dir)
+        .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+        .env("TMUX", "fake").env_remove("PINGPONG_STAGING").env_remove("PINGPONG_AGENT")
+        .stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+    let mut input = p.stdin.take().unwrap();
+    input.write_all(b"first\n").unwrap();
+    let old = dir.join("turns-pending/kite");
+    let new = dir.join("turns-pending/robin");
+    until("held request", || old.exists());
+    std::fs::rename(&old, &new).unwrap();
+    std::fs::write(dir.join("session"), "pp-robin").unwrap();
+    input.write_all(b"second\n").unwrap();
+    drop(input);
+    assert!(p.wait().unwrap().success());
+    assert!(!old.exists());
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(new).unwrap()).unwrap();
+    assert_eq!(saved["messages"], serde_json::json!(["first", "second"]));
+    let _ = std::fs::remove_dir_all(dir);
+}

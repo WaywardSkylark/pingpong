@@ -102,7 +102,12 @@ fn an_agents_folder_has_to_be_there() {
     std::fs::write(api.join("spare/history"), "earlier answer").unwrap();
     std::fs::write(config.join("agents"), kept().replace("turns spare cat", "turns spare pingpong-api ask spare")).unwrap();
     std::fs::write(bin.join("tmux"), "#!/bin/sh\necho '[ready]'\n").unwrap();
+    let pending = config.join("turns-pending");
+    std::fs::create_dir_all(&pending).unwrap();
+    std::fs::write(pending.join("spare"), "held").unwrap();
     pingpong::chat::rename("spare", "robin").unwrap();
+    assert!(!pending.join("spare").exists());
+    assert_eq!(std::fs::read_to_string(pending.join("robin")).unwrap(), "held");
     assert!(!api.join("spare").exists());
     assert_eq!(std::fs::read_to_string(api.join("robin/history")).unwrap(), "earlier answer");
     assert!(kept().contains("pingpong turns robin pingpong-api ask robin"));

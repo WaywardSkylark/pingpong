@@ -344,7 +344,7 @@ pub fn run(name: &str, command: &[String]) -> i32 {
     let who = || crate::chat::own_name().unwrap_or_else(|| name.to_owned());
     let helper = matches!(std::path::Path::new(program).file_name().and_then(|n| n.to_str()), Some("pingpong-api" | "pingpong-codex")) && first == ["ask", name];
     let mut arguments = first.to_vec();
-    let mut path = pending_path(&who());
+    let path = pending_path(&who());
     let mut pending = match Pending::load(&path) {
         Ok(p) => p,
         Err(e) => {
@@ -357,6 +357,7 @@ pub fn run(name: &str, command: &[String]) -> i32 {
     println!("{READY}");
     loop {
         if !pending.answers.is_empty() && Instant::now() >= resend {
+            let path = pending_path(&who());
             pending.flush(&path, name);
             resend = Instant::now() + Duration::from_secs(5);
         }
@@ -365,6 +366,7 @@ pub fn run(name: &str, command: &[String]) -> i32 {
         } else {
             match input.recv_timeout(Duration::from_secs(1)) {
                 Ok(line) if pending.down => {
+                    let path = pending_path(&who());
                     pending.messages.push_back(line);
                     pending.keep(&path);
                     continue;
@@ -376,7 +378,7 @@ pub fn run(name: &str, command: &[String]) -> i32 {
         };
         let (line, id) = crate::chat::split_id(&raw);
         let current = who();
-        path = pending_path(&current);
+        let path = pending_path(&current);
         if helper && arguments[1] != current {
             if let Some(mut up) = kept.take() { up.end(); }
             arguments[1] = current;
