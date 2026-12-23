@@ -217,7 +217,7 @@ pub fn line_now(dir: &Path, sessions: &[String]) -> (Option<u64>, u64, u64, Opti
         if let Some(id) = name.strip_suffix(".ticket").filter(|id| sessions.iter().any(|s| s == id)) {
             there.push(id.to_string());
         } else if name.ends_with(".status") {
-            took.extend(std::fs::read_to_string(dir.join(&name)).ok().as_deref().and_then(read_status).map(|(_, secs)| secs));
+            took.extend(std::fs::read_to_string(dir.join(&name)).ok().as_deref().and_then(read_status).filter(|(code, _)| *code != DROPPED).map(|(_, secs)| secs));
         }
     }
     there.sort();
@@ -359,6 +359,38 @@ pub fn build_held(id: &str) -> Result<String, String> {
     tell(&t, &format!("build-{id}-held"), &format!("[build] your build has had its turn for {} but waits for room: {why}. It starts by itself when there is. ({})", took(u64::from(HOLDS.tell)), t.command))
 }
 
+/// The status of a build that was dropped.
+const DROPPED: i32 = 143;
+
+/// Who may drop a build: whoever asked for it, the user (who has no agent's name) and the lead.
+fn may_drop(who: &str, asked: &str, lead: &str) -> bool {
+    who.is_empty() || who == asked || who == lead
+}
+
+/// `pingpong build --drop ID`: a build that waits or runs here is ended and leaves the line. Whoever
+/// asked for it is told, when it was someone else.
+pub fn build_drop(who: &str, id: &str, lead: impl FnOnce() -> String) -> Result<String, String> {
+    let t = queued().into_iter().find(|t| t.id == id).ok_or(format!("no build '{id}' waits or runs on this machine: pingpong builds lists them with their IDs"))?;
+    if !may_drop(who, &t.who, "") && !may_drop(who, &t.who, &lead()) {
+        return Err(format!("build {id} is {}: only whoever asked for it, the lead or the user drops it", if t.who.is_empty() { "the user's".to_string() } else { format!("{}'s", t.who) }));
+    }
+    let mut c = crate::chat::tmux();
+    // (= : this session and no other whose name starts the same)
+    c.args(["kill-session", "-t", &format!("={}{id}", build_prefix())]);
+    crate::chat::run(c).map_err(|e| format!("build {id} couldn't be ended: {e}"))?;
+    let q = builds_dir();
+    let file = |ext: &str| q.join(format!("{id}.{ext}"));
+    let secs = std::fs::metadata(file("log")).ok().and_then(|m| m.created().ok()?.elapsed().ok()).map_or(0, |d| d.as_secs());
+    std::fs::write(file("status"), format!("{DROPPED} {secs}\n")).map_err(|e| e.to_string())?;
+    for ext in ["ticket", "code"] {
+        let _ = std::fs::remove_file(file(ext));
+    }
+    if who != t.who {
+        tell(&t, &format!("build-{id}"), &format!("[build] your build was dropped by {}: {} (in {})", if who.is_empty() { "the user" } else { who }, t.command, t.dir))?;
+    }
+    Ok(format!("dropped build {id}: {}\n", t.command))
+}
+
 fn tell(t: &Ticket, line: &str, text: &str) -> Result<String, String> {
     if t.who.is_empty() || !crate::chat::good_name(&t.who) {
         return Ok(format!("{text}\n"));
@@ -384,7 +416,7 @@ pub fn builds_shown() -> String {
     let mut out = String::new();
     for t in queued() {
         let why = held(&q, &t.id);
-        out += &format!("{}  {}, asked {} ago: {} (in {}){}\n", if q.join(format!("{}.log", t.id)).exists() { "running" } else { "waiting" }, if t.who.is_empty() { "you" } else { &t.who }, ago(&t.id), t.command, t.dir, why.map(|w| format!("\n         it's next, and waits for room: {w}")).unwrap_or_default());
+        out += &format!("{}  build {}, {}, asked {} ago: {} (in {}){}\n", if q.join(format!("{}.log", t.id)).exists() { "running" } else { "waiting" }, t.id, if t.who.is_empty() { "you" } else { &t.who }, ago(&t.id), t.command, t.dir, why.map(|w| format!("\n         it's next, and waits for room: {w}")).unwrap_or_default());
     }
     if out.is_empty() {
         out += "No build is running: the next one starts at once.\n";
@@ -393,7 +425,7 @@ pub fn builds_shown() -> String {
     done.sort();
     for id in done.iter().rev().take(5) {
         let (code, secs) = std::fs::read_to_string(q.join(format!("{id}.status"))).ok().as_deref().and_then(read_status).unwrap_or((1, 0));
-        out += &format!("finished  build {id}, {} in {}, asked {} ago (log: {})\n", if code == 0 { "ok".to_string() } else { format!("failed ({code})") }, took(secs), ago(id), shell_path(&q.join(format!("{id}.log"))));
+        out += &format!("finished  build {id}, {} in {}, asked {} ago (log: {})\n", match code { 0 => "ok".to_string(), DROPPED => "dropped".into(), _ => format!("failed ({code})") }, took(secs), ago(id), shell_path(&q.join(format!("{id}.log"))));
     }
     out
 }
@@ -711,10 +743,22 @@ mod tests {
         for (id, secs) in [("00-1", 900), ("00-2", 0), ("00-3", 600)] {
             std::fs::write(dir.join(format!("{id}.status")), format!("0 {secs}\n")).unwrap();
         }
+        // (dropped ones say nothing of how long a build takes)
+        for id in ["00-4", "00-5", "00-6"] {
+            std::fs::write(dir.join(format!("{id}.status")), format!("{DROPPED} 1\n")).unwrap();
+        }
         let (running, n, waiting, usual) = line_now(&dir, &["01-1".into(), "02-2".into(), "04-4".into()]);
         assert!(running.is_some_and(|s| s < 60) && (n, waiting, usual) == (1, 2, Some(600)), "{running:?} {waiting}");
         assert_eq!(line_now(&dir, &["02-2".into()]).0, None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_build_is_dropped_by_whoever_asked_the_lead_or_the_user() {
+        let may: Vec<bool> = ["robin", "", "wren", "kim"].iter().map(|who| may_drop(who, "robin", "wren")).collect();
+        assert_eq!(may, [true, true, true, false]);
+        // the user's own build, and no lead named
+        assert!(may_drop("", "", "") && !may_drop("kim", "", "") && !may_drop("kim", "robin", ""));
     }
 
     /// The runner, for real, in a tmux of its own (whose server ends with its last build): the second
@@ -757,8 +801,15 @@ esac
         let start = |id: &str, cmd: &str| {
             std::fs::write(dir.join(format!("{id}.ticket")), "x\n/\ncmd\n").unwrap();
             let script = runner_script(&q, id, p, &quote(&me.display().to_string()), Holds { every: 1, cores: 1, tell: 2 });
-            let ok = Command::new("tmux").env("PATH", &path).args(["new-session", "-d", "-s", &format!("{p}{id}"), "sh", "-c", &script, cmd]).status().unwrap();
-            assert!(ok.success());
+            // (again, when the server is just ending with the builds before)
+            let ok = (0..20).any(|_| {
+                let ok = Command::new("tmux").env("PATH", &path).args(["new-session", "-d", "-s", &format!("{p}{id}"), "sh", "-c", &script, cmd]).status().unwrap().success();
+                if !ok {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                ok
+            });
+            assert!(ok);
         };
         // (start waits for tmux to make the session, so 0001 is in the line before 0002 looks)
         start("0001", &format!("sleep 1; echo first >> {}/order", quote(&q)));
