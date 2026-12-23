@@ -507,9 +507,15 @@ The chat (shared with the pingpong on your other machine) and the agents:
   pingpong peek NAME [-n LINES]      what agent NAME's terminal shows now, on whichever machine it runs
                                      (-n: with that many lines of what scrolled past)
   pingpong build [--wait] COMMAND... run COMMAND here when it's its turn: one build at a time on this
-                                     machine, at low priority; you're told in your prompt when it's
+                                     machine, or two when there is room for both, at low priority; you're told in your prompt when it's
                                      over (--wait: wait for it, and print the end of its log)
   pingpong builds                    the builds running and waiting here, in turn, and the last ones
+  pingpong load [--for build|tests|light] [--json]
+                                     how loaded each machine is (cores, load, free memory, swap, builds,
+                                     big programs and whose), and where to work: here, on the machine
+                                     named, or wait (about how long). Ask before heavy work. --for: what
+                                     the work is (build unless given). Exit status: 0 here, 3 another
+                                     machine, 4 wait
   pingpong workspace NAME [--base REF] [--window [BINARY]]
                                      in a git repository: a worktree at ~/build/REPO-NAME on branch
                                      NAME (from REF, or main), a settings folder of its own, and with
@@ -593,6 +599,32 @@ fn meant(word: &str) -> String {
     }
 }
 
+/// Every machine's load, from the window; without one, this machine alone is looked at.
+fn machines() -> Result<Vec<crate::load::Machine>, String> {
+    let said = call("load", "", b"").or_else(|why| {
+        crate::load::look(true);
+        let settings = crate::config::Config::load().settings;
+        let (l, age) = crate::load::here(&settings).ok_or("this machine's load can't be read")?;
+        eprintln!("pingpong: only this machine is known: {why}");
+        Ok::<String, String>(format!("here this-machine {}\n", crate::load::packed(&l, age)))
+    })?;
+    Ok(crate::load::read_machines(&said))
+}
+
+/// `pingpong load [--for build|tests|light] [--json]`.
+fn load(words: &[String]) -> Result<(String, i32), String> {
+    const FORM: &str = "pingpong load [--for build|tests|light] [--json]";
+    let (mut work, mut json, mut words) = (crate::load::Work::Build, false, words.iter());
+    while let Some(w) = words.next() {
+        match w.as_str() {
+            "--json" => json = true,
+            "--for" => work = words.next().and_then(|w| crate::load::Work::read(w)).ok_or(FORM)?,
+            _ => return Err(FORM.into()),
+        }
+    }
+    Ok(crate::load::shown(&machines()?, work, json))
+}
+
 /// The command line. Returns the exit status.
 pub fn client(args: &[String]) -> i32 {
     let fail = |e: String| {
@@ -605,6 +637,19 @@ pub fn client(args: &[String]) -> i32 {
     }
     if crate::sandbox::inside() && !args.first().is_some_and(|a| ["turns", "help", "--help", "-h", "instructions", "env"].contains(&a.as_str())) {
         return crate::sandbox::forward(args);
+    }
+    // (its exit status is the advice)
+    // (`second`: beside the build that runs)
+    let beside = args.iter().map(String::as_str).eq(["build", "--room", "second"]);
+    let room = beside || args.iter().map(String::as_str).eq(["build", "--room"]);
+    if room || args.first().is_some_and(|a| a == "load") {
+        return match if room { machines().map(|m| crate::load::room(&m, beside)) } else { load(&args[1..]) } {
+            Ok((text, status)) => {
+                print!("{text}");
+                status
+            }
+            Err(e) => fail(e),
+        };
     }
     let mut args: Vec<String> = args.to_vec();
     // (the words as given: build's command and workspace's options are its own, whatever they say)
@@ -745,7 +790,12 @@ pub fn client(args: &[String]) -> i32 {
         "env" => Ok(crate::instructions::env_card()),
         "--version" | "-V" => Ok(format!("pingpong {}\n", env!("CARGO_PKG_VERSION"))),
         "list" => call(verb, "", b""),
-        "status" => call(verb, "", if json { b"json" } else { b"" }),
+        "status" if json => call(verb, "", b"json"),
+        // (then the machines' load, and why the next build waits, if it does)
+        "status" => call(verb, "", b"").map(|text| {
+            let machines = call("load", "", b"").map(|said| crate::load::rows(&crate::load::read_machines(&said))).unwrap_or_default();
+            format!("{text}Machines (pingpong load says where to work)\n{machines}{}", crate::tools::next_held())
+        }),
         // pingpong tasks [--agent NAME] [--stuck] [--json]: the open tasks (options in any order)
         "tasks" => {
             let mut words: Vec<String> = Vec::new();
@@ -1192,13 +1242,17 @@ pub fn client(args: &[String]) -> i32 {
         "build" => {
             let words = own_words("build");
             match words.first().map(String::as_str) {
+                Some("--held") => crate::tools::build_held(words.get(1).map(String::as_str).unwrap_or("")),
                 Some("--done") => crate::tools::build_done(words.get(1).map(String::as_str).unwrap_or("")),
                 Some("--list") => Ok(crate::tools::builds_shown()),
                 _ => {
                     let wait = words.first().is_some_and(|w| w == "--wait");
                     let command = words[usize::from(wait)..].join(" ");
                     let dir = std::env::current_dir().unwrap_or_default();
-                    crate::tools::build(&from, &dir, &command, wait)
+                    match machines().ok().as_deref().and_then(crate::load::refused) {
+                        Some(why) if !command.is_empty() => Err(why),
+                        _ => crate::tools::build(&from, &dir, &command, wait),
+                    }
                 }
             }
         }

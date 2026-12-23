@@ -358,6 +358,12 @@ pub struct Settings {
     pub provider_most: u64,
     #[serde(default = "default_headroom_mb")]
     pub headroom_mb: u64,
+    /// Builds and tests go to another machine first (`pingpong load`): this one hosts the lead, say.
+    /// It takes them only when this much memory stays free after what they need.
+    #[serde(default)]
+    pub protect_machine: bool,
+    #[serde(default = "default_protect_mb")]
+    pub protect_mb: u64,
     /// The most of one chat message or order from an agent; the rest is cut, and that's marked.
     #[serde(default = "default_message_kb")]
     pub message_kb: u64,
@@ -390,6 +396,9 @@ fn default_turn_output_kb() -> u64 {
 }
 fn default_headroom_mb() -> u64 {
     500
+}
+fn default_protect_mb() -> u64 {
+    1000
 }
 fn default_message_kb() -> u64 {
     64
@@ -426,7 +435,7 @@ fn default_chat_height() -> f32 {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { font_size: default_font_size(), font_file: String::new(), ui_font: String::new(), theme: default_theme(), custom: default_custom(), scrollback: default_scrollback(), import_ssh_config: true, restore_tabs: true, import_running: true, auto_reconnect: true, notify_done: true, log_sessions: false, control: true, agent_orders: true, machine_name: String::new(), wsl_agents: false, local_ssh_port: default_port(), chat_open: true, chat_height: default_chat_height(), attention_sound: true, board_newest_first: true, clipboard_sync: false, chat_width: default_chat_width(), untagged_to: default_untagged_to(), phone: false, phone_port: default_phone_port(), phone_token: String::new(), phone_networks: default_phone_networks(), phone_owners: String::new(), phone_pin: String::new(), guest: false, guest_token: String::new(), root_requests: false, root_lead_minutes: default_root_lead_minutes(), window: [0.0, 0.0], maximised: false, health_watch: true, health_minutes: default_health_minutes(), task_days: default_task_days(), queue_days: default_queue_days(), context_limit: 0, agent_permissions: String::new(), agent_command: String::new(), agent_memory_mb: 0, agent_procs: 0, turn_minutes: default_turn_minutes(), turn_output_kb: default_turn_output_kb(), working_most: 0, provider_most: 0, headroom_mb: default_headroom_mb(), message_kb: default_message_kb(), input_control: false, approve_steps: default_approve_steps(), rules: String::new(), chat_tab: String::new(), shared_by_type: false }
+        Settings { font_size: default_font_size(), font_file: String::new(), ui_font: String::new(), theme: default_theme(), custom: default_custom(), scrollback: default_scrollback(), import_ssh_config: true, restore_tabs: true, import_running: true, auto_reconnect: true, notify_done: true, log_sessions: false, control: true, agent_orders: true, machine_name: String::new(), wsl_agents: false, local_ssh_port: default_port(), chat_open: true, chat_height: default_chat_height(), attention_sound: true, board_newest_first: true, clipboard_sync: false, chat_width: default_chat_width(), untagged_to: default_untagged_to(), phone: false, phone_port: default_phone_port(), phone_token: String::new(), phone_networks: default_phone_networks(), phone_owners: String::new(), phone_pin: String::new(), guest: false, guest_token: String::new(), root_requests: false, root_lead_minutes: default_root_lead_minutes(), window: [0.0, 0.0], maximised: false, health_watch: true, health_minutes: default_health_minutes(), task_days: default_task_days(), queue_days: default_queue_days(), context_limit: 0, agent_permissions: String::new(), agent_command: String::new(), agent_memory_mb: 0, agent_procs: 0, turn_minutes: default_turn_minutes(), turn_output_kb: default_turn_output_kb(), working_most: 0, provider_most: 0, headroom_mb: default_headroom_mb(), protect_machine: false, protect_mb: default_protect_mb(), message_kb: default_message_kb(), input_control: false, approve_steps: default_approve_steps(), rules: String::new(), chat_tab: String::new(), shared_by_type: false }
     }
 }
 

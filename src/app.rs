@@ -917,6 +917,8 @@ struct Tab {
     far_busy: Vec<String>,
     /// The far machine's agents' figures, as its window last said (see usage::packed).
     far_usage: Vec<(String, crate::usage::Usage)>,
+    /// The first line of its last answer, until the window has read the machine's load in it.
+    far_first: Option<(String, String)>,
     /// This tab shows this agent's terminal (tmux attach, typed once connected: `attached`).
     agent: Option<String>,
     attached: bool,
@@ -1236,6 +1238,8 @@ pub struct Model {
     /// the same as the machines that call here last said of theirs.
     usage: crate::usage::Watch,
     callers_usage: HashMap<String, Vec<(String, crate::usage::Usage)>>,
+    /// What each other machine last said of its load, and when that was seen there.
+    loads: HashMap<String, (crate::load::Load, Instant)>,
     /// Machines whose pingpong swaps the chat with this one over a connection of theirs: their
     /// agents, and when they last said.
     callers: HashMap<String, (Vec<String>, Instant)>,
@@ -1495,10 +1499,8 @@ fn watch_agents(ctx: egui::Context, look: bool, said: std::sync::mpsc::Sender<(S
                 let found = chat::agents_and_busy();
                 if !found.0.is_empty() {
                     chat::keep_wsl_awake(); // (nothing to do except on Windows; asked again each time: only one stays)
-                    if cfg!(windows) {
-                        schedule::look_in_wsl();
-                    }
                 }
+                crate::load::look(!found.0.is_empty());
                 // what waits in an inbox is typed (or a note of it) once that agent's prompt is ready
                 let dir = chat::inbox_dir();
                 for name in &found.0 {
@@ -1819,6 +1821,7 @@ impl Model {
             callers_busy: HashMap::new(),
             usage: Default::default(),
             callers_usage: HashMap::new(),
+            loads: HashMap::new(),
             want_agent: None,
             review: None,
             pending_shots: Vec::new(),
@@ -1962,7 +1965,7 @@ impl Model {
         let ctx = self.ctx.clone();
         let settings = self.cfg.settings.clone();
         // (for the chat's swap: who's asking, and the agents here)
-        let me = format!("{} {} {} {}", self.machine(), chat::names(&self.agents), chat::names(&self.busy), crate::usage::packed(&self.usage.figures()));
+        let me = format!("{} {} {} {}{}", self.machine(), chat::names(&self.agents), chat::names(&self.busy), crate::usage::packed(&self.usage.figures()), self.load_word());
         // (this machine's Claude Code agents' transcripts: what they gained, every half minute at most)
         if self.usage.due() {
             let known = chat::remembered();
@@ -1986,6 +1989,10 @@ impl Model {
         }
         self.callers.retain(|_, (_, at)| now.duration_since(*at) < Duration::from_secs(20));
         self.watch_far_machines();
+        let firsts: Vec<(String, String)> = self.tabs.iter_mut().filter_map(|t| t.far_first.take()).collect();
+        for (machine, first) in firsts {
+            self.keep_load(&machine, &first);
+        }
         let notes: Vec<String> = self.tabs.iter_mut().flat_map(|t| t.chat_notes.drain(..)).collect();
         for n in notes {
             self.chat_note(&n);
@@ -2241,6 +2248,32 @@ impl Model {
         if let Some(t) = self.tabs.last_mut() {
             t.agent = Some(name.to_string());
         }
+    }
+
+    /// This machine's load as a word for the chat's swap (with a space before it), or nothing yet.
+    fn load_word(&self) -> String {
+        crate::load::here(&self.cfg.settings).map(|(l, age)| format!(" {}", crate::load::packed(&l, age))).unwrap_or_default()
+    }
+
+    /// Keeps the load another machine told of in a swap's first line.
+    fn keep_load(&mut self, machine: &str, first: &str) {
+        if let Some((l, age)) = crate::load::unpacked(first) {
+            let now = Instant::now();
+            self.loads.insert(machine.to_string(), (l, now.checked_sub(Duration::from_secs(age)).unwrap_or(now)));
+        }
+    }
+
+    /// Every machine's load, a line each, for `pingpong load` (see load::read_machines).
+    fn loads_said(&self) -> String {
+        let here = self.machine();
+        let mut out = format!("here {here}{}\n", self.load_word());
+        let tabs = self.tabs.iter().filter(|t| t.state == State::Connected).filter_map(|t| t.far.as_ref().map(|(m, _)| m));
+        let names: std::collections::BTreeSet<&String> = tabs.chain(self.callers.keys()).chain(self.loads.keys()).filter(|m| **m != here).collect();
+        for m in names {
+            let word = self.loads.get(m).map(|(l, at)| format!(" {}", crate::load::packed(l, at.elapsed().as_secs()))).unwrap_or_default();
+            out += &format!("far {m}{word}\n");
+        }
+        out
     }
 
     /// Each Claude Code agent's figures, here and on the machines connected either way: (machine, name, figures).
@@ -5315,6 +5348,7 @@ impl Model {
                 self.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 Ok(String::new())
             }
+            "load" => Ok(self.loads_said()),
             "status" => {
                 let rows = self.agent_status();
                 let open = self.open_tasks();
@@ -6321,6 +6355,7 @@ impl Model {
                     self.callers.insert(machine.to_string(), (chat::unnames(words.next().unwrap_or("")), Instant::now()));
                     self.callers_busy.insert(machine.to_string(), chat::unnames(words.next().unwrap_or("")));
                     self.callers_usage.insert(machine.to_string(), crate::usage::unpacked(words.next().unwrap_or("")));
+                    self.keep_load(machine, first);
                 }
                 let here = self.machine();
                 for l in lines.lines().filter_map(chat::Line::read).filter(|l| from_elsewhere(l, &here)) {
@@ -6333,7 +6368,7 @@ impl Model {
                     Some((swap, lines)) => (format!(" {}", swap.write()), lines),
                     None => (String::new(), chat::pack(&self.chat.lines[from.min(total)..])),
                 };
-                Ok(format!("{total} {} {} {} {}{numbers}\n{lines}", self.machine(), chat::names(&self.agents), chat::names(&self.busy), crate::usage::packed(&self.usage.figures())))
+                Ok(format!("{total} {} {} {} {}{}{numbers}\n{lines}", self.machine(), chat::names(&self.agents), chat::names(&self.busy), crate::usage::packed(&self.usage.figures()), self.load_word()))
             }
             other => Err(format!("there's no '{other}' command")),
         }
@@ -6996,6 +7031,10 @@ impl Model {
                         ui.add(egui::DragValue::new(&mut s.headroom_mb).range(0..=1_048_576).speed(16.0).custom_formatter(|n, _| if n == 0.0 { "nothing".into() } else { format!("{n:.0} MB") }));
                     });
                     ui.horizontal(|ui| {
+                        ui.checkbox(&mut s.protect_machine, "Protect this machine").on_hover_text("Builds and tests go to another machine first (pingpong load tells the agents). They run here only when no other has room and this much memory stays free after what they need; pingpong build is refused below that.");
+                        ui.add_enabled(s.protect_machine, egui::DragValue::new(&mut s.protect_mb).range(0..=1_048_576).speed(16.0).suffix(" MB stay free"));
+                    });
+                    ui.horizontal(|ui| {
                         ui.label("An agent's message is at most").on_hover_text("A message or order from an agent that's longer is cut there, and ends with how much went. Yours are never cut. (A long message is still a shared file, with its first sentence in the chat.)");
                         ui.add(egui::DragValue::new(&mut s.message_kb).range(2..=1024).suffix(" KB"));
                     });
@@ -7338,6 +7377,7 @@ impl Tab {
             here: String::new(),
             far_busy: Vec::new(),
             far_usage: Vec::new(),
+            far_first: None,
             agent: None,
             attached: false,
             files_there: HashSet::new(),
@@ -7563,10 +7603,11 @@ impl Tab {
                 let answer = chat::sync_answer(&text);
                 let parsed = answer.as_deref().and_then(|a| a.split_once('\n')).and_then(|(first, lines)| {
                     let mut w = first.split_whitespace();
-                    Some((w.next()?.parse::<usize>().ok()?, w.next().unwrap_or("").to_string(), chat::unnames(w.next().unwrap_or("")), chat::unnames(w.next().unwrap_or("")), crate::usage::unpacked(w.next().unwrap_or("")), chat::Swap::find(first), lines))
+                    Some((w.next()?.parse::<usize>().ok()?, w.next().unwrap_or("").to_string(), chat::unnames(w.next().unwrap_or("")), chat::unnames(w.next().unwrap_or("")), crate::usage::unpacked(w.next().unwrap_or("")), chat::Swap::find(first), lines, first.to_string()))
                 });
                 match (ok, parsed) {
-                    (true, Some((total, machine, agents, busy, usage, swap, lines))) => {
+                    (true, Some((total, machine, agents, busy, usage, swap, lines, first))) => {
+                        self.far_first = Some((machine.clone(), first));
                         self.far_busy = busy;
                         self.far_usage = usage;
                         self.far = (!machine.is_empty()).then_some((machine, agents));

@@ -246,13 +246,10 @@ static IN_WSL: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
 /// How long that reading counts: past it WSL has stopped answering, and only Windows' is known.
 const READING_KEPT: Duration = Duration::from_secs(60);
 
-/// Reads WSL's free memory for `free_mb`. It can take seconds, so not on the window's own thread.
-pub fn look_in_wsl() {
-    let mut c = chat::wsl();
-    c.args(["--exec", "cat", "/proc/meminfo"]);
-    if let Some(mb) = chat::run(c).ok().and_then(|text| read_meminfo(&text)) {
-        *IN_WSL.lock().unwrap_or_else(|e| e.into_inner()) = Some((mb, Instant::now()));
-    }
+/// WSL's free memory, as the look at this machine found it (see load.rs).
+#[cfg(windows)]
+pub(crate) fn wsl_free(mb: u64) {
+    *IN_WSL.lock().unwrap_or_else(|e| e.into_inner()) = Some((mb, Instant::now()));
 }
 
 /// Memory the agents here could still be given, in MB; None where the system doesn't say. WSL has a
@@ -273,7 +270,7 @@ fn system_free_mb() -> Option<u64> {
 }
 
 #[cfg(windows)]
-fn system_free_mb() -> Option<u64> {
+pub(crate) fn system_free_mb() -> Option<u64> {
     #[repr(C)]
     #[derive(Default)]
     struct MemoryStatus {
@@ -292,6 +289,7 @@ fn system_free_mb() -> Option<u64> {
     (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status.available >> 20)
 }
 
+#[cfg(any(not(windows), test))]
 fn read_meminfo(text: &str) -> Option<u64> {
     text.lines().find_map(|l| l.strip_prefix("MemAvailable:")?.split_whitespace().next()?.parse::<u64>().ok()).map(|kb| kb >> 10)
 }
@@ -398,7 +396,7 @@ mod tests {
     #[test]
     #[ignore]
     fn the_memory_in_wsl_is_read() {
-        look_in_wsl();
+        crate::load::look(true);
         let (mb, _) = IN_WSL.lock().unwrap().expect("WSL answers");
         println!("WSL {mb} MB, the system {:?} MB, counted {:?} MB", system_free_mb(), free_mb());
         assert!(mb > 0 && free_mb().is_some_and(|free| free <= mb));

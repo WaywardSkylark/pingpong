@@ -7638,7 +7638,7 @@ mod tests {
         // the worst a swap can be (one line at the single-line limit, or a full batch plus the
         // biggest line that's let in after it), as the tab sends it: under Windows' 32767
         let numbers = Swap { log: "0123456789abcdef".into(), from: 99_999_999, to: 99_999_999, of: "0123456789abcdef".into(), had: 99_999_999 };
-        let me = format!("laptop {} {} {}", ["sam"; 8].join(","), ["sam"; 8].join(","), numbers.write());
+        let me = format!("laptop {} {} {}", ["sam"; 8].join(","), ["sam"; 8].join(","), format!("load:{} {}", "9".repeat(295), numbers.write()));
         let worst = win.1.max(win.0);
         let command = crate::ssh::powershell(&format!(
             "$p = (Get-Command pp -ErrorAction SilentlyContinue).Source; if (-not $p) {{ $p = \"$env:USERPROFILE\\pingpong\\pp.exe\" }}; & $p chat-sync 999999 {} {me}; exit $LASTEXITCODE",

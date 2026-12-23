@@ -75,8 +75,11 @@ error shows the command to fill in.
 it: the message names them. Ask them, or use `--anyway` to share it. `pingpong claims` lists who holds
 what; claims lapse after 12 hours.
 
-**`pingpong build` hasn't started.** Builds run one at a time on each machine. `pingpong builds` shows
-the one running and those waiting, in turn.
+**`pingpong build` hasn't started.** Builds run in turn on each machine: one, or two while there is memory
+and load for both. `pingpong builds` shows
+the one running and those waiting, in turn. The next one also waits while there is too little memory for
+a build, or while the cores are full (15 minutes at most for the cores): `pingpong builds` and
+`pingpong status` say so, and `pingpong load` shows the figures.
 
 ## Root commands
 

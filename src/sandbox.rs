@@ -61,9 +61,9 @@ pub fn asked(words: &mut Vec<String>) -> Result<Option<String>, String> {
 /// The commands an agent in a sandbox may have run for it: the chat, tasks, the merge queue, the
 /// board and its notebook. The rest would lead out: tabs and shells (send, run, read, open), agents
 /// (agent, role, workspace, build, peek, stop, kill), the screen, files, settings and root.
-const RELAYED: [&str; 33] = [
+const RELAYED: [&str; 34] = [
     "agents", "ask", "asks", "blocked", "board", "caps", "chat", "claim", "claims", "done", "drop", "failed", "inbox", "list", "merged", "model", "needs", "note", "notes", "order", "queue",
-    "ready", "remind", "say", "sendback", "stats", "status", "task", "tasks", "unclaim", "wait", "builds", "search",
+    "ready", "remind", "say", "sendback", "stats", "status", "task", "tasks", "unclaim", "wait", "builds", "load", "search",
 ];
 
 /// Why a command from inside isn't run; None: it may be.

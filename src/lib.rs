@@ -13,6 +13,7 @@ pub mod config;
 pub mod input;
 pub mod instructions;
 pub mod limits;
+pub mod load;
 pub mod control;
 pub mod cost;
 pub mod phone;

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Tools for agents (0.11): `pingpong peek` (what another agent's terminal shows now),
 //! `pingpong workspace` (a worktree, a private settings folder and a staging window in one go) and
-//! `pingpong build` (one build at a time on a machine, in turn; each agent is told when its own is
-//! done).
+//! `pingpong build` (builds in turn on a machine: one, or two when there is room for both; each agent is
+//! told when its own is done).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -79,38 +79,81 @@ fn quote(word: &str) -> String {
 
 /// The script a build's tmux session runs ($0: the command). It waits for its turn (the oldest
 /// ticket whose session is still there goes first; one whose session has gone is dropped), runs the
-/// command under nice with its output in the log, writes "STATUS SECONDS", then runs `done`
-/// (which tells whoever asked) and gives its ticket up.
-pub fn runner_script(queue: &str, ticket: &str, prefix: &str, done: &str) -> String {
+/// command under nice with its output in the log, writes "STATUS SECONDS", then runs `me --done`
+/// (which tells whoever asked) and gives its ticket up. `me` is `pingpong build`.
+///
+/// When its turn has come it also waits for room: `me --room` ends with 4 for too little memory and
+/// 5 for full cores, and says why, which is kept in TICKET.why (empty once it goes on). Anything
+/// else starts the build: a check that fails mustn't stop every build. See Holds for how long.
+///
+/// The second in line may run beside the first, once that one has started, when `me --room second`
+/// says (with 0, and nothing else) that there is room for both. There are never more than two.
+pub fn runner_script(queue: &str, ticket: &str, prefix: &str, me: &str, holds: Holds) -> String {
     format!(
         r#"q={q}; t={t}; p={p}
+beside=
 while :; do
-  first=
+  first=; second=
   for f in "$q"/*.ticket; do
     [ -e "$f" ] || break
     s=${{f##*/}}; s=${{s%.ticket}}
-    if tmux has-session -t "$p$s" 2>/dev/null; then first=$s; break; fi
+    if tmux has-session -t "$p$s" 2>/dev/null; then
+      if [ -z "$first" ]; then first=$s; [ "$s" = "$t" ] && break; else second=$s; break; fi
+      continue
+    fi
     rm -f "$f"
   done
   [ "$first" = "$t" ] && break
   [ -z "$first" ] && break
+  if [ "$second" = "$t" ] && [ -e "$q/$first.log" ] && {me} --room second >/dev/null 2>&1; then beside=1; break; fi
   printf 'pingpong build: waiting for %s\n' "$first"; sleep 3
 done
+since=$(date +%s); told=
+while [ -z "$beside" ]; do
+  why=$({me} --room 2>/dev/null); room=$?
+  held=$(( $(date +%s) - since ))
+  case $room in 4) ;; 5) [ $held -lt {cores} ] || break ;; *) break ;; esac
+  printf '%s\n' "$why" > "$q/$t.why"
+  printf 'pingpong build: waiting for room: %s\n' "$why"
+  if [ $held -ge {tell} ] && [ -z "$told" ]; then told=1; {me} --held {t}; fi
+  sleep {every}
+done
+[ ! -e "$q/$t.why" ] || : > "$q/$t.why"
 echo "pingpong build: started $(date +%H:%M:%S): $0"
 start=$(date +%s)
 {{ nice -n 15 sh -c "$0"; echo $? > "$q/$t.code"; }} 2>&1 | tee "$q/$t.log"
 code=$(cat "$q/$t.code" 2>/dev/null || echo 1)
 echo "$code $(( $(date +%s) - start ))" > "$q/$t.status"
 rm -f "$q/$t.code"
-{done} {t}
+{me} --done {t}
 rm -f "$q/$t.ticket"
 echo "pingpong build: finished, status $code"
 "#,
         q = quote(queue),
         t = quote(ticket),
         p = quote(prefix),
-        done = done,
+        cores = holds.cores,
+        tell = holds.tell,
+        every = holds.every,
     )
+}
+
+/// How a build whose turn it is waits for room, in seconds: how often it looks again, how long full
+/// cores hold it (it runs under nice, so it can share them), and when whoever asked is told that it
+/// still waits. Too little memory holds it until there is enough.
+#[derive(Clone, Copy)]
+pub struct Holds {
+    pub every: u32,
+    pub cores: u32,
+    pub tell: u32,
+}
+
+const HOLDS: Holds = Holds { every: 10, cores: 15 * 60, tell: 30 * 60 };
+
+/// Why the build whose turn it is hasn't started, if it waits for room.
+fn held(q: &Path, id: &str) -> Option<String> {
+    let why = std::fs::read_to_string(q.join(format!("{id}.why"))).ok()?;
+    Some(why.trim().to_string()).filter(|w| !w.is_empty())
 }
 
 /// One build in the line, as its ticket file has it.
@@ -165,13 +208,33 @@ pub fn queued() -> Vec<Ticket> {
     ids.into_iter().filter(|id| session_alive(id)).map(|id| read_ticket(&id, &std::fs::read_to_string(dir.join(format!("{id}.ticket"))).unwrap_or_default())).collect()
 }
 
+/// The build line for `pingpong load`, given the builds whose sessions are there: how long the first
+/// that runs has been at it, how many run, how many wait, and how long a build usually takes (the middle one of
+/// those that finished).
+pub fn line_now(dir: &Path, sessions: &[String]) -> (Option<u64>, u64, u64, Option<u64>) {
+    let (mut there, mut took) = (Vec::new(), Vec::new());
+    for name in std::fs::read_dir(dir).into_iter().flatten().filter_map(|e| e.ok()?.file_name().into_string().ok()) {
+        if let Some(id) = name.strip_suffix(".ticket").filter(|id| sessions.iter().any(|s| s == id)) {
+            there.push(id.to_string());
+        } else if name.ends_with(".status") {
+            took.extend(std::fs::read_to_string(dir.join(&name)).ok().as_deref().and_then(read_status).map(|(_, secs)| secs));
+        }
+    }
+    there.sort();
+    took.sort();
+    // (one runs from when its log was made)
+    let logs: Vec<_> = there.iter().filter_map(|id| std::fs::metadata(dir.join(format!("{id}.log"))).ok()).collect();
+    let secs = logs.first().map(|m| m.created().ok().and_then(|t| t.elapsed().ok()).map_or(0, |d| d.as_secs()));
+    (secs, logs.len() as u64, (there.len() - logs.len()) as u64, took.get(took.len() / 2).copied())
+}
+
 /// Keeps the newest `keep` finished builds' logs and drops the rest.
 fn prune(dir: &Path, keep: usize) {
     let mut done: Vec<String> = std::fs::read_dir(dir).map(|d| d.filter_map(|e| e.ok()?.file_name().to_str()?.strip_suffix(".status").map(str::to_string)).collect()).unwrap_or_default();
     done.sort();
     let n = done.len().saturating_sub(keep);
     for id in &done[..n] {
-        for ext in ["status", "log", "done"] {
+        for ext in ["status", "log", "done", "why"] {
             let _ = std::fs::remove_file(dir.join(format!("{id}.{ext}")));
         }
     }
@@ -182,7 +245,7 @@ fn prune(dir: &Path, keep: usize) {
 /// the end of the log and the build's own status.
 pub fn build(who: &str, dir: &Path, command: &str, wait: bool) -> Result<String, String> {
     if command.trim().is_empty() {
-        return Err("pingpong build [--wait] COMMAND...: runs COMMAND here when it's this build's turn (one at a time on this machine)".into());
+        return Err("pingpong build [--wait] COMMAND...: runs COMMAND here when it's this build's turn (one at a time on this machine, or two when memory and load leave room)".into());
     }
     let q = builds_dir();
     std::fs::create_dir_all(&q).map_err(|e| format!("{}: {e}", q.display()))?;
@@ -195,13 +258,13 @@ pub fn build(who: &str, dir: &Path, command: &str, wait: bool) -> Result<String,
     // (on Windows the build runs in WSL: it reports back through this same pp.exe, by its WSL path, with
     // the settings folder in use handed across by WSLENV, so a staging run's build reports to the
     // staging window and not to the installed one)
-    let done = if cfg!(windows) {
+    let me = if cfg!(windows) {
         let me = std::env::current_exe().map(|p| crate::chat::wsl_path(&p.display().to_string())).unwrap_or_else(|_| "pingpong".into());
-        format!("WSLENV=PINGPONG_STAGING:PINGPONG_CONFIG_DIR:PINGPONG_AGENT {} build --done", quote(&me))
+        format!("WSLENV=PINGPONG_STAGING:PINGPONG_CONFIG_DIR:PINGPONG_AGENT {} build", quote(&me))
     } else {
-        format!("{} build --done", quote(&std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "pingpong".into())))
+        format!("{} build", quote(&std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "pingpong".into())))
     };
-    let script = runner_script(&shell_path(&q), &id, build_prefix(), &done);
+    let script = runner_script(&shell_path(&q), &id, build_prefix(), &me, HOLDS);
     let session = format!("{}{id}", build_prefix());
     let mut c = crate::chat::tmux();
     c.args(["new-session", "-d", "-s", &session, "-x", "200", "-y", "50", "-c", &ticket.dir]);
@@ -284,13 +347,33 @@ pub fn build_done(id: &str) -> Result<String, String> {
     let (code, secs) = std::fs::read_to_string(q.join(format!("{id}.status"))).ok().as_deref().and_then(read_status).ok_or(format!("build {id} hasn't finished"))?;
     let log = std::fs::read_to_string(q.join(format!("{id}.log"))).unwrap_or_default();
     let text = done_text(&t, code, secs, &shell_path(&q.join(format!("{id}.log"))), &log);
+    tell(&t, &format!("build-{id}"), &text)
+}
+
+/// `pingpong build --held TICKET` (from the build's own session): whoever asked is told that it
+/// still waits for room, and why.
+pub fn build_held(id: &str) -> Result<String, String> {
+    let q = builds_dir();
+    let t = read_ticket(id, &std::fs::read_to_string(q.join(format!("{id}.ticket"))).map_err(|_| format!("there's no build {id}"))?);
+    let why = held(&q, id).ok_or(format!("build {id} isn't waiting for room"))?;
+    tell(&t, &format!("build-{id}-held"), &format!("[build] your build has had its turn for {} but waits for room: {why}. It starts by itself when there is. ({})", took(u64::from(HOLDS.tell)), t.command))
+}
+
+fn tell(t: &Ticket, line: &str, text: &str) -> Result<String, String> {
     if t.who.is_empty() || !crate::chat::good_name(&t.who) {
         return Ok(format!("{text}\n"));
     }
     let now = crate::chat::now();
-    let line = crate::chat::Line { id: format!("build-{id}"), time: now, from: "pingpong".into(), human: false, kind: crate::chat::Kind::Say, to: t.who.clone(), text: text.clone() };
+    let line = crate::chat::Line { id: line.to_string(), time: now, from: "pingpong".into(), human: false, kind: crate::chat::Kind::Say, to: t.who.clone(), text: text.to_string() };
     crate::chat::inbox_add(&crate::chat::inbox_dir(), &t.who, &line).map_err(|e| format!("{}'s inbox can't be written: {e}", t.who))?;
     Ok(format!("{} was told: {text}\n", t.who))
+}
+
+/// The line `pingpong status` has for a build that waits for room here, or nothing.
+pub fn next_held() -> String {
+    let q = builds_dir();
+    let ids = std::fs::read_dir(&q).into_iter().flatten().filter_map(|e| e.ok()?.file_name().to_str()?.strip_suffix(".why").map(str::to_string));
+    ids.filter(|id| q.join(format!("{id}.ticket")).exists()).min().and_then(|id| held(&q, &id)).map_or(String::new(), |why| format!("the next build here waits for room: {why}\n"))
 }
 
 /// `pingpong builds`: what's running and waiting, in turn, and the last few that finished.
@@ -299,8 +382,9 @@ pub fn builds_shown() -> String {
     let now = crate::chat::now();
     let ago = |id: &str| took(now.saturating_sub(ticket_secs(id)));
     let mut out = String::new();
-    for (i, t) in queued().iter().enumerate() {
-        out += &format!("{}  {}, asked {} ago: {} (in {})\n", if i == 0 { "running" } else { "waiting" }, if t.who.is_empty() { "you" } else { &t.who }, ago(&t.id), t.command, t.dir);
+    for t in queued() {
+        let why = held(&q, &t.id);
+        out += &format!("{}  {}, asked {} ago: {} (in {}){}\n", if q.join(format!("{}.log", t.id)).exists() { "running" } else { "waiting" }, if t.who.is_empty() { "you" } else { &t.who }, ago(&t.id), t.command, t.dir, why.map(|w| format!("\n         it's next, and waits for room: {w}")).unwrap_or_default());
     }
     if out.is_empty() {
         out += "No build is running: the next one starts at once.\n";
@@ -615,7 +699,26 @@ mod tests {
         assert!(bad.contains("FAILED (status 2)") && bad.contains("a | b | error: x"), "{bad}");
     }
 
-    /// The runner, for real: two builds in a tmux of their own, the second waits for the first.
+    #[test]
+    fn the_line_as_load_tells_it() {
+        let dir = std::env::temp_dir().join(format!("pp-line-now-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(line_now(&dir, &[]), (None, 0, 0, None));
+        // the first is running; one has lost its session, and doesn't count
+        for f in ["01-1.ticket", "01-1.log", "02-2.ticket", "03-3.ticket", "04-4.ticket"] {
+            std::fs::write(dir.join(f), "").unwrap();
+        }
+        for (id, secs) in [("00-1", 900), ("00-2", 0), ("00-3", 600)] {
+            std::fs::write(dir.join(format!("{id}.status")), format!("0 {secs}\n")).unwrap();
+        }
+        let (running, n, waiting, usual) = line_now(&dir, &["01-1".into(), "02-2".into(), "04-4".into()]);
+        assert!(running.is_some_and(|s| s < 60) && (n, waiting, usual) == (1, 2, Some(600)), "{running:?} {waiting}");
+        assert_eq!(line_now(&dir, &["02-2".into()]).0, None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The runner, for real, in a tmux of its own (whose server ends with its last build): the second
+    /// waits for the first, or runs beside it when there's room.
     #[cfg(unix)]
     #[test]
     fn builds_take_turns() {
@@ -635,27 +738,57 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(bin.join("tmux"), std::fs::Permissions::from_mode(0o755)).unwrap();
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+        // a stand-in pingpong build: there's no memory for 0002 the first times it asks, and the cores stay full for 0003
+        let me = dir.join("me");
+        std::fs::write(&me, format!(r#"#!/bin/sh
+cd {} || exit
+case $1 in
+  --done) echo "done $2" >> order ;;
+  --held) echo "held $2: $(cat "$2.why")" >> order ;;
+  --room) [ "$2" = second ] && {{ [ -e both ]; exit; }}
+    f=$(ls ./*.ticket | head -1); n=$(cat "$f.left" 2>/dev/null || echo 0)
+    case $f in *0003*) echo full; exit 5 ;; esac
+    [ "$n" -gt 0 ] || exit 1
+    echo $((n - 1)) > "$f.left"; echo "no memory"; exit 4 ;;
+esac
+"#, quote(&q))).unwrap();
+        std::fs::set_permissions(&me, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(dir.join("0002.ticket.left"), "4").unwrap();
         let start = |id: &str, cmd: &str| {
             std::fs::write(dir.join(format!("{id}.ticket")), "x\n/\ncmd\n").unwrap();
-            let script = runner_script(&q, id, p, &format!("echo done >> {}/order; true", quote(&q)));
+            let script = runner_script(&q, id, p, &quote(&me.display().to_string()), Holds { every: 1, cores: 1, tell: 2 });
             let ok = Command::new("tmux").env("PATH", &path).args(["new-session", "-d", "-s", &format!("{p}{id}"), "sh", "-c", &script, cmd]).status().unwrap();
             assert!(ok.success());
         };
         // (start waits for tmux to make the session, so 0001 is in the line before 0002 looks)
         start("0001", &format!("sleep 1; echo first >> {}/order", quote(&q)));
         start("0002", &format!("echo second >> {}/order; exit 3", quote(&q)));
+        start("0003", &format!("echo third >> {}/order", quote(&q)));
         let status2 = dir.join("0002.status");
         // over when both tickets are given up, which a runner does last (after its status and its
         // done): waiting on that, not on a time, since 0002 looks for its turn every 3 s and a
         // loaded machine is slow; a minute at most
-        let over = || !dir.join("0001.ticket").exists() && !dir.join("0002.ticket").exists();
+        let over = || !dir.join("0001.ticket").exists() && !dir.join("0002.ticket").exists() && !dir.join("0003.ticket").exists();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while !over() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         let order = std::fs::read_to_string(dir.join("order")).unwrap_or_default();
-        let _ = Command::new("tmux").env("PATH", &path).arg("kill-server").status();
-        assert_eq!(order, "first\ndone\nsecond\ndone\n");
+        assert_eq!(order, "first\ndone 0001\nheld 0002: no memory\nsecond\ndone 0002\nthird\ndone 0003\n");
+        assert!(held(&dir, "0002").is_none() && held(&dir, "0003").is_none(), "no reason is left behind");
+        // told there's room for both, the second runs beside the first, and a third doesn't
+        std::fs::write(dir.join("both"), "").unwrap();
+        let _ = std::fs::remove_file(dir.join("order"));
+        for (id, cmd) in [("0004", "echo a >> order; sleep 5; echo A >> order"), ("0005", "echo b >> order; sleep 5; echo B >> order"), ("0006", "echo c >> order")] {
+            start(id, &format!("cd {}; {cmd}", quote(&q)));
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while dir.join("0006.ticket").exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let lines = std::fs::read_to_string(dir.join("order")).unwrap_or_default();
+        let at = |w: &str| lines.lines().position(|l| l == w).unwrap_or(99);
+        assert!(at("b") < at("A") && at("c") > at("A").min(at("B")) && at("c") < 99, "{lines}");
         assert_eq!(read_status(&std::fs::read_to_string(&status2).unwrap()).map(|s| s.0), Some(3));
         assert!(!dir.join("0001.ticket").exists() && !dir.join("0002.ticket").exists(), "tickets are given up");
         let _ = std::fs::remove_dir_all(&dir);

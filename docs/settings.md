@@ -47,6 +47,7 @@ always in view.
 | **One --turns run may take ... and print** | `turn_minutes`, `turn_output_kb` | 0 (no limit), 16 KB | A run still going after this long is stopped, and the chat says so (0: no limit); what it prints past the second figure is cut, and marked. For one agent's time: `--minutes 30` |
 | **At work at once** | `working_most`, `provider_most` | 0, 0 (no limit) | How many of this machine's agents may work at the same time, and how many on one provider's models, on all machines. An order past that is queued. See [orders that wait for a slot](chat-and-agents.md#orders-that-wait-for-a-slot) |
 | **Keep free on this machine** | `headroom_mb` | 500 MB | An order to an idle agent here waits while less memory than this is free, and the chat says so. 0: never |
+| **Protect this machine** | `protect_machine`, `protect_mb` | off, 1000 MB | Builds and tests go to another machine first (`pingpong load`). They run here only when no other has room and this much memory stays free after what they need; `pingpong build` is refused below that |
 | **An agent's message is at most** | `message_kb` | 64 KB | A longer message or order from an agent is cut and ends with `[cut: N bytes]`. Yours are never cut |
 | **Let agents give each other orders in the chat** | `agent_orders` | on | Off: only you reach an agent |
 
