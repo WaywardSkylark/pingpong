@@ -1997,14 +1997,21 @@ impl Model {
         for n in notes {
             self.chat_note(&n);
         }
-        let came: Vec<chat::Line> = self.tabs.iter_mut().flat_map(|t| t.chat_in.drain(..)).collect();
-        for l in came {
-            let _ = self.chat_post(l);
+        for i in 0..self.tabs.len() {
+            let mut incoming = std::mem::take(&mut self.tabs[i].chat_in).into_iter();
+            while let Some(line) = incoming.next() {
+                if self.receive_line(&line).is_err() {
+                    // Keep the unwritten suffix and withhold the whole batch acknowledgement.
+                    self.tabs[i].chat_in = std::iter::once(line).chain(incoming).collect();
+                    break;
+                }
+            }
         }
-        // (how far the other machine's log is had: kept once its lines are in the chat, not before)
         for t in &self.tabs {
-            if let (FarLog::Known { log, got, .. }, true) = (&t.chat_far, t.chat_held.is_empty()) {
-                self.chat.took(log, 0, *got);
+            if let FarLog::Known { log, got, .. } = &t.chat_far {
+                if t.chat_held.is_empty() && t.chat_in.is_empty() {
+                    self.chat.took(log, 0, *got);
+                }
             }
         }
         while let Ok((_, busy, dialog, kinds)) = self.agents_rx.try_recv() {
@@ -2589,7 +2596,7 @@ impl Model {
                         return Err(format!("{who} has no reminder {id} to come (pingpong remind lists them)"));
                     }
                     let l = self.chat.line(&m, &who, false, chat::Kind::Got, &who, &id);
-                    self.chat.add(l);
+                    self.store_line(l)?;
                     return Ok(format!("cancelled {id}\n"));
                 }
                 let Some(span) = chat::parse_span(&words[0]) else {
@@ -2619,7 +2626,7 @@ impl Model {
                         return Err(format!("{id} is {}'s: only they, or you, can cancel it", job.from));
                     }
                     let l = self.chat.line(&m, &who, human, chat::Kind::Got, &job.agent, &id);
-                    self.chat.add(l);
+                    self.store_line(l)?;
                     return Ok(format!("cancelled {id}\n"));
                 }
                 let Some(span) = chat::parse_span(&words[0]) else {
@@ -3116,7 +3123,7 @@ impl Model {
     fn chat_note(&mut self, text: &str) {
         let m = self.machine();
         let l = self.chat.line(&m, "pingpong", false, chat::Kind::Say, "", text);
-        self.chat.add(l);
+        let _ = self.store_line(l);
     }
 
     /// Starts an agent on this computer under the next free name, with the chat open to talk to it;
@@ -3414,8 +3421,20 @@ impl Model {
         held
     }
 
+    fn store_line(&mut self, line: chat::Line) -> Result<bool, String> {
+        self.chat.try_add(line).inspect_err(|e| self.chat_error = Some(e.clone()))
+    }
+
+    // A refusal after storage is local. Only failed storage should hold up a peer.
+    fn receive_line(&mut self, line: &chat::Line) -> Result<(), String> {
+        if self.store_line(line.clone())? {
+            let _ = self.chat_act(line.clone(), Go::New);
+        }
+        Ok(())
+    }
+
     fn chat_post(&mut self, line: chat::Line) -> Result<(), String> {
-        if !self.chat.add(line.clone()) {
+        if !self.store_line(line.clone())? {
             return Ok(());
         }
         self.chat_act(line, Go::New)
@@ -3572,7 +3591,7 @@ impl Model {
         if handed_over && !targets.is_empty() {
             let m = self.machine();
             let got = self.chat.line(&m, "pingpong", false, Kind::Got, &targets.join(", "), &line.id);
-            self.chat.add(got);
+            let _ = self.store_line(got);
         }
         // an order (or an answer) goes into each agent's inbox first, so it can't be lost or typed into
         // a dialog; what's due is typed once the agent's prompt is ready (see chat::pump)
@@ -3608,7 +3627,7 @@ impl Model {
                 let m = self.machine();
                 let new = line.text.to_lowercase();
                 let l = self.chat.line(&m, &new, false, Kind::Model, &new, &model);
-                self.chat.add(l);
+                let _ = self.store_line(l);
             }
         }
         let new_name = line.text.to_lowercase();
@@ -3685,7 +3704,7 @@ impl Model {
             self.chat_note(&format!("{}'s order for {} waits: {m} has {} MB of memory free, and {keep} MB is to stay free (Settings > Chat and agents). It's handed over once there's room; an urgent one (!@{} TEXT) doesn't wait", line.from, line.to, free.unwrap_or(0), line.to));
         }
         let mark = self.chat.line(&m, "pingpong", false, chat::Kind::Got, "", &schedule::mark_text(&line.id, why));
-        self.chat.add(mark);
+        let _ = self.store_line(mark);
     }
 
     /// Hands over the orders there's a slot for now, and keeps up why the others wait.
@@ -4347,7 +4366,10 @@ impl Model {
                 return;
             }
             let m = self.machine();
-            let _ = self.chat_say(&format!("you@{m}"), true, &names[0], &chat::urgent_text(rest));
+            if let Err(e) = self.chat_say(&format!("you@{m}"), true, &names[0], &chat::urgent_text(rest)) {
+                self.chat_error = Some(e);
+                return;
+            }
             if chat::is_program(&self.chat.lines, &names[0]) {
                 self.chat_note(&format!("{} is a program, not Claude Code: there's no way in mid-run, so it gets this when it next takes input", names[0]));
             }
@@ -4365,11 +4387,15 @@ impl Model {
             Ok((kind, to, text)) => {
                 let m = self.machine();
                 let me = format!("you@{m}");
-                if matches!(kind, chat::Kind::Say | chat::Kind::Order) {
-                    let _ = self.chat_say(&me, true, &to, &text);
+                let posted = if matches!(kind, chat::Kind::Say | chat::Kind::Order) {
+                    self.chat_say(&me, true, &to, &text)
                 } else {
                     let l = self.chat.line(&m, &me, true, kind, &to, &text);
-                    let _ = self.chat_post(l);
+                    self.chat_post(l)
+                };
+                if let Err(e) = posted {
+                    self.chat_error = Some(e);
+                    return;
                 }
                 self.chat_input.clear();
                 self.chat_error = None;
@@ -6109,7 +6135,7 @@ impl Model {
                 crate::phone::record(&from, &format!("approve {id}"), &may.as_ref().map_or_else(|e| format!("refused: {e}"), |_| format!("{choice}: {why}")));
                 may?;
                 let l = self.chat.line(&m, &from, false, chat::Kind::Answer, &ask, &chat::answer_text(&id, choice));
-                self.chat.add(l);
+                self.store_line(l)?;
                 self.chat_note(&format!("the lead, {from}, answered {ask}'s step, as the rules let it: {choice}. Why: {why}"));
                 self.step_answered(&id, choice, &format!("the lead, {from},"));
                 Ok(format!("answered {id}: {choice}\n"))
@@ -6205,7 +6231,7 @@ impl Model {
                 // (the answer is the lead's line, not the person's: it closes the question, and the agent
                 // that asked has it in its inbox; what runs, runs from here, never from the line)
                 let l = self.chat.line(&m, &from, false, chat::Kind::Answer, &ask.from, &chat::answer_text(&ask.id, &choice));
-                self.chat.add(l.clone());
+                self.store_line(l.clone())?;
                 let held = self.as_held(&l);
                 let _ = chat::inbox_add(&chat::inbox_dir(), &ask.from, &held);
                 self.root_say(&ask.from, &format!("the lead, {from}, answered {}'s root command{}: {choice}. Why: {why}", ask.from, if wait == 0 { ", as the rules let it".to_string() } else { format!(" for the user (no answer from them in {} min)", wait / 60) }));
@@ -6359,7 +6385,7 @@ impl Model {
                 }
                 let here = self.machine();
                 for l in lines.lines().filter_map(chat::Line::read).filter(|l| from_elsewhere(l, &here)) {
-                    let _ = self.chat_post(l);
+                    self.receive_line(&l)?;
                 }
                 let total = self.chat.lines.len();
                 let asked = chat::Swap::find(first);
@@ -7932,7 +7958,7 @@ impl Tab {
         let due = since.is_none_or(|d| d > Duration::from_secs(2) || (from < chat.len() && d > Duration::from_millis(150)));
         // (a staging window's, or a second window's on this computer, stays its own: see chat::isolation)
         self.here = me.to_string();
-        if self.os.is_some() && due && chat::chat_isolated().is_none() && !self.waiting.values().any(|w| matches!(w, Waiting::Chat(..))) {
+        if self.chat_in.is_empty() && self.chat_held.is_empty() && self.os.is_some() && due && chat::chat_isolated().is_none() && !self.waiting.values().any(|w| matches!(w, Waiting::Chat(..))) {
             self.chat_at = Some(now);
             // (a few at a time: it all has to fit on a command line)
             let mut end = from;
@@ -9042,6 +9068,21 @@ mod tests {
         let (_tx, rx) = std::sync::mpsc::channel();
         let mut m = Model::new(&cc, rx);
         let machine = m.machine();
+        let broken = dir.join("blocked.log");
+        std::fs::create_dir(&broken).unwrap();
+        let original = std::mem::replace(&mut m.chat, chat::Chat::load(Some(broken.clone())));
+        m.chat_input = "keep this draft".into();
+        m.chat_typed();
+        assert_eq!(m.chat_input, "keep this draft");
+        assert!(m.chat_error.is_some());
+        let remote = m.chat.line("elsewhere", "you@elsewhere", true, chat::Kind::Say, "", "later");
+        assert!(m.receive_line(&remote).is_err());
+        assert!(m.chat.lines.is_empty());
+        std::fs::remove_dir(broken).unwrap();
+        m.receive_line(&remote).unwrap();
+        m.chat_typed();
+        assert!(m.chat_input.is_empty() && m.chat.lines.len() == 2);
+        m.chat = original;
         let words = vec!["apt-get".to_string(), "update".to_string()];
         let ask = m.chat.line(&machine, "echo", false, chat::Kind::Ask, chat::ROOT_TO, &chat::root_ask_text(&machine, &words));
         m.chat.add(ask.clone());

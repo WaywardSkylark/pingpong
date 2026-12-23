@@ -3548,7 +3548,7 @@ impl Chat {
             let _ = std::fs::create_dir_all(dir);
         }
         if first.is_none() && !chat.lines.is_empty() {
-            chat.append(&format!("#{}\n", chat.next));
+            let _ = chat.append(&format!("#{}\n", chat.next));
         }
         chat.kept = chat.kept.max(chat.next - 1);
         chat.next = chat.kept + 1;
@@ -3557,11 +3557,17 @@ impl Chat {
         chat
     }
 
-    fn append(&self, text: &str) {
-        let Some(p) = &self.path else { return };
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
-            let _ = f.write_all(text.as_bytes());
+    fn append(&self, text: &str) -> std::io::Result<()> {
+        let Some(p) = &self.path else { return Ok(()) };
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(p)?;
+        f.lock()?;
+        let before = f.metadata()?.len();
+        if let Err(e) = f.write_all(text.as_bytes()) {
+            // Don't leave half a line joined to the next retry.
+            let _ = f.set_len(before);
+            return Err(e);
         }
+        Ok(())
     }
 
     /// chat.seq: this log's id and highest number, then each other log's id and how far it's had.
@@ -3664,21 +3670,24 @@ impl Chat {
         Line { id: format!("{machine}-{nanos:x}-{}", self.count), time: now(), from: from.to_string(), human, kind, to: to.to_string(), text: text.to_string() }.redacted()
     }
 
-    /// Takes a message in, without the secrets in it. False: it was here already.
+    /// True only for a newly stored line.
     pub fn add(&mut self, line: Line) -> bool {
-        let seq = self.next;
-        if !self.take(line) {
-            return false;
+        self.try_add(line).unwrap_or(false)
+    }
+
+    pub fn try_add(&mut self, line: Line) -> Result<bool, String> {
+        if self.seen.contains(&line.id) {
+            return Ok(false);
         }
+        let seq = self.next;
         if seq > self.kept {
             self.kept = seq + 255;
             self.save_seq();
         }
-        let line = &self.lines[self.lines.len() - 1];
         // (a clip or a link too: it's whole only for as long as the window is open)
         let kept = Line { text: crate::redact::redact(&line.text), ..line.clone() }.write();
-        self.append(&format!("#{seq}\n{kept}\n"));
-        true
+        self.append(&format!("#{seq}\n{kept}\n")).map_err(|e| format!("Could not save the chat: {e}"))?;
+        Ok(self.take(line))
     }
 
     /// The board as it stands: its newest version, with who wrote it.
@@ -7757,6 +7766,22 @@ mod tests {
         let d = std::env::temp_dir().join(format!("pingpong-test-{tag}-{}-{}", std::process::id(), now()));
         let _ = std::fs::remove_dir_all(&d);
         d
+    }
+
+    #[test]
+    fn audit_failed_append_can_be_retried() {
+        let dir = temp_dir("append-error");
+        let path = dir.join("chat.log");
+        let mut chat = Chat::load(Some(path.clone()));
+        std::fs::create_dir(&path).unwrap();
+        let line = chat.line("desk", "you@desk", true, Kind::Say, "", "keep this");
+        assert!(!chat.add(line.clone()));
+        assert!(chat.lines.is_empty());
+        std::fs::remove_dir(&path).unwrap();
+        assert!(chat.add(line.clone()));
+        assert!(!chat.add(line));
+        assert_eq!(Chat::load(Some(path)).lines.len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
