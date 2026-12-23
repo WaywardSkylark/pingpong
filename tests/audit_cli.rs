@@ -141,3 +141,13 @@ fn record_records_dash_when_the_window_does_not_answer_in_time() {
     assert_eq!(fields[3], "-", "the audit must not fall back to chat.log: {log}");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn load_is_known_with_an_agents_name_before_it() {
+    let dir = temp_dir();
+    for args in [&["load", "--for", "lunch"][..], &["--from", "wren", "load", "--for", "lunch"]] {
+        let (ok, _, err) = run(&dir, args, None);
+        assert!(!ok && err.contains("pingpong load [--for build|tests|light]"), "{args:?}: {err}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

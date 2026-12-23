@@ -643,10 +643,12 @@ pub fn client(args: &[String]) -> i32 {
     }
     // (its exit status is the advice)
     // (`second`: beside the build that runs)
-    let beside = args.iter().map(String::as_str).eq(["build", "--room", "second"]);
-    let room = beside || args.iter().map(String::as_str).eq(["build", "--room"]);
-    if room || args.first().is_some_and(|a| a == "load") {
-        return match if room { machines().map(|m| crate::load::room(&m, beside)) } else { load(&args[1..]) } {
+    // (an agent's command has its name before it)
+    let words = if args.first().is_some_and(|a| a == "--from") { args.get(2..).unwrap_or_default() } else { args };
+    let beside = words.iter().map(String::as_str).eq(["build", "--room", "second"]);
+    let room = beside || words.iter().map(String::as_str).eq(["build", "--room"]);
+    if room || words.first().is_some_and(|a| a == "load") {
+        return match if room { machines().map(|m| crate::load::room(&m, beside)) } else { load(&words[1..]) } {
             Ok((text, status)) => {
                 print!("{text}");
                 status

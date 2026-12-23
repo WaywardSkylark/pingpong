@@ -358,6 +358,7 @@ out=$(pp build --wait 'echo smoke-broke; exit 3' 2>&1)
 echo "$out" | grep -q "failed, status 3" && ok "build --wait: a failure and its status" || bad "build --wait failure: $out"
 PINGPONG_AGENT=echo pp build 'echo smoke-for-echo' >/dev/null
 until_ok 30 grep -q "your build is done" "$T/echo.typed" && ok "build: the agent that asked is told when it's done" || bad "build: echo wasn't told its build was done"
+pp --from echo load --for light | grep -qE "^(here|wait)" && ok "load: with an agent's name before it" || bad "load --for light"
 pp builds | grep -q "finished" && ok "builds: the last ones" || bad "builds doesn't list finished builds"
 if [ -n "$WIN" ]; then echo "  skip  workspace (on Windows its worktree would go into WSL's real home)"; else
 R=$T/repo; mkdir -p "$R" && git -C "$R" init -q -b main && git -C "$R" -c user.name=s -c user.email=s@s commit -q --allow-empty -m one
