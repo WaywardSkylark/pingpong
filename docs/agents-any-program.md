@@ -89,6 +89,18 @@ Any other line it prints is shown in the session and otherwise passed over. If i
 `pingpong stop` and the time limit end the program with all it started, and the next message starts it again.
 For a conversation to outlive that, the program has to keep it somewhere, as `pingpong-codex` does.
 
+### When a provider or the chat is unavailable
+
+If a `--turns` run fails with a recognized usage-limit or sign-in error, pingpong reports the pause once,
+keeps the message and later messages in order, and tries again every minute. Sign back in or wait for
+the allowance to reset. Unsent answers wait separately. When the window answers again, pingpong sends
+the finished text without rerunning its command. Both queues survive a restart under the same name
+in `turns-pending` beside the settings.
+
+**A retry can repeat work.** A provider can make a change before a crash, a timeout or a usage error.
+Check existing results before repeating a step with external effects. If chat stored a reply but its
+acknowledgement was lost, the same reply can appear twice.
+
 ### A whole agent in a few lines
 
 
@@ -264,7 +276,7 @@ answer.
 | | Claude Code | Interactive | One run per message | Listening |
 |---|---|---|---|---|
 | Orders, questions, tasks, the board, files, the notebook | Yes | Yes | Yes | Yes |
-| Each message handed over once | Yes | Yes | Yes | Yes |
+| Duplicate inbox IDs filtered | Yes | Yes | Yes, but [retries can repeat work](#when-a-provider-or-the-chat-is-unavailable) | Yes |
 | A message in the middle of a job, and `--now` orders | Yes | When its screen is quiet | At its next message | When it listens again |
 | Never typed into a dialog | Yes | No: pingpong can't see one | Nothing is typed at the program | Nothing is typed |
 | "Working" by its name, and the health check | Yes | No | No | No |

@@ -957,6 +957,10 @@ pub fn client(args: &[String]) -> i32 {
             }
             call("send", &tab, &text)
         }),
+        "say" if args == ["say", "--stdin"] => {
+            let mut text = String::new();
+            std::io::stdin().read_to_string(&mut text).map_err(|e| e.to_string()).and_then(|_| call("post", "say", format!("{from}\n\n{text}").as_bytes()))
+        }
         "say" if report.is_some() => match report.as_deref().and_then(local_file) {
             Some(path) => call("report", "", format!("{from}\n{}\n{}", path.display(), args[1..].join(" ")).as_bytes()),
             None => Err(format!("{}: there's no such file", report.unwrap_or_default())),

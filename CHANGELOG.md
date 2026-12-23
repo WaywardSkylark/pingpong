@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Chat keeps unsaved drafts and retries failed sync batches. Inbox readers claim messages under lock
+  and preserve unreadable queues. Turn-based agents keep undelivered replies and retry messages after
+  usage-limit or sign-in failures.
+
 - `pingpong load`: how loaded each machine is, and whether to work here, on another machine, or wait.
   A machine can be protected in Settings: heavy work goes elsewhere first. `pingpong build` also waits
   for memory and free cores, and says why; a second build runs beside the first when there is room for both.

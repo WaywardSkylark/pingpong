@@ -3548,7 +3548,7 @@ impl Chat {
             let _ = std::fs::create_dir_all(dir);
         }
         if first.is_none() && !chat.lines.is_empty() {
-            chat.append(&format!("#{}\n", chat.next));
+            let _ = chat.append(&format!("#{}\n", chat.next));
         }
         chat.kept = chat.kept.max(chat.next - 1);
         chat.next = chat.kept + 1;
@@ -3557,11 +3557,17 @@ impl Chat {
         chat
     }
 
-    fn append(&self, text: &str) {
-        let Some(p) = &self.path else { return };
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
-            let _ = f.write_all(text.as_bytes());
+    fn append(&self, text: &str) -> std::io::Result<()> {
+        let Some(p) = &self.path else { return Ok(()) };
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(p)?;
+        f.lock()?;
+        let before = f.metadata()?.len();
+        if let Err(e) = f.write_all(text.as_bytes()) {
+            // Don't leave half a line joined to the next retry.
+            let _ = f.set_len(before);
+            return Err(e);
         }
+        Ok(())
     }
 
     /// chat.seq: this log's id and highest number, then each other log's id and how far it's had.
@@ -3664,21 +3670,24 @@ impl Chat {
         Line { id: format!("{machine}-{nanos:x}-{}", self.count), time: now(), from: from.to_string(), human, kind, to: to.to_string(), text: text.to_string() }.redacted()
     }
 
-    /// Takes a message in, without the secrets in it. False: it was here already.
+    /// True only for a newly stored line.
     pub fn add(&mut self, line: Line) -> bool {
-        let seq = self.next;
-        if !self.take(line) {
-            return false;
+        self.try_add(line).unwrap_or(false)
+    }
+
+    pub fn try_add(&mut self, line: Line) -> Result<bool, String> {
+        if self.seen.contains(&line.id) {
+            return Ok(false);
         }
+        let seq = self.next;
         if seq > self.kept {
             self.kept = seq + 255;
             self.save_seq();
         }
-        let line = &self.lines[self.lines.len() - 1];
         // (a clip or a link too: it's whole only for as long as the window is open)
         let kept = Line { text: crate::redact::redact(&line.text), ..line.clone() }.write();
-        self.append(&format!("#{seq}\n{kept}\n"));
-        true
+        self.append(&format!("#{seq}\n{kept}\n")).map_err(|e| format!("Could not save the chat: {e}"))?;
+        Ok(self.take(line))
     }
 
     /// The board as it stands: its newest version, with who wrote it.
@@ -4362,8 +4371,10 @@ fn inbox_file(dir: &std::path::Path, name: &str) -> PathBuf {
 static INBOX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// That lock, and one between programs: `pingpong build` writes to an inbox from a process of its own.
-fn hold_inbox(dir: &std::path::Path) -> (Option<std::sync::MutexGuard<'static, ()>>, Option<std::fs::File>) {
-    (INBOX.lock().ok(), hold(&had_dir(dir)))
+fn hold_inbox(dir: &std::path::Path) -> std::io::Result<(std::sync::MutexGuard<'static, ()>, std::fs::File)> {
+    let local = INBOX.lock().unwrap_or_else(|e| e.into_inner());
+    let file = hold(&had_dir(dir)).ok_or_else(|| std::io::Error::other("could not lock the inbox"))?;
+    Ok((local, file))
 }
 
 /// Waits for, and holds, a folder's lock file (None: it can't be had, and the work goes on without).
@@ -4541,8 +4552,8 @@ pub fn done_delivered(line: &Line) -> String {
 /// Puts a message in the agent's inbox (in `dir`), after what's there: once. One it was handed
 /// before (replayed by another machine, or after a restart) isn't put there again.
 pub fn inbox_add(dir: &std::path::Path, name: &str, line: &Line) -> std::io::Result<()> {
-    let _held = hold_inbox(dir);
-    if inbox_had(dir, name, &line.id) || inbox_unread(dir, name).iter().any(|l| l.id == line.id) {
+    let _held = hold_inbox(dir)?;
+    if inbox_had(dir, name, &line.id) || read_inbox(dir, name)?.iter().any(|l| l.id == line.id) {
         return Ok(());
     }
     std::fs::create_dir_all(dir)?;
@@ -4555,7 +4566,34 @@ pub fn inbox_add(dir: &std::path::Path, name: &str, line: &Line) -> std::io::Res
 
 /// The messages waiting in the agent's inbox, oldest first.
 pub fn inbox_unread(dir: &std::path::Path, name: &str) -> Vec<Line> {
-    std::fs::read_to_string(inbox_file(dir, name)).unwrap_or_default().lines().filter_map(Line::read).collect()
+    let Ok(_held) = hold_inbox(dir) else { return Vec::new() };
+    read_inbox(dir, name).unwrap_or_default()
+}
+
+// Caller holds the inbox lock. Keep unknown kinds and partial writes byte for
+// byte before replacing the queue. A failed backup leaves the original intact.
+fn read_inbox(dir: &std::path::Path, name: &str) -> std::io::Result<Vec<Line>> {
+    let bytes = match std::fs::read(inbox_file(dir, name)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        other => other?,
+    };
+    let mut lines = Vec::new();
+    let mut bad = Vec::new();
+    for row in bytes.split_inclusive(|b| *b == b'\n') {
+        match std::str::from_utf8(row).ok().and_then(|s| Line::read(s.trim_end_matches(['\r', '\n']))) {
+            Some(line) => lines.push(line),
+            None => bad.extend_from_slice(row),
+        }
+    }
+    if !bad.is_empty() {
+        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(format!(".{name}.unreadable")))?;
+        file.write_all(&bad)?;
+        if !bad.ends_with(b"\n") { file.write_all(b"\n")?; }
+        file.sync_all()?;
+        std::fs::write(dir.join(format!(".{name}.recovered")), [])?;
+        inbox_write(dir, name, &lines)?;
+    }
+    Ok(lines)
 }
 
 fn inbox_write(dir: &std::path::Path, name: &str, lines: &[Line]) -> std::io::Result<()> {
@@ -4574,8 +4612,8 @@ fn inbox_write(dir: &std::path::Path, name: &str, lines: &[Line]) -> std::io::Re
 
 /// Empties the agent's inbox and returns what was in it: they're read now.
 pub fn inbox_take(dir: &std::path::Path, name: &str) -> std::io::Result<Vec<Line>> {
-    let _held = hold_inbox(dir);
-    let lines = inbox_unread(dir, name);
+    let _held = hold_inbox(dir)?;
+    let lines = read_inbox(dir, name)?;
     inbox_write(dir, name, &[])?;
     if let Ok(mut n) = NUDGED.lock() {
         n.get_or_insert_with(Default::default).remove(name);
@@ -4600,8 +4638,8 @@ pub fn held_kind(lines: &[Line], line: &Line) -> Kind {
 
 /// Takes out of the agent's inbox what should reach it mid-job, leaving the rest for when it's idle.
 pub fn inbox_take_step(dir: &std::path::Path, name: &str) -> std::io::Result<Vec<Line>> {
-    let _held = hold_inbox(dir);
-    let (later, now): (Vec<Line>, Vec<Line>) = inbox_unread(dir, name).into_iter().partition(waits_for_idle);
+    let _held = hold_inbox(dir)?;
+    let (later, now): (Vec<Line>, Vec<Line>) = read_inbox(dir, name)?.into_iter().partition(waits_for_idle);
     if !now.is_empty() {
         inbox_write(dir, name, &later)?;
     }
@@ -4903,26 +4941,29 @@ pub enum Pumped {
 static PUMPING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Takes one message out of the agent's inbox (by its id), before it's typed.
-pub(crate) fn inbox_take_one(dir: &std::path::Path, name: &str, id: &str) -> std::io::Result<()> {
-    let _held = hold_inbox(dir);
-    let rest: Vec<Line> = inbox_unread(dir, name).into_iter().filter(|l| l.id != id).collect();
-    inbox_write(dir, name, &rest)
+pub(crate) fn inbox_take_one(dir: &std::path::Path, name: &str, id: &str) -> std::io::Result<Line> {
+    let _held = hold_inbox(dir)?;
+    let mut lines = read_inbox(dir, name)?;
+    let i = lines.iter().position(|l| l.id == id).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "message already taken"))?;
+    let line = lines.remove(i);
+    inbox_write(dir, name, &lines)?;
+    Ok(line)
 }
 
 /// Takes the waiting messages whose id starts so out of the agent's inbox.
 pub(crate) fn inbox_drop(dir: &std::path::Path, name: &str, id: &str) -> std::io::Result<()> {
-    let _held = hold_inbox(dir);
-    let all = inbox_unread(dir, name);
+    let _held = hold_inbox(dir)?;
+    let all = read_inbox(dir, name)?;
     let rest: Vec<Line> = all.iter().filter(|l| !l.id.starts_with(id)).cloned().collect();
     if rest.len() == all.len() { Ok(()) } else { inbox_write(dir, name, &rest) }
 }
 
 /// Puts a message back at the front of the agent's inbox (typing it didn't work).
-pub(crate) fn inbox_put_back(dir: &std::path::Path, name: &str, line: &Line) {
-    let _held = hold_inbox(dir);
+pub(crate) fn inbox_put_back(dir: &std::path::Path, name: &str, line: &Line) -> std::io::Result<()> {
+    let _held = hold_inbox(dir)?;
     let mut all = vec![line.clone()];
-    all.extend(inbox_unread(dir, name).into_iter().filter(|l| l.id != line.id));
-    let _ = inbox_write(dir, name, &all);
+    all.extend(read_inbox(dir, name)?.into_iter().filter(|l| l.id != line.id));
+    inbox_write(dir, name, &all)
 }
 
 fn nudged(name: &str) -> Option<Nudge> {
@@ -4941,8 +4982,9 @@ pub(crate) fn set_nudged(name: &str, nudge: Option<Nudge>) {
 pub fn pump(dir: &std::path::Path, name: &str) -> Pumped {
     let _one = PUMPING.lock();
     let unread = {
-        let _held = hold_inbox(dir);
-        inbox_unread(dir, name)
+        let Ok(_held) = hold_inbox(dir) else { return Pumped::Waiting };
+        let Ok(lines) = read_inbox(dir, name) else { return Pumped::Waiting };
+        lines
     };
     if unread.is_empty() {
         set_nudged(name, None);
@@ -4956,11 +4998,13 @@ pub(crate) fn deliver_at_prompt(dir: &std::path::Path, name: &str, unread: &[Lin
     // an urgent order goes in at once, while the agent works too (Claude Code reads it at its next
     // step); never over a dialog or a question, where it waits like the rest
     if let Some(u) = unread.iter().find(|l| is_urgent(l)) {
-        if pane_styled(name).is_ok_and(|s| prompt_open(&strip_codes(&s), true)) && inbox_take_one(dir, name, &u.id).is_ok() {
+        if pane_styled(name).is_ok_and(|s| prompt_open(&strip_codes(&s), true)) {
+            let Ok(claimed) = inbox_take_one(dir, name, &u.id) else { return Pumped::Waiting };
+            let u = &claimed;
             if deliver_checked(name, &as_typed(u).replace(['\r', '\n'], " ")).is_ok() {
                 return Pumped::Typed;
             }
-            inbox_put_back(dir, name, u);
+            if let Err(e) = inbox_put_back(dir, name, u) { eprintln!("could not restore {name}’s message: {e}"); }
             return Pumped::Waiting;
         }
     }
@@ -4990,13 +5034,12 @@ pub(crate) fn deliver_at_prompt(dir: &std::path::Path, name: &str, unread: &[Lin
     }
     let one = &unread[0];
     if unread.len() == 1 && before == 0 && as_typed(one).chars().count() <= TYPED_IN_FULL {
-        if inbox_take_one(dir, name, &one.id).is_err() {
-            return Pumped::Waiting;
-        }
+        let Ok(claimed) = inbox_take_one(dir, name, &one.id) else { return Pumped::Waiting };
+        let one = &claimed;
         if deliver_checked(name, &as_typed(one)).is_ok() {
             return Pumped::Typed;
         }
-        inbox_put_back(dir, name, one);
+        if let Err(e) = inbox_put_back(dir, name, one) { eprintln!("could not restore {name}’s message: {e}"); }
         return Pumped::Waiting;
     }
     // (recorded before typing, for the same reason as above)
@@ -7760,6 +7803,58 @@ mod tests {
     }
 
     #[test]
+    fn audit_failed_append_can_be_retried() {
+        let dir = temp_dir("append-error");
+        let path = dir.join("chat.log");
+        let mut chat = Chat::load(Some(path.clone()));
+        std::fs::create_dir(&path).unwrap();
+        let line = chat.line("desk", "you@desk", true, Kind::Say, "", "keep this");
+        assert!(!chat.add(line.clone()));
+        assert!(chat.lines.is_empty());
+        std::fs::remove_dir(&path).unwrap();
+        assert!(chat.add(line.clone()));
+        assert!(!chat.add(line));
+        assert_eq!(Chat::load(Some(path)).lines.len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn audit_unreadable_inbox_is_preserved() {
+        let dir = temp_dir("bad-inbox");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = inbox_file(&dir, "kite");
+        let mut chat = Chat::load(None);
+        let a = chat.line("desk", "you@desk", true, Kind::Order, "kite", "go");
+        let b = chat.line("desk", "you@desk", true, Kind::Order, "kite", "again");
+        let aside = dir.join(".kite.unreadable");
+        std::fs::write(&aside, b"previous\n").unwrap();
+        inbox_add(&dir, "kite", &a).unwrap();
+        let mut bytes = std::fs::read(&file).unwrap();
+        bytes.extend_from_slice(b"bad row\n");
+        bytes.extend_from_slice(pack(&[b.clone()]).as_bytes());
+        std::fs::write(&file, bytes).unwrap();
+        assert_eq!(inbox_take(&dir, "kite").unwrap(), vec![a,b]);
+        assert_eq!(std::fs::read(&aside).unwrap(), b"previous\nbad row\n");
+        std::fs::remove_file(&aside).unwrap();
+        std::fs::create_dir(&aside).unwrap();
+        std::fs::write(&file, [0xff]).unwrap();
+        assert!(inbox_take_step(&dir, "kite").is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), [0xff]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn audit_stale_snapshot_cannot_claim_again() {
+        let dir = temp_dir("inbox-claim");
+        let line = Chat::load(None).line("desk", "you@desk", true, Kind::Order, "kite", "go");
+        inbox_add(&dir, "kite", &line).unwrap();
+        let snapshot = inbox_unread(&dir, "kite");
+        inbox_take(&dir, "kite").unwrap();
+        assert!(inbox_take_one(&dir, "kite", &snapshot[0].id).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn an_inbox_keeps_whole_messages_in_order() {
         let dir = temp_dir("inbox");
         let mut chat = Chat::load(None);
@@ -7812,7 +7907,7 @@ mod tests {
         let again = chat.line("desk", "claude", false, Kind::Order, "kite", "build it");
         inbox_add(&dir, "kite", &again).unwrap();
         inbox_take_one(&dir, "kite", &again.id).unwrap();
-        inbox_put_back(&dir, "kite", &again);
+        inbox_put_back(&dir, "kite", &again).unwrap();
         assert_eq!((inbox_unread(&dir, "wren").len(), inbox_take(&dir, "kite").unwrap()), (1, vec![again.clone()]));
         // an inbox from before ids were noted: what waits in it isn't added twice either
         std::fs::write(dir.join("old"), pack(std::slice::from_ref(&a))).unwrap();

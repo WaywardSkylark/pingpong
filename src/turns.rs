@@ -206,12 +206,85 @@ fn pause(stop: &AtomicBool) -> bool {
     true
 }
 
+/// Only failed runs can signal a provider outage. Never retry an answer that
+/// merely mentions billing or authentication.
+fn unavailable(ran: &std::io::Result<Ran>) -> bool {
+    let Ok(r) = ran else { return false };
+    if r.ok || r.late || r.stopped { return false; }
+    let why = format!("{} {}", r.err, r.out).to_lowercase();
+    ["usage limit", "usage_limit_reached", "insufficient_quota", "quota exceeded",
+     "exceeded your current quota", "rate limit reached", "out of credits",
+     "not logged in", "not signed in", "please log in", "please sign in",
+     "login required", "authentication required", "refresh token has expired",
+     "http 401", "http 402", "http 429"].iter().any(|part| why.contains(part))
+}
+
+/// A provider retry and a delivery retry are different. A finished answer
+/// never goes back to the provider. Only the first request lost to an outage
+/// has already passed the duplicate check, so save it without its id.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Pending {
+    messages: std::collections::VecDeque<String>,
+    answers: std::collections::VecDeque<String>,
+    down: bool,
+}
+
+impl Pending {
+    fn load(path: &std::path::Path) -> std::io::Result<Self> {
+        match std::fs::read(path) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
+        if self.messages.is_empty() && self.answers.is_empty() {
+            return match std::fs::remove_file(path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                other => other,
+            };
+        }
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        let part = path.with_extension("part");
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).truncate(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(&part)?.write_all(&serde_json::to_vec(self)?)?;
+        std::fs::rename(part, path)
+    }
+
+    fn keep(&self, path: &std::path::Path) {
+        if let Err(e) = self.save(path) {
+            eprintln!("couldn't save waiting messages: {e}");
+        }
+    }
+
+    fn flush(&mut self, path: &std::path::Path, name: &str) {
+        while let Some(text) = self.answers.front() {
+            if !say(name, text) { break; }
+            self.answers.pop_front();
+            self.keep(path);
+        }
+    }
+}
+
+pub(crate) fn pending_path(name: &str) -> std::path::PathBuf {
+    crate::config::path().with_file_name("turns-pending").join(name)
+}
+
 /// Says it as the agent: by the session's name when there is one (it follows a rename, which the
 /// name on this command's own line can't), else as `name`.
-fn say(name: &str, text: &str) {
+fn say(name: &str, text: &str) -> bool {
     let me = std::env::current_exe().unwrap_or_else(|_| "pingpong".into());
     let who = crate::chat::own_name().unwrap_or_else(|| name.to_string());
-    let _ = Command::new(me).args(["--from", &who, "say", text]).stdin(Stdio::null()).stdout(Stdio::null()).status();
+    let Ok(mut child) = Command::new(me).args(["--from", &who, "say", "--stdin"]).stdin(Stdio::piped()).stdout(Stdio::null()).spawn() else { return false };
+    let sent = child.stdin.take().is_some_and(|mut input| input.write_all(text.as_bytes()).is_ok());
+    child.wait().is_ok_and(|s| s.success()) && sent
 }
 
 /// Reads what's typed in, on a thread of its own: each line goes on, and an Esc (how `pingpong stop`
@@ -266,20 +339,53 @@ pub fn run(name: &str, command: &[String]) -> i32 {
     let stop = Arc::new(AtomicBool::new(false));
     let what = if stays { "goes to one program that stays up" } else { "is one run of" };
     println!("This is {name}. Each message addressed to @{name} {what}: {}", command[stays as usize..].join(" "));
+    if !crate::chat::good_name(name) { return 1; }
+    let input = typed_in(std::io::stdin(), stop.clone());
+    let who = || crate::chat::own_name().unwrap_or_else(|| name.to_owned());
+    let mut path = pending_path(&who());
+    let mut pending = match Pending::load(&path) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("cannot read waiting messages: {e}");
+            return 1;
+        }
+    };
+    let mut retry = Instant::now();
+    let mut resend = retry;
     println!("{READY}");
-    for line in typed_in(std::io::stdin(), stop.clone()) {
-        let (line, id) = crate::chat::split_id(&line);
+    loop {
+        if !pending.answers.is_empty() && Instant::now() >= resend {
+            pending.flush(&path, name);
+            resend = Instant::now() + Duration::from_secs(5);
+        }
+        let raw = if !pending.messages.is_empty() && (!pending.down || Instant::now() >= retry) {
+            pending.messages.pop_front().unwrap()
+        } else {
+            match input.recv_timeout(Duration::from_secs(1)) {
+                Ok(line) if pending.down => {
+                    pending.messages.push_back(line);
+                    pending.keep(&path);
+                    continue;
+                }
+                Ok(line) => line,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            }
+        };
+        let (line, id) = crate::chat::split_id(&raw);
+        path = pending_path(&who());
         match typed(line) {
             Typed::Skip(why) => {
                 if why != "empty" {
                     println!("> {line}\n[no reply: {why}]");
                 }
             }
-            Typed::Welcome => say(name, &format!("{} is here.", crate::chat::own_name().unwrap_or_else(|| name.to_string()))),
+            Typed::Welcome => pending.answers.push_back(format!("{} is here.", who())),
             Typed::Message => {
                 println!("> {line}");
                 // (noted before the run: one cut off halfway isn't started a second time)
                 if id.is_some_and(|id| !crate::chat::first_run(&crate::chat::own_name().unwrap_or_else(|| name.to_string()), id)) {
+                    pending.keep(&path);
                     println!("[no reply: it was run for this message already]");
                     continue;
                 }
@@ -296,12 +402,26 @@ pub fn run(name: &str, command: &[String]) -> i32 {
                         c.args(first).arg(line.trim());
                         crate::limits::run(c, timeout, bytes, &stop)
                     };
-                    if tries >= most || !failed(&ran) || !pause(&stop) {
+                    if unavailable(&ran) || tries >= most || !failed(&ran) || !pause(&stop) {
                         break ran;
                     }
                     tries += 1;
                     println!("[the run failed: try {tries} of {most}]");
                 };
+                if unavailable(&ran) && !stop.load(Ordering::SeqCst) {
+                    if let Some(mut up) = kept.take() { up.end(); }
+                    pending.messages.push_front(line.to_string());
+                    if !pending.down {
+                        let note = "Waiting for provider usage to reset or sign-in to be restored. Messages are saved and will be retried automatically.";
+                        println!("{note}");
+                        pending.answers.push_back(note.to_string());
+                    }
+                    pending.down = true;
+                    pending.keep(&path);
+                    retry = Instant::now() + Duration::from_secs(60);
+                    continue;
+                }
+                pending.down = false;
                 let again = if tries > 1 && failed(&ran) && !stop.load(Ordering::SeqCst) { format!(" (tried {tries} times)") } else { String::new() };
                 let stopped = failed(&ran) && stop.load(Ordering::SeqCst); // (between two tries)
                 let reply = match ran {
@@ -315,13 +435,15 @@ pub fn run(name: &str, command: &[String]) -> i32 {
                     Some(r) => {
                         let r = r + &again;
                         println!("{r}\n");
-                        say(name, &r);
+                        pending.answers.push_back(r);
                     }
                     None => println!("[nothing to say]\n"),
                 }
                 println!("{READY}");
             }
         }
+        pending.keep(&path);
+        resend = Instant::now();
     }
     0
 }
@@ -352,6 +474,13 @@ mod tests {
         assert_eq!(at_work(&going), Some(true));
         assert_eq!(at_work(&format!("{going}built\n\n{READY}\n")), Some(false));
         assert_eq!(at_work("> build it\n"), None);
+    }
+
+    #[test]
+    fn only_failed_provider_requests_signal_an_outage() {
+        let r = |ok| Ok(Ran { ok, late: false, stopped: false, out: String::new(), err: "Please sign in again".into() });
+        assert!(unavailable(&r(false)));
+        assert!(!unavailable(&r(true)));
     }
 
     #[test]

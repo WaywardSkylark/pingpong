@@ -334,6 +334,8 @@ if status_i < 200 or status_i >= 300 or (isinstance(d, dict) and d.get('error'))
     if not msg:
         body = raw.decode('utf-8', 'replace').strip()
         msg = ('HTTP %s: %s' % (status_i, body[:300])) if body else ('HTTP %s' % status_i)
+    if status_i in (401, 402, 429):
+        msg = 'HTTP %s: %s' % (status_i, msg)
     fail(msg)
 if d is None:
     fail('invalid response from provider')

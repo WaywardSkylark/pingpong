@@ -362,7 +362,7 @@ mod on_linux {
         let args = if args.first().is_some_and(|a| a == "--from") { args.get(2..).unwrap_or_default() } else { args };
         let go = || -> std::io::Result<i32> {
             let mut stdin = Vec::new();
-            if args.last().is_some_and(|a| ["-", "--record", "--check", "--ask"].contains(&a.as_str())) {
+            if args.last().is_some_and(|a| ["-", "--record", "--check", "--ask", "--stdin"].contains(&a.as_str())) {
                 std::io::stdin().read_to_end(&mut stdin)?;
             }
             let _pause = (args == ["approve", "--ask"]).then(crate::limits::approval_pause);
