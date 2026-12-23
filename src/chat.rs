@@ -3320,7 +3320,7 @@ pub fn from_view(text: &str) -> Option<String> {
 /// Rename lines: `to` the old name, the text the new one), as far back as they go.
 /// Every rename in the conversation, oldest first: (old name, new name).
 pub(crate) fn renames(lines: &[Line]) -> Vec<(u64, String, String)> {
-    lines.iter().filter(|l| l.kind == Kind::Rename && good_name(&l.text.to_lowercase())).map(|l| (l.time, l.to.to_lowercase(), l.text.to_lowercase())).collect()
+    lines.iter().filter(|l| (l.human || l.from == "pingpong") && l.kind == Kind::Rename && good_name(&l.text.to_lowercase())).map(|l| (l.time, l.to.to_lowercase(), l.text.to_lowercase())).collect()
 }
 
 /// A name as written at `since`, followed through the renames made after then ("laptop-1" ->
@@ -3346,7 +3346,7 @@ pub fn former_names(lines: &[Line], name: &str) -> Vec<String> {
     let mut k = 0;
     while k < names.len() {
         let newer = names[k].clone();
-        for l in lines.iter().filter(|l| l.kind == Kind::Rename && l.text.to_lowercase() == newer) {
+        for l in lines.iter().filter(|l| (l.human || l.from == "pingpong") && l.kind == Kind::Rename && l.text.to_lowercase() == newer) {
             let old = l.to.to_lowercase();
             if !old.is_empty() && !names.contains(&old) {
                 names.push(old);
@@ -3559,7 +3559,8 @@ impl Chat {
 
     fn append(&self, text: &str) -> std::io::Result<()> {
         let Some(p) = &self.path else { return Ok(()) };
-        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(p)?;
+        // Windows cannot lock an append-only handle.
+        let mut f = std::fs::OpenOptions::new().create(true).read(cfg!(windows)).append(true).open(p)?;
         f.lock()?;
         let before = f.metadata()?.len();
         if let Err(e) = f.write_all(text.as_bytes()) {
@@ -5065,36 +5066,99 @@ pub(crate) fn end_session(name: &str) -> Result<(), String> {
 
 /// Gives an agent a new name: its session's, which is where the name lives (the `pingpong` command
 /// run inside it signs with the session's name), and a line in its prompt so that it knows.
-pub fn rename(old: &str, new: &str) -> Result<(), String> {
-    if !good_name(new) {
-        return Err("not a name an agent can have".into());
+pub fn rename(old: &str, new: &str) -> Result<Vec<String>, String> {
+    if !good_name(old) || !good_name(new) || old == new {
+        return Err("choose a different valid agent name".into());
     }
-    let mut c = tmux();
-    c.args(["rename-session", "-t", &format!("{}{old}", prefix()), &format!("{}{new}", prefix())]);
-    run(c)?;
     let dir = inbox_dir();
-    // (what was waiting for the old name waits for the new one)
-    let _ = std::fs::rename(inbox_file(&dir, old), inbox_file(&dir, new));
-    // (what it was handed stays known: added to what an earlier agent of the new name was)
-    for d in [had_dir(&dir), ran_dir()] {
-        let _held = hold(&d);
-        if let Ok(ids) = std::fs::read_to_string(d.join(old)) {
-            if std::fs::OpenOptions::new().create(true).append(true).open(d.join(new)).and_then(|mut f| f.write_all(ids.as_bytes())).is_ok() {
-                let _ = std::fs::remove_file(d.join(old));
-            }
+    let agent = remembered().into_iter().find(|a| a.name == old);
+    let adapter = agent.as_ref().map_or_else(|| crate::adapter::of(old), |a| crate::adapter::started_by(&a.command));
+    if agent.as_ref().is_some_and(|a| a.command.contains(" ask ")) && adapter.kind() == "turns" && adapter.state(old) != crate::adapter::State::Idle {
+        return Err(format!("{old} is busy. Rename it when it finishes."));
+    }
+    let held = hold_inbox(&dir).map_err(|e| e.to_string())?;
+    let mut moves = vec![
+        (inbox_file(&dir, old), inbox_file(&dir, new)),
+        (notes_file(&notes_dir(), old), notes_file(&notes_dir(), new)),
+        (crate::turns::pending_path(old), crate::turns::pending_path(new)),
+    ];
+    // The bundled helpers keep their own state under XDG_CONFIG_HOME. Match
+    // pingpong-codex's thread_file exactly, including the physical directory.
+    if let Some(a) = &agent {
+        let root = std::env::var_os("XDG_CONFIG_HOME").filter(|p| !p.is_empty()).map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config")).join("pingpong");
+        if a.command.ends_with(&format!("pingpong-api ask {old}")) {
+            moves.push((root.join("api").join(old), root.join("api").join(new)));
+        }
+        if a.command.ends_with(&format!("pingpong-codex ask {old}")) {
+            let cwd = std::fs::canonicalize(&a.dir).map_err(|e| e.to_string())?;
+            let codex = root.join("codex");
+            let thread = |name: &str| {
+                let mut h = ring::digest::Context::new(&ring::digest::SHA256);
+                h.update(name.as_bytes());
+                h.update(&[0]);
+                h.update(cwd.as_os_str().as_encoded_bytes());
+                codex.join(h.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect::<String>())
+            };
+            moves.push((thread(old), thread(new)));
+            moves.push((codex.join(format!("{old}.model")), codex.join(format!("{new}.model"))));
         }
     }
-    // (and so does its notebook)
-    let _ = std::fs::rename(notes_file(&notes_dir(), old), notes_file(&notes_dir(), new));
+    let exists = |path: &PathBuf| match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    };
+    for (_, dst) in &moves {
+        if exists(dst)? { return Err(format!("{new} already owns {}", dst.display())); }
+    }
+    let mut moved = Vec::new();
+    let result = (|| {
+        for (src, dst) in &moves {
+            if exists(src)? {
+                std::fs::rename(src, dst).map_err(|e| format!("{}: {e}", src.display()))?;
+                moved.push((src, dst));
+            }
+        }
+        let mut c = tmux();
+        c.args(["rename-session", "-t", &format!("{}{old}", prefix()), &format!("{}{new}", prefix())]);
+        run(c).map(|_| ())
+    })();
+    if let Err(mut why) = result {
+        for (src, dst) in moved.into_iter().rev() {
+            if let Err(e) = std::fs::rename(dst, src) { why.push_str(&format!("; couldn't restore {}: {e}", src.display())); }
+        }
+        return Err(why);
+    }
+    drop(held);
+    let mut warnings = Vec::new();
+    remember_rename(old, new);
+    if agent.is_some() && !remembered().iter().any(|a| a.name == new) {
+        warnings.push(format!("Couldn't save the new name {new} for restart."));
+    }
+    // Union the delivery records with any earlier ones under this name.
+    for d in [had_dir(&dir), ran_dir()] {
+        let merge = || -> std::io::Result<()> {
+            let _held = hold(&d).ok_or_else(|| std::io::Error::other("lock unavailable"))?;
+            let ids = match std::fs::read(d.join(old)) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                other => other?,
+            };
+            std::fs::OpenOptions::new().create(true).append(true).open(d.join(new))?.write_all(&ids)?;
+            std::fs::remove_file(d.join(old))
+        };
+        if let Err(e) = merge() { warnings.push(format!("Couldn't move delivery records in {}: {e}", d.display())); }
+    }
     let text = format!("[chat: from pingpong] The user has renamed you: your name in pingpong's chat is now \"{new}\" (it was \"{old}\"). Messages for you are addressed @{new}, and the pingpong command signs what you say as {new} by itself. Nothing else has changed. Do not announce it, and never start what you say with your name: the chat already shows who is speaking. No reply is needed.");
     let l = Line { id: format!("rename-{}", now()), time: now(), from: "pingpong".into(), human: false, kind: Kind::Say, to: new.into(), text };
-    inbox_add(&dir, new, &l).map_err(|e| e.to_string())?;
+    if let Err(e) = inbox_add(&dir, new, &l) { warnings.push(format!("Could not notify {new}: {e}")); }
     // (Claude Code's own name for the session, which is what the Claude app lists, follows too:
     // without this a renamed agent keeps its first name there, and two can share one)
-    let own = Line { id: format!("rename-own-{}", now()), time: now(), from: "pingpong".into(), human: false, kind: Kind::Say, to: new.into(), text: format!("/rename {new}") };
-    inbox_add(&dir, new, &own).map_err(|e| e.to_string())?;
-    pump(&dir, new);
-    Ok(())
+    if adapter.kind() == "claude-code" {
+        let own = Line { id: format!("rename-own-{}", now()), time: now(), from: "pingpong".into(), human: false, kind: Kind::Say, to: new.into(), text: format!("/rename {new}") };
+        if let Err(e) = inbox_add(&dir, new, &own) { warnings.push(format!("Could not send /rename to {new}: {e}")); }
+    }
+    Ok(warnings)
 }
 
 /// The name of the agent this program was started by, when it runs inside an agent's tmux session
@@ -5706,7 +5770,17 @@ pub fn remember_rename(old: &str, new: &str) {
         if all.iter().any(|a| a.name == old) {
             all.retain(|a| a.name != new); // (one of that name that was ended)
         }
-        all.iter_mut().filter(|a| a.name == old).for_each(|a| a.name = new.into());
+        for a in all.iter_mut().filter(|a| a.name == old) {
+            a.name = new.into();
+            if let Some(cmd) = a.command.strip_prefix(&format!("pingpong turns {old} ")) {
+                let mut command = format!("pingpong turns {new} {cmd}");
+                if ["pingpong-api", "pingpong-codex"].iter().any(|helper| cmd.ends_with(&format!("{helper} ask {old}"))) {
+                    command.truncate(command.len() - old.len());
+                    command.push_str(new);
+                }
+                a.command = command;
+            }
+        }
     });
     let on = crate::approve::is_on(old);
     let _ = crate::approve::set(old, true).and_then(|_| crate::approve::set(new, on));

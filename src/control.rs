@@ -1454,6 +1454,7 @@ pub fn client(args: &[String]) -> i32 {
             ("model", Some(_)) if !from.is_empty() => Err("only the user can switch an agent's model (pingpong model MODEL says what you run on)".into()),
             ("model", Some(name)) if args.len() == 4 => call("post", "model", format!("\n{name}\n{}", args[3]).as_bytes()).map(|_| format!("{name}'s model is switched once it's idle: the chat says when.\n")),
             ("model", _) => Err("pingpong agent model NAME MODEL".into()),
+            ("rename", Some(old)) if args.len() == 5 && args[4] == "--here" => call("post", "rename-here", format!("{from}\n{old}\n{}", args[3]).as_bytes()),
             ("rename", Some(old)) if args.len() == 4 => call("post", "rename", format!("{from}\n{old}\n{}", args[3]).as_bytes()),
             ("start", None) => Err("pingpong agent start NAME [DIR] [--bypass | --ask] [--run \"COMMAND\"]".into()),
             ("attach", None) => Err("pingpong agent attach NAME (pingpong status lists them)".into()),

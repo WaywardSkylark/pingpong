@@ -513,11 +513,12 @@ impl Config {
     /// into something that isn't TOML) is copied aside before anything is saved over it.
     pub fn load() -> Config {
         let mut c = match std::fs::read_to_string(path()) {
-            Err(_) => Config::default(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
+            Err(e) => Config { unreadable: Some(format!("Couldn't read {} ({e}). Settings cannot be saved until the file is readable again.", path().display())), ..Default::default() },
             Ok(text) => Self::parse(&text).unwrap_or_else(|why| {
                 let aside = path().with_extension("toml.unreadable");
                 let kept = std::fs::copy(path(), &aside).is_ok();
-                Config { unreadable: Some(format!("Your saved connections ({}) couldn't be read: {why}\n\npingpong has started with none.{}", path().display(), if kept { format!(" The file was kept as {}.", aside.display()) } else { String::new() })), ..Default::default() }
+                Config { unreadable: Some(format!("Your saved connections ({}) couldn't be read: {why}\n\npingpong has started with none. Nothing will be saved until the file is repaired or removed.{}", path().display(), if kept { format!(" The file was kept as {}.", aside.display()) } else { String::new() })), ..Default::default() }
             }),
         };
         c.settings.tidy();
@@ -582,18 +583,43 @@ impl Config {
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
-        let p = path();
+        // Replace the file in its own directory, preserving a dotfiles link.
+        // A dangling link must not be mistaken for absent settings.
+        let p = match std::fs::symlink_metadata(path()) {
+            Ok(meta) if meta.is_symlink() => std::fs::canonicalize(path())?,
+            Ok(_) => path(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => path(),
+            Err(e) => return Err(e.into()),
+        };
         if let Some(dir) = p.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        std::fs::write(&p, toml::to_string_pretty(self)?)?;
-        // (it holds the phone page's secrets: for this user's eyes only)
+        // Never replace an unreadable file with the defaults shown at startup.
+        match std::fs::read_to_string(&p) {
+            Ok(text) => { Self::parse(&text).map_err(|e| anyhow::anyhow!("Repair {} first: {e}", p.display()))?; }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        let bytes = toml::to_string_pretty(self)?;
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+        let tmp = p.with_extension(format!("toml.{}.{nonce}", std::process::id()));
+        let mut options = std::fs::OpenOptions::new();
+        options.create_new(true).write(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600))?;
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
         }
-        Ok(())
+        let mut file = options.open(&tmp)?;
+        let result = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            file.write_all(bytes.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp, &p)
+        })();
+        if result.is_err() { let _ = std::fs::remove_file(tmp); }
+        Ok(result?)
     }
 }
 

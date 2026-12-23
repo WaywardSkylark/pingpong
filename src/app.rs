@@ -687,6 +687,7 @@ enum FarLog {
 
 /// What an answer from the server (`Event::Reply`) is for.
 enum Waiting {
+    Rename(String),
     Stats,
     /// The screen view: the helper was asked for a picture; then the picture is fetched.
     Shot,
@@ -1161,7 +1162,7 @@ pub struct Model {
     asks_open: bool,
     /// The board's thread open (its id), the reply being typed, and a new thread being written.
     board_open: Option<String>,
-    board_reply: String,
+    board_reply: HashMap<String, String>,
     board_new: Option<(String, String, String)>,
     board_new_category: String,
     /// A post being edited (its id, the text), a thread or category being renamed ((true: a thread,
@@ -1367,10 +1368,14 @@ struct PendingShot {
 /// `pingpong screen` (its first line: the file, as this program opens it, for -o).
 /// `pingpong notes --from NAME` as the machine NAME runs on reads it (as far_peek_command).
 fn far_notes_command(name: &str, windows: bool) -> String {
+    far_agent_command(&format!("notes --from {name}"), windows)
+}
+
+fn far_agent_command(args: &str, windows: bool) -> String {
     if windows {
-        ssh::powershell(&format!("$p = (Get-Command pp -ErrorAction SilentlyContinue).Source; if (-not $p) {{ $p = \"$env:USERPROFILE\\pingpong\\pp.exe\" }}; & $p notes --from {name}; exit $LASTEXITCODE"))
+        ssh::powershell(&format!("$p = (Get-Command pp -ErrorAction SilentlyContinue).Source; if (-not $p) {{ $p = \"$env:USERPROFILE\\pingpong\\pp.exe\" }}; & $p {args}; exit $LASTEXITCODE"))
     } else {
-        format!("PATH=\"$HOME/.local/bin:$PATH\" pingpong notes --from {name}")
+        format!("PATH=\"$HOME/.local/bin:$PATH\" pingpong {args}")
     }
 }
 
@@ -1784,7 +1789,7 @@ impl Model {
             chat_by: None,
             asks_open: false,
             board_open: None,
-            board_reply: String::new(),
+            board_reply: HashMap::new(),
             board_new: None,
             board_new_category: String::new(),
             board_edit: None,
@@ -3438,6 +3443,16 @@ impl Model {
 
     // A refusal after storage is local. Only failed storage should hold up a peer.
     fn receive_line(&mut self, line: &chat::Line) -> Result<(), String> {
+        // A 0.17 peer can still send the request as a rename line.
+        if line.kind == chat::Kind::Rename && self.agents.contains(&line.to)
+            && chat::now().saturating_sub(line.time) <= chat::FRESH_SECS
+            && !self.chat.lines.iter().any(|l| l.id == line.id) {
+            if let Err(why) = self.chat_post(line.clone()) {
+                self.chat_note(&format!("Couldn't rename {}: {why}", line.to));
+                if self.chat_error.is_some() { return Err(why); }
+            }
+            return Ok(());
+        }
         if self.store_line(line.clone())? {
             let _ = self.chat_act(line.clone(), Go::New);
         }
@@ -3445,6 +3460,25 @@ impl Model {
     }
 
     fn chat_post(&mut self, line: chat::Line) -> Result<(), String> {
+        if line.kind == chat::Kind::Rename {
+            if !line.human { return Err("only you can rename an agent".into()); }
+            let old = &line.to;
+            let new = line.text.to_lowercase();
+            if !chat::good_name(old) || !chat::good_name(&new) { return Err("invalid agent name".into()); }
+            if self.chat.lines.iter().any(|l| l.id == line.id) { return Ok(()); }
+            if !self.agents.contains(old) {
+                // The window that owns the session logs the successful rename.
+                let machine = self.far_agents().into_iter().find(|(_, a)| a == old).map(|(m, _)| m)
+                    .ok_or_else(|| format!("no agent called {old} is running"))?;
+                let t = self.tabs.iter_mut().find(|t| t.state == State::Connected && t.far.as_ref().is_some_and(|(m, _)| *m == machine))
+                    .ok_or_else(|| format!("connect a tab to {machine} to rename {old}"))?;
+                let command = far_agent_command(&format!("agent rename {old} {new} --here"), t.is_windows());
+                t.ask_server(Waiting::Rename(old.clone()), |id| Cmd::Exec { id, command });
+                return Ok(());
+            }
+            for warning in chat::rename(old, &new)? { self.chat_note(&warning); }
+            std::thread::spawn(move || chat::pump(&chat::inbox_dir(), &new));
+        }
         if !self.store_line(line.clone())? {
             return Ok(());
         }
@@ -3641,9 +3675,12 @@ impl Model {
                 let _ = self.store_line(l);
             }
         }
-        let new_name = line.text.to_lowercase();
+        if line.kind == Kind::Rename {
+            if let Some(name) = self.agents.iter_mut().find(|n| **n == line.to) { *name = line.text.to_lowercase(); }
+            return Ok(());
+        }
         for name in targets {
-            let (kind, new_name, model, switched) = (line.kind, new_name.clone(), line.text.clone(), self.model_tx.clone());
+            let (kind, model, switched) = (line.kind, line.text.clone(), self.model_tx.clone());
             // (tmux is asked on a thread of its own: the window doesn't wait for it)
             std::thread::spawn(move || {
                 let _ = match kind {
@@ -3653,8 +3690,7 @@ impl Model {
                     }
                     Kind::Stop => adapter::of(&name).stop(&name),
                     Kind::Kill => adapter::of(&name).kill(&name).map(|_| chat::forget(&name)),
-                    // (it's brought back after a restart under its new name, with the same session)
-                    Kind::Rename => chat::rename(&name, &new_name).map(|_| chat::remember_rename(&name, &new_name)),
+                    Kind::Rename => Ok(()),
                     Kind::Model => {
                         let _ = switched.send((name.clone(), adapter::of(&name).set_model(&name, &model).map_err(|why| format!("{name}'s model wasn't switched: {why}"))));
                         Ok(())
@@ -3786,7 +3822,7 @@ impl Model {
         if t.closed {
             ui.label(RichText::new("Closed: no more replies (Open lets them in again)").small().weak());
         } else {
-            { let r = ui.add(egui::TextEdit::multiline(reply).desired_width(f32::INFINITY).desired_rows(2).hint_text("A reply")); inset(ui, r) };
+            { let r = ui.add(egui::TextEdit::multiline(reply).id_salt(("reply", &t.id)).desired_width(f32::INFINITY).desired_rows(2).hint_text("A reply")); inset(ui, r) };
             *send |= btn(ui, "Reply").clicked();
         }
         ui.separator();
@@ -3925,7 +3961,7 @@ impl Model {
                     // the reply box sits under the card (with replies newest first, a new one appears
                     // right below it)
                     if i == 1 {
-                        Self::reply_box(ui, &t, &mut self.board_reply, &mut send);
+                        Self::reply_box(ui, &t, self.board_reply.entry(t.id.clone()).or_default(), &mut send);
                     }
                     // a post folds to one line (author, time, the start of its text); a click on that line
                     // opens or folds it (one being edited stays open)
@@ -3970,7 +4006,7 @@ impl Model {
                             ui.close();
                         }
                         if ui.add_enabled_ui(!t.closed, |ui| gel_button(ui, egui::Button::new("Quote in reply"), false, false)).inner.clicked() {
-                            self.board_reply.push_str(&chat::quoted(&p.from, &p.text));
+                            self.board_reply.entry(t.id.clone()).or_default().push_str(&chat::quoted(&p.from, &p.text));
                             ui.close();
                         }
                         if btn(ui, "Edit").clicked() {
@@ -3985,7 +4021,7 @@ impl Model {
                     ui.add_space(6.0);
                 }
                 if count == 1 {
-                    Self::reply_box(ui, &t, &mut self.board_reply, &mut send);
+                    Self::reply_box(ui, &t, self.board_reply.entry(t.id.clone()).or_default(), &mut send);
                 }
             });
             if let Some((id, text)) = save {
@@ -3995,11 +4031,11 @@ impl Model {
                 }
                 self.board_edit = None;
             }
-            if send && !self.board_reply.trim().is_empty() {
-                let text = std::mem::take(&mut self.board_reply);
+            if send && self.board_reply.get(&t.id).is_some_and(|draft| !draft.trim().is_empty()) {
+                let text = self.board_reply.remove(&t.id).unwrap();
                 if let Err(e) = self.board_write(&me, true, chat::Kind::Post, &t.id, "", &text) {
                     self.chat_error = Some(e);
-                    self.board_reply = text;
+                    self.board_reply.insert(t.id.clone(), text);
                 }
             }
             return;
@@ -5602,8 +5638,9 @@ impl Model {
                     "kill" => chat::Kind::Kill,
                     "model" => chat::Kind::Model,
                     "board" => chat::Kind::Board,
-                    "rename" if !chat::good_name(&text.to_lowercase()) => return Err("a name is lowercase letters, digits, - and _ (24 at most), and not \"all\"".into()),
-                    "rename" => chat::Kind::Rename,
+                    "rename-here" if !self.agents.contains(&to) => return Err(format!("no agent called {to} here")),
+                    "rename" | "rename-here" if !chat::good_name(&text.to_lowercase()) => return Err("a name is lowercase letters, digits, - and _ (24 at most), and not \"all\"".into()),
+                    "rename" | "rename-here" => chat::Kind::Rename,
                     "ask" => chat::Kind::Ask,
                     _ => return Err("a message is say, order, stop, kill, model, board or ask".into()),
                 };
@@ -7627,6 +7664,11 @@ impl Tab {
                 let clean: String = text.lines().filter(|l| !l.starts_with("#< CLIXML") && !l.starts_with("<Objs")).map(|l| format!("{l}\n")).collect();
                 let _ = reply.send(if ok { Ok(clean) } else { Err(clean.trim().to_string()) });
             }
+            Waiting::Rename(name) => {
+                if !ok {
+                    self.chat_notes.push(format!("Couldn't rename {name} on {}: {}", self.host.title(), text.trim()));
+                }
+            }
             Waiting::Deploy(name) => {
                 self.status = if ok { format!("{name} is starting there: it will say so in the chat, and appear under Agents") } else { format!("Couldn't start an agent there: {}", text.trim()) };
                 // (what's missing there can be long: the chat has room for all of it)
@@ -9082,6 +9124,10 @@ mod tests {
         let broken = dir.join("blocked.log");
         std::fs::create_dir(&broken).unwrap();
         let original = std::mem::replace(&mut m.chat, chat::Chat::load(Some(broken.clone())));
+        assert_eq!(m.control("post", "rename-here", b"\nmissing\nspare").unwrap_err(), "no agent called missing here");
+        let rejected = m.chat.line("testbox", "you@testbox", true, chat::Kind::Rename, "missing", "spare");
+        assert!(m.chat_post(rejected).is_err());
+        assert!(chat::renames(&m.chat.lines).is_empty());
         m.chat_input = "keep this draft".into();
         m.chat_typed();
         assert_eq!(m.chat_input, "keep this draft");

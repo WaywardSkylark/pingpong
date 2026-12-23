@@ -325,7 +325,7 @@ fn typed_in(mut from: impl Read + Send + 'static, stop: Arc<AtomicBool>) -> mpsc
 /// The loop. Returns the exit status (it ends when its input does).
 pub fn run(name: &str, command: &[String]) -> i32 {
     let stays = command.first().is_some_and(|w| w == STAY);
-    let mut kept = None;
+    let mut kept: Option<Staying> = None;
     let Some((program, first)) = command[stays as usize..].split_first() else {
         eprintln!("pingpong: pingpong turns NAME COMMAND...: each message for NAME is one run of COMMAND with the message as its last argument; what it prints is said in the chat");
         return 1;
@@ -342,7 +342,9 @@ pub fn run(name: &str, command: &[String]) -> i32 {
     if !crate::chat::good_name(name) { return 1; }
     let input = typed_in(std::io::stdin(), stop.clone());
     let who = || crate::chat::own_name().unwrap_or_else(|| name.to_owned());
-    let mut path = pending_path(&who());
+    let helper = matches!(std::path::Path::new(program).file_name().and_then(|n| n.to_str()), Some("pingpong-api" | "pingpong-codex")) && first == ["ask", name];
+    let mut arguments = first.to_vec();
+    let path = pending_path(&who());
     let mut pending = match Pending::load(&path) {
         Ok(p) => p,
         Err(e) => {
@@ -355,6 +357,7 @@ pub fn run(name: &str, command: &[String]) -> i32 {
     println!("{READY}");
     loop {
         if !pending.answers.is_empty() && Instant::now() >= resend {
+            let path = pending_path(&who());
             pending.flush(&path, name);
             resend = Instant::now() + Duration::from_secs(5);
         }
@@ -363,6 +366,7 @@ pub fn run(name: &str, command: &[String]) -> i32 {
         } else {
             match input.recv_timeout(Duration::from_secs(1)) {
                 Ok(line) if pending.down => {
+                    let path = pending_path(&who());
                     pending.messages.push_back(line);
                     pending.keep(&path);
                     continue;
@@ -373,7 +377,13 @@ pub fn run(name: &str, command: &[String]) -> i32 {
             }
         };
         let (line, id) = crate::chat::split_id(&raw);
-        path = pending_path(&who());
+        let current = who();
+        let path = pending_path(&current);
+        if helper && arguments[1] != current {
+            if let Some(mut up) = kept.take() { up.end(); }
+            arguments[1] = current;
+        }
+        let first = arguments.as_slice();
         match typed(line) {
             Typed::Skip(why) => {
                 if why != "empty" {
