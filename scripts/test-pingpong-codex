@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Exercise the helper across separate runs with a local stand-in for codex."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+
+def fake_server():
+    def read(method):
+        packet = json.loads(input())
+        assert packet["method"] == method
+        return packet
+
+    def send(**packet):
+        print(json.dumps(packet), flush=True)
+
+    assert sys.argv[1:] == ["app-server"]
+    send(id=read("initialize")["id"], result={})
+    read("initialized")
+    mode = os.environ["MODE"]
+    packet = read("thread/start" if mode == "new" else "thread/resume")
+    assert packet["params"]["cwd"] == os.getcwd()
+    if mode != "new":
+        assert packet["params"]["threadId"] == "thread"
+    if mode == "missing":
+        send(id=packet["id"], error={"code": -1, "message": "missing"})
+        return
+    send(id=packet["id"], result={"thread": {"id": "thread"}})
+    packet = read("turn/start")
+    assert packet["params"] == {"threadId": "thread", "input": [{"type": "text", "text": MESSAGE}]}
+    send(id=packet["id"], result={"turn": {"id": "current"}})
+    if mode == "approval":
+        send(id=8, method="item/commandExecution/requestApproval", params={})
+        return
+    for thread, turn, phase, text in [
+        ("thread", "current", "commentary", "working"),
+        ("thread", "current", None if mode == "old" else "final_answer", "answer"),
+        ("other", "current", "final_answer", "wrong thread"),
+        ("thread", "other", "final_answer", "wrong turn"),
+        ("thread", "current", "partial_answer", "partial"),
+    ]:
+        send(method="item/completed", params={"threadId": thread, "turnId": turn,
+             "item": {"type": "agentMessage", "phase": phase, "text": text}})
+    if mode != "disconnect":
+        send(method="turn/completed", params={"threadId": "thread", "turn": {
+            "id": "current", "status": "failed" if mode == "failed" else "completed"}})
+        assert not sys.stdin.read()
+
+
+MESSAGE = '--hello "world"\n☀'
+if Path(sys.argv[0]).name == "codex":
+    fake_server()
+    sys.exit()
+
+helper = Path(__file__).resolve().with_name("pingpong-codex")
+with tempfile.TemporaryDirectory() as directory:
+    root = Path(directory)
+    (root / "codex").symlink_to(Path(__file__).resolve())
+    env = dict(HOME=directory, XDG_CONFIG_HOME=directory, PATH=directory + ":" + os.environ["PATH"])
+
+    def check(mode, error="", name="one", cwd=root):
+        result = subprocess.run([helper, MESSAGE], env=dict(env, MODE=mode, PINGPONG_AGENT=name),
+                                cwd=cwd, capture_output=True, text=True, timeout=10)
+        if error:
+            assert result.returncode and not result.stdout and error in result.stderr, result
+        else:
+            assert (result.returncode, result.stdout, result.stderr) == (0, "answer\n", ""), result
+
+    check("new")
+    check("resume")
+    check("missing", "thread/resume failed")
+    check("failed", "turn failed")
+    check("approval", "unsupported app-server request")
+    check("disconnect", "closed the connection")
+    check("old")
+    check("new", name="two")
+    check("new", cwd=root / "pingpong")
+print("pingpong-codex passed")

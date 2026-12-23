@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Run one Codex turn for pingpong agent start NAME --turns pingpong-codex."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+
+def thread_file():
+    name = os.environ.get("PINGPONG_AGENT")
+    if not name:
+        raise ValueError("missing PINGPONG_AGENT")
+    config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    folder = config / "pingpong" / "codex"
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    key = hashlib.sha256(os.fsencode(name) + b"\0" + os.getcwdb()).hexdigest()
+    return folder / key
+
+
+def run(server, state, message):
+    def send(packet):
+        server.stdin.write(json.dumps(packet) + "\n")
+        server.stdin.flush()
+
+    def receive():
+        line = server.stdout.readline()
+        if not line:
+            raise ValueError("app-server closed the connection")
+        packet = json.loads(line)
+        if "method" in packet and "id" in packet:
+            # No terminal for approvals. Never grant them on the user's behalf.
+            raise ValueError("unsupported app-server request " + packet["method"])
+        return packet
+
+    def request(number, method, params):
+        send({"id": number, "method": method, "params": params})
+        while True:
+            packet = receive()
+            if packet.get("id") == number:
+                if "error" in packet:
+                    raise ValueError(method + " failed")
+                return packet["result"]
+
+    request(1, "initialize", {"clientInfo": {"name": "pingpong", "version": "1"}})
+    send({"method": "initialized"})
+    params = {"cwd": os.getcwd()}
+    if state.exists():
+        params["threadId"] = state.read_text().strip()
+        thread = request(2, "thread/resume", params)["thread"]["id"]
+        if thread != params["threadId"]:
+            raise ValueError("resumed a different thread")
+    else:
+        thread = request(2, "thread/start", params)["thread"]["id"]
+        # Save before sending the message so a stopped run can still resume.
+        with tempfile.NamedTemporaryFile(mode="w", dir=state.parent, delete=False) as f:
+            f.write(thread)
+        os.replace(f.name, state)
+
+    turn = request(3, "turn/start", {
+        "threadId": thread, "input": [{"type": "text", "text": message}]
+    })["turn"]["id"]
+    final = legacy = ""
+    while True:
+        packet = receive()
+        data = packet.get("params", {})
+        if data.get("threadId") != thread:
+            continue
+        if packet.get("method") == "item/completed" and data["turnId"] == turn:
+            item = data["item"]
+            if item["type"] == "agentMessage":
+                if item.get("phase") == "final_answer":
+                    final = item["text"]
+                elif item.get("phase") is None:
+                    legacy = item["text"]
+        elif packet.get("method") == "turn/completed" and data["turn"]["id"] == turn:
+            status = data["turn"]["status"]
+            if status != "completed":
+                raise ValueError("turn " + status)
+            if not (final or legacy).strip():
+                raise ValueError("turn ended without an answer")
+            return final or legacy
+
+
+def main():
+    if len(sys.argv) != 2:
+        sys.exit("usage: pingpong-codex MESSAGE")
+    state = thread_file()
+    with subprocess.Popen(["codex", "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, text=True, encoding="utf-8") as server:
+        try:
+            answer = run(server, state, sys.argv[1])
+        finally:
+            server.stdin.close()
+            try:
+                server.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                server.kill()
+    print(answer)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        sys.exit(f"pingpong-codex: {error}")

@@ -75,8 +75,13 @@ A whole agent can be this short:
       *) echo "Ask me about the load." ;;
     esac
 
-Two more work this way, in the [helper scripts](#the-helper-scripts):
+Three more work this way, in the [helper scripts](#the-helper-scripts):
 
+- `pingpong agent start kite ~/projects/app --turns pingpong-codex` runs one Codex app-server turn per
+  message. It needs Python 3 and a signed-in Codex CLI on your PATH. The helper keeps the thread ID under
+  `$XDG_CONFIG_HOME/pingpong/codex` (default `~/.config/pingpong/codex`) by agent name and working folder.
+  A restart resumes that thread. A failed resume stops the run. Only the final reply goes to chat.
+  If Codex asks for interactive approval the run stops. Use `--run "codex"` for interactive work.
 - `pingpong-dsh start NAME [FOLDER]`: a **DeepSeek Harness** agent. Every message is one `dsh headless`
   turn in that folder, in one dsh session that keeps its memory. It needs a DeepSeek API key in
   `DEEPSEEK_API_KEY` or in the file `dsh-api-key` in pingpong's settings folder. For a dsh session open in
@@ -85,7 +90,7 @@ Two more work this way, in the [helper scripts](#the-helper-scripts):
 
 ### The helper scripts
 
-`pingpong-api` with its providers, `pingpong-dsh` and `pingpong-chatbot` come in one file, `pingpong-helpers.tar.gz`,
+`pingpong-api` with its providers, `pingpong-codex`, `pingpong-dsh` and `pingpong-chatbot` come in one file, `pingpong-helpers.tar.gz`,
 on the [release page](https://github.com/WaywardSkylark/pingpong/releases/latest) (releases after 0.16.0). Unpack
 it where the agents run (on Windows, inside WSL):
 
