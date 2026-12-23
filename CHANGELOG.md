@@ -1,25 +1,26 @@
 # Changes
 
-## Unreleased
-
-- Chat keeps unsaved drafts and retries failed sync batches. Inbox readers claim messages under lock
-  and preserve unreadable queues. Turn-based agents keep undelivered replies and retry messages after
-  usage-limit or sign-in failures.
+## 0.17.5 (23 December 2026)
 
 - `pingpong load`: how loaded each machine is, and whether to work here, on another machine, or wait.
   A machine can be protected in Settings: heavy work goes elsewhere first. `pingpong build` also waits
   for memory and free cores, and says why; a second build runs beside the first when there is room for both.
   `pingpong build --drop ID` ends one.
-- Codex asks through the window and phone for commands, file changes and permissions beyond its sandbox.
-  Any provider can use `pingpong approve --ask`. Waiting pauses the run timer, and Esc still stops the run.
-
 - `pingpong-codex`: Codex agents through Codex's app-server, which stays up between messages and is started
-  again if it fails. `/model` works for them.
-- `--turns "--stay COMMAND"` keeps any program up between messages, with the same recovery.
-- An agent's name keeps its program and folder after `pingpong kill`; a program that ends as soon as it's
-  started is reported; a long message typed into a `--run` program is no longer left unsent.
-- A chat message that tags nobody goes to the lead when the agent set for that isn't running.
-- A `pingpong` command that a sandbox keeps from the window says so.
+  again if it fails. `/model` works for them. Codex asks through the window and phone for commands, file
+  changes and permissions beyond its sandbox.
+- Any provider can use `pingpong approve --ask`. Waiting pauses the run timer, and Esc still stops the run.
+  `--turns "--stay COMMAND"` keeps any program up between messages, with the same recovery.
+- Messages are stored before they count as sent, and failed sync batches are tried again. An agent's
+  inbox gives each message once; rows that can't be read are set aside and the rest arrive. Messages wait,
+  and unsent answers are kept, while a provider is out of usage or signed out.
+- Renaming an agent moves its messages, notebook and history, or changes nothing. An agent's name keeps
+  its program and folder after `pingpong kill`; a program that ends as soon as it's started is reported.
+- Settings are saved in one step, a settings file that can't be read is never overwritten, and a linked
+  one stays a link. Drafts stay with their thread, in the window and on the phone page.
+- A long message typed into a `--run` program is no longer left unsent. A chat message that tags nobody
+  goes to the lead when the agent set for that isn't running. A `pingpong` command that a sandbox keeps
+  from the window says so.
 
 ## 0.17.0 (22 December 2026)
 

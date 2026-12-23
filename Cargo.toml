@@ -1,6 +1,6 @@
 [package]
 name = "pingpong"
-version = "0.17.0"
+version = "0.17.5"
 edition = "2024"
 description = "A small SSH client with saved connections, a terminal and file transfer"
 license = "GPL-2.0-or-later"
