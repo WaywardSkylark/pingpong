@@ -48,7 +48,7 @@ def run(server, state, message):
 
     request(1, "initialize", {"clientInfo": {"name": "pingpong", "version": "1"}})
     send({"method": "initialized"})
-    params = {"cwd": os.getcwd()}
+    params = {"cwd": os.getcwd(), "sandbox": "workspace-write", "approvalPolicy": "never"}
     if state.exists():
         params["threadId"] = state.read_text().strip()
         thread = request(2, "thread/resume", params)["thread"]["id"]
@@ -91,7 +91,7 @@ def main():
         sys.exit("usage: pingpong-codex MESSAGE")
     state = thread_file()
     with subprocess.Popen(["codex", "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL, text=True, encoding="utf-8") as server:
+                          text=True, encoding="utf-8") as server:
         try:
             answer = run(server, state, sys.argv[1])
         finally:

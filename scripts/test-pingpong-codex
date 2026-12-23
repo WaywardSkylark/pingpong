@@ -25,6 +25,8 @@ def fake_server():
     mode = os.environ["MODE"]
     packet = read("thread/start" if mode == "new" else "thread/resume")
     assert packet["params"]["cwd"] == os.getcwd()
+    assert packet["params"]["sandbox"] == "workspace-write"
+    assert packet["params"]["approvalPolicy"] == "never"
     if mode != "new":
         assert packet["params"]["threadId"] == "thread"
     if mode == "missing":
@@ -46,10 +48,12 @@ def fake_server():
     ]:
         send(method="item/completed", params={"threadId": thread, "turnId": turn,
              "item": {"type": "agentMessage", "phase": phase, "text": text}})
-    if mode != "disconnect":
-        send(method="turn/completed", params={"threadId": "thread", "turn": {
-            "id": "current", "status": "failed" if mode == "failed" else "completed"}})
-        assert not sys.stdin.read()
+    if mode == "disconnect":
+        print("server diagnostic", file=sys.stderr)
+        return
+    send(method="turn/completed", params={"threadId": "thread", "turn": {
+        "id": "current", "status": "failed" if mode == "failed" else "completed"}})
+    assert not sys.stdin.read()
 
 
 MESSAGE = '--hello "world"\n☀'
@@ -68,6 +72,8 @@ with tempfile.TemporaryDirectory() as directory:
                                 cwd=cwd, capture_output=True, text=True, timeout=10)
         if error:
             assert result.returncode and not result.stdout and error in result.stderr, result
+            if mode == "disconnect":
+                assert "server diagnostic" in result.stderr, result
         else:
             assert (result.returncode, result.stdout, result.stderr) == (0, "answer\n", ""), result
 
