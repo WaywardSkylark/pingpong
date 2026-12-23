@@ -65,5 +65,31 @@ fn an_agents_folder_has_to_be_there() {
     let failed = pingpong::chat::bring_back();
     assert!(failed.len() == 1 && failed[0].0 == "wren" && failed[0].1.starts_with("wren wasn't brought back after the restart: the folder /nowhere/app isn't there"), "{failed:?}");
     assert!(sessions().len() == before + 1 && sessions()[before].contains("pp-kite") && kept().contains("wren\t/nowhere/app\t"), "{:?} {}", sessions(), kept());
+    // Stopped agents can still have data, even when there is no tmux session to collide with.
+    std::fs::create_dir_all(config.join("notes")).unwrap();
+    let book = config.join("notes/spare.txt");
+    std::fs::write(&book, "keep me").unwrap();
+    assert!(pingpong::chat::rename("kite", "spare").is_err());
+    assert_eq!(std::fs::read_to_string(&book).unwrap(), "keep me");
+    std::fs::remove_file(book).unwrap();
+    std::fs::create_dir_all(config.join("inbox")).unwrap();
+    let waiting = config.join("inbox/spare");
+    std::fs::write(&waiting, "keep me too").unwrap();
+    assert!(pingpong::chat::rename("kite", "spare").is_err());
+    assert_eq!(std::fs::read_to_string(&waiting).unwrap(), "keep me too");
+    std::fs::remove_file(waiting).unwrap();
+    pingpong::chat::rename("kite", "spare").unwrap();
+    assert!(kept().contains("pingpong turns spare cat"));
+    assert!(!pingpong::chat::inbox_unread(&config.join("inbox"), "spare").iter().any(|l| l.text.starts_with("/rename ")));
+    // The bundled helper's conversation must not be inherited when its old name is reused.
+    let api = home.join(".config/pingpong/api");
+    std::fs::create_dir_all(api.join("spare")).unwrap();
+    std::fs::write(api.join("spare/history"), "earlier answer").unwrap();
+    std::fs::write(config.join("agents"), kept().replace("turns spare cat", "turns spare pingpong-api ask spare")).unwrap();
+    std::fs::write(bin.join("tmux"), "#!/bin/sh\necho '[ready]'\n").unwrap();
+    pingpong::chat::rename("spare", "robin").unwrap();
+    assert!(!api.join("spare").exists());
+    assert_eq!(std::fs::read_to_string(api.join("robin/history")).unwrap(), "earlier answer");
+    assert!(kept().contains("pingpong turns robin pingpong-api ask robin"));
     let _ = std::fs::remove_dir_all(&home);
 }
