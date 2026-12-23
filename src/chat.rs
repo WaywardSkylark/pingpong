@@ -3559,7 +3559,8 @@ impl Chat {
 
     fn append(&self, text: &str) -> std::io::Result<()> {
         let Some(p) = &self.path else { return Ok(()) };
-        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(p)?;
+        // Windows cannot lock an append-only handle.
+        let mut f = std::fs::OpenOptions::new().create(true).read(cfg!(windows)).append(true).open(p)?;
         f.lock()?;
         let before = f.metadata()?.len();
         if let Err(e) = f.write_all(text.as_bytes()) {
