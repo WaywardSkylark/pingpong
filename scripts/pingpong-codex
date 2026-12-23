@@ -102,11 +102,6 @@ class Server:
                     raise Refused(f"{method} failed: {packet['error'].get('message', '')}")
                 return packet["result"]
 
-    def open_thread(self, method, params):
-        result = self.request(method, params)
-        self.default_model = result.get("model")
-        return result["thread"]["id"]
-
     def open(self, name):
         """Goes on with the agent's conversation, or starts one. Returns what the chat should know of it."""
         state, note = thread_file(name), ""
@@ -114,7 +109,7 @@ class Server:
         if state.exists():
             kept = state.read_text().strip()
             try:
-                self.thread = self.open_thread("thread/resume", dict(params, threadId=kept))
+                self.thread = self.request("thread/resume", dict(params, threadId=kept))["thread"]["id"]
                 if self.thread != kept:
                     raise ValueError("resumed a different thread")
                 return note
@@ -123,19 +118,15 @@ class Server:
                     raise
                 # Codex no longer has it. Without a new one, every message from here on would fail.
                 note = "(Codex no longer has my earlier conversation: this is a new one.)\n"
-        self.thread = self.open_thread("thread/start", params)
+        self.thread = self.request("thread/start", params)["thread"]["id"]
         # Save before sending the message so a stopped run can still resume.
         write(state, self.thread)
         return note
 
     def turn(self, name, message):
         params = {"threadId": self.thread, "input": [{"type": "text", "text": message}]}
-        # An override persists in a live thread. Reset it when /model removes the file.
-        try:
+        if model_file(name).exists():
             params["model"] = model_file(name).read_text().strip()
-        except FileNotFoundError:
-            if self.default_model:
-                params["model"] = self.default_model
         turn = self.request("turn/start", params)["turn"]["id"]
         final = legacy = ""
         while True:
@@ -184,6 +175,10 @@ def stay(name):
 def model(name, wanted):
     path = model_file(name)
     with Server() as server:
+        if wanted == "default":
+            # By its name: a conversation keeps the model it was switched to, and says that's its own.
+            write(path, server.request("thread/start", {"cwd": os.getcwd(), "ephemeral": True})["model"])
+            return
         known, more = [], {}
         while True:
             page = server.request("model/list", more)
@@ -191,9 +186,7 @@ def model(name, wanted):
             if not page.get("nextCursor"):
                 break
             more = {"cursor": page["nextCursor"]}
-    if wanted == "default":
-        path.unlink(missing_ok=True)
-    elif wanted in known:
+    if wanted in known:
         write(path, wanted)
     else:
         raise Refused(f"{wanted} isn't one of Codex's models (default, {', '.join(known)})")

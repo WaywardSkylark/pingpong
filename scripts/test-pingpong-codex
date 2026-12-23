@@ -31,12 +31,15 @@ def fake_server():
             more = "cursor" not in params
             send(id=packet["id"], result={"data": [{"model": "big" if more else "small"}], "nextCursor": "2" if more else None})
         elif method in ("thread/start", "thread/resume"):
+            if params.get("ephemeral"):
+                send(id=packet["id"], result={"thread": {"id": "none"}, "model": "base"})
+                continue
             assert (params["cwd"], params["sandbox"], params["approvalPolicy"]) == (os.getcwd(), "workspace-write", "never")
             if method == "thread/resume" and mode in ("gone", "refused"):
                 send(id=packet["id"], error={"code": -1, "message": "no rollout found for thread id x" if mode == "gone" else "not now"})
                 continue
             thread = params.get("threadId", "thread")
-            send(id=packet["id"], result={"thread": {"id": thread}, "model": "base"})
+            send(id=packet["id"], result={"thread": {"id": thread}, "model": "small"})
         elif method == "turn/start":
             turns += 1
             turn = f"turn{turns}"
@@ -77,7 +80,7 @@ with tempfile.TemporaryDirectory() as directory:
         return subprocess.run([helper, *words], env=dict(env, MODE=mode), cwd=cwd, input=given,
                               capture_output=True, text=True, timeout=10)
 
-    def check(mode, error="", name="one", cwd=root, said=f"turn/start 1 base {MESSAGE}\n", stderr=""):
+    def check(mode, error="", name="one", cwd=root, said=f"turn/start 1 - {MESSAGE}\n", stderr=""):
         result = run(mode, "ask", name, MESSAGE, cwd=cwd)
         if error:
             assert result.returncode and not result.stdout and error in result.stderr and stderr in result.stderr, result
@@ -87,7 +90,7 @@ with tempfile.TemporaryDirectory() as directory:
     check("new")
     check("resume")
     check("refused", "thread/resume failed: not now")
-    check("gone", said=f"(Codex no longer has my earlier conversation: this is a new one.)\nturn/start 1 base {MESSAGE}\n")
+    check("gone", said=f"(Codex no longer has my earlier conversation: this is a new one.)\nturn/start 1 - {MESSAGE}\n")
     check("resume")
     check("failed", "turn failed: limit reached")
     check("approval", "unsupported app-server request")
@@ -102,7 +105,7 @@ with tempfile.TemporaryDirectory() as directory:
     result = run("resume", "ask", "one", "--stay", given=asks)
     replies = [json.loads(line) for line in result.stdout.splitlines()]
     assert result.returncode == 0 and starts() == before + 1, result
-    assert replies == [{"answer": "turn/start 1 base a\nb"}, {"error": "pingpong-codex: turn failed: limit reached"}, {"answer": "turn/start 3 base c"}], replies
+    assert replies == [{"answer": "turn/start 1 - a\nb"}, {"error": "pingpong-codex: turn failed: limit reached"}, {"answer": "turn/start 3 - c"}], replies
     # the app-server gone, or asking what nobody can answer: it ends, for pingpong turns to start again
     for mode in ("disconnect", "approval"):
         result = run(mode, "ask", "one", "--stay", given=asks)
@@ -122,7 +125,6 @@ with tempfile.TemporaryDirectory() as directory:
         live.stdin.close()
         assert live.wait(timeout=10) == 0
     check("new", name="three")
-    assert run("new", "model", "one", "default").returncode == 0
-    check("resume")
+    check("resume", said=f"turn/start 1 base {MESSAGE}\n")
     assert run("new", "model", "../x", "small").returncode
 print("pingpong-codex passed")
