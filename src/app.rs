@@ -3472,7 +3472,7 @@ impl Model {
                     .ok_or_else(|| format!("no agent called {old} is running"))?;
                 let t = self.tabs.iter_mut().find(|t| t.state == State::Connected && t.far.as_ref().is_some_and(|(m, _)| *m == machine))
                     .ok_or_else(|| format!("connect a tab to {machine} to rename {old}"))?;
-                let command = far_agent_command(&format!("agent rename {old} {new}"), t.is_windows());
+                let command = far_agent_command(&format!("agent rename {old} {new} --here"), t.is_windows());
                 t.ask_server(Waiting::Rename(old.clone()), |id| Cmd::Exec { id, command });
                 return Ok(());
             }
@@ -5638,8 +5638,9 @@ impl Model {
                     "kill" => chat::Kind::Kill,
                     "model" => chat::Kind::Model,
                     "board" => chat::Kind::Board,
-                    "rename" if !chat::good_name(&text.to_lowercase()) => return Err("a name is lowercase letters, digits, - and _ (24 at most), and not \"all\"".into()),
-                    "rename" => chat::Kind::Rename,
+                    "rename-here" if !self.agents.contains(&to) => return Err(format!("no agent called {to} here")),
+                    "rename" | "rename-here" if !chat::good_name(&text.to_lowercase()) => return Err("a name is lowercase letters, digits, - and _ (24 at most), and not \"all\"".into()),
+                    "rename" | "rename-here" => chat::Kind::Rename,
                     "ask" => chat::Kind::Ask,
                     _ => return Err("a message is say, order, stop, kill, model, board or ask".into()),
                 };
@@ -9123,6 +9124,7 @@ mod tests {
         let broken = dir.join("blocked.log");
         std::fs::create_dir(&broken).unwrap();
         let original = std::mem::replace(&mut m.chat, chat::Chat::load(Some(broken.clone())));
+        assert_eq!(m.control("post", "rename-here", b"\nmissing\nspare").unwrap_err(), "no agent called missing here");
         let rejected = m.chat.line("testbox", "you@testbox", true, chat::Kind::Rename, "missing", "spare");
         assert!(m.chat_post(rejected).is_err());
         assert!(chat::renames(&m.chat.lines).is_empty());
