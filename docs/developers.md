@@ -118,6 +118,15 @@ gives `{"tasks":[{"id","agent","machine","from","age","state","text","last","stu
 - `src/schedule.rs`: which orders are handed over now and which wait (limits, priority, free memory), and which agent
   `order any` picks.
 - `src/turns.rs`: what a `--turns` agent's session runs.
+- `src/load.rs`: how loaded each machine is, and where heavy work should go.
+- `src/tools.rs`: `pingpong peek`, `build` and `workspace`.
+- `src/approve.rs`, `src/rules.rs`: the steps that wait for a yes, and whose yes it takes.
+- `src/sandbox.rs`, `src/limits.rs`: an agent's sandbox, and its caps on memory, processes, time and output.
+- `src/audit.rs`, `src/redact.rs`: the audit log, and secrets kept out of what is stored and shown.
+- `src/caps.rs`, `src/usage.rs`: what each agent can do, and how full a Claude Code agent's context is.
+- `src/claims_files.rs`, `src/checks.rs`, `src/review.rs`, `src/winreview.rs`, `src/report.rs`: two agents on one file,
+  a branch's checks, the review of a branch, and the report a task closes with.
+- `src/shot.rs`, `src/input.rs`, `src/clip.rs`: the screen's picture, the mouse and keyboard, the shared clipboard.
 - `src/phone.rs`: the phone page and the guest page.
 - `src/config.rs`: the saved connections, the settings and the colour themes.
 - `src/control.rs`: the `pingpong` command, and the window's side of it.

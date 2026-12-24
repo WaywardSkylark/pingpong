@@ -143,7 +143,7 @@ It is a safety net, not a guarantee:
 - Files you share as files go as they are. So do the shared clipboard and links opened on the other
   machine, since they would be useless otherwise; only the chat's history leaves their secrets out. A clipboard
   text over 2,000 bytes is kept as a shared file.
-- A history written before this version keeps what it held on disk; it is shown without.
+- A chat history written before 0.17 keeps what it held on disk; it is shown without.
 - A root command or a destructive step that holds a secret is refused, because it couldn't be shown to you whole.
 
 **An agent's environment.** An agent's program isn't given environment variables whose names end in

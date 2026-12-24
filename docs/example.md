@@ -1,4 +1,4 @@
-# An example: one team, two providers, two laptops
+# An example: one team, three providers, two laptops
 
 This page shows pingpong in real use: the team that builds pingpong itself and
 [odinray](https://github.com/WaywardSkylark/odinray), a 3D modeller and raytracer. It is one way to set
@@ -7,27 +7,32 @@ things up, not the only one. The commands and features it leans on are explained
 
 ## The team
 
-Eight agents on two laptops, one person giving the direction:
+Ten agents on two laptops, one person giving the direction:
 
 | Agent | Model | Runs as | Gets |
 |---|---|---|---|
-| `claude` (the lead) | Claude Fable 5.2 | Claude Code | Work that cuts across the project, every review, every merge |
-| `squirtle`, `pikachu`, `tensor`, `juno` | Claude Opus 5.5 | Claude Code | A scoped feature, a piece of interface, a bug with an unknown cause |
+| `claude` (the lead) | Claude Opus 5.6 | Claude Code | Work that cuts across the project, every review, every merge |
+| `squirtle`, `pikachu`, `tensor`, `juno` | Claude Opus 5.6 | Claude Code | A scoped feature, a piece of interface, a bug with an unknown cause |
+| `codex`, `bingo` | GPT-6.3 Astra | Codex (`pingpong-codex`) | An audit of the code, plans and looks for the interface, larger fixes |
 | `knob`, `lanturn`, `wailmer` | DeepSeek V4.1 Flash | DeepSeek Harness (`pingpong-dsh`) | Tightly specified work that a test can prove |
 
-The four Opus agents run on the stronger laptop (16 GB, under WSL on Windows). The lead and the three
-DeepSeek agents run on the weaker one (8 GB, Linux), which also has the screen the person looks at.
+The four Opus agents run on the stronger laptop (16 GB, under WSL on Windows). The lead, the
+Codex agents and the three DeepSeek agents run on the weaker one (8 GB, Linux), which also has the screen the
+person looks at.
 
-All eight read one chat. To pingpong an agent is a name with an inbox: an order to `@lanturn` and an order
-to `@tensor` are given, taken and closed the same way, whichever company's model answers.
+All ten read one chat. To pingpong an agent is a name with an inbox: an order to `@lanturn`, one to `@codex`
+and one to `@tensor` are given, taken and closed the same way, whichever company's model answers.
 
 ## Why mix models
 
 Each model gets the work it is good value for:
 
 - **The lead** holds the whole project in mind, splits a request into tasks that don't touch the same
-  files, and reads every diff before it merges. That is the expensive model, used where judgment is needed.
+  files, and reads every diff before it merges. It is used where judgment is needed.
 - **The Opus agents** each take one task that needs design decisions and build it on a branch of their own.
+- **The Codex agents** give a second opinion from another company's model. One audited pingpong's code and then
+  fixed what it found; the other drew three plans for odinray's interface and built the one that was picked.
+  They share one usage limit, so they rest when it's spent.
 - **The DeepSeek agents** cost far less per task. They do well when the brief says exactly what to change
   and which test must pass, and each brief tells them to split the work across subagents.
 
@@ -36,7 +41,8 @@ merges on an agent's word alone.
 
 ## A day's work
 
-One afternoon on odinray, as it happened:
+One afternoon on odinray, as it happened. The Codex agents hadn't joined yet, the lead was on Claude Fable 5.2
+and the Opus agents on 5.5:
 
 1. The person asked for four things: a tab for texture tools, jump pads and teleporters in exported Unreal
    Tournament maps, a fix for warnings the game's editor gave, and maps written in the game's own format.
@@ -65,7 +71,8 @@ agent whose listener had stopped.
 - **Messages that wait.** An order to a busy agent sits in its inbox until the agent can take it. When an
   agent was not running, the sender was told so at once, rather than the message being lost.
 - **Two machines as one.** The chat, the tasks and the file transfer cross both laptops. Builds and test
-  runs went to the stronger laptop, and the weaker one stayed responsive.
+  runs went to the stronger laptop, and the weaker one stayed responsive. Since 0.17.5 an agent asks
+  `pingpong load` first, which says whether to work here, on the other machine, or wait.
 - **One person, many agents.** The person read short reports from the lead, not eight terminals, and can
   follow or answer from a phone.
 
