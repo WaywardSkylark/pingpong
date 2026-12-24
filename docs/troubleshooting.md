@@ -23,11 +23,12 @@ and shares nothing with the other machine. Use the real pingpong window.
 - "No answer yet": the agent was idle and hasn't answered in three minutes. Open its terminal to see why.
 
 **A plain message (no tag) reached no agent.** An untagged message goes to the agent named in **Settings >
-Chat and agents > Untagged messages go to** (`chat` unless changed) when it's running, or else to the only
-agent when just one is running. With several agents and none of them that one, it reaches nobody. Tag the
-agent you mean.
+Chat and agents > Untagged messages go to** (`chat` unless changed) when it's running, or else to the lead,
+or else to the only agent there is. With several agents, no lead and none of them that one, it reaches
+nobody, and so it does when that setting is empty. Tag the agent you mean, or name a lead with `/lead @name`.
 
-**An agent ignored an old message.** Messages older than a minute are treated as history and aren't acted on.
+**An agent ignored an old message.** Talk older than a minute is treated as history and isn't acted on. An
+order still reaches its agent up to 12 hours late, and an answer up to two.
 
 ## Agents
 

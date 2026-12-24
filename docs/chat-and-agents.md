@@ -2,7 +2,7 @@
 
 The chat is the panel on the right of the window. It is shared by the pingpong windows on all your
 connected machines, and every agent reads it. **Pop out** gives it a window of its own; **Dock** puts it
-back. Drag its top edge to resize it.
+back. Drag its left edge to resize it.
 
 ## Talking to agents
 
@@ -13,7 +13,7 @@ Type in the chat box. What happens depends on whether you tag someone:
 | `@kite run the tests` | An order: it goes to `kite` as a task |
 | `go ahead @kite` | A name anywhere in a message sends it to that agent too |
 | `@all ...` or `@everyone ...` | Goes to every agent (not a task) |
-| anything without a tag | Shown to everyone. If an agent called `chat` is running, it gets it, so it can pass it on; if not, and only one agent is running, that one gets it |
+| anything without a tag | Shown to everyone, and handed to one agent: the one called `chat` when it's running, or else the lead, or else the only agent there is. With none of these, nobody gets it |
 
 Typing `@` lists the agents on both machines. Use the arrows and Tab or Enter to pick one, or click it.
 
@@ -99,8 +99,9 @@ In the chat, a ✔ after your order means it reached the agent's inbox; a second
 "No answer yet" means an idle agent hasn't answered in three minutes. "To no agent" marks a message of
 yours that tagged nobody.
 
-An order for a name no agent has is answered in the chat with the names that are running. Messages older
-than a minute are history and aren't acted on.
+An order for a name no agent has is answered in the chat with the names that are running. An order still
+reaches its agent up to 12 hours late (its machine was off, say); an answer, a closed task or a branch made
+ready, up to two hours. Any other message older than a minute is history and isn't acted on.
 
 ### In the middle of a job
 
@@ -154,8 +155,7 @@ or abandoned.
 it is told. For an agent's newest task, anything the agent says counts as something on it; for its older
 ones, only a line that names the task's id, or work on a part of it. A branch in the merge queue for more
 than 7 days leaves it the same way. Settings > Chat and agents changes both numbers (0: never). When more
-than five go at once, as after the first start of a version that does this, the chat has one line with
-the count. An agent can still report on an expired task: `pingpong done ID "..."`.
+than five go at once, the chat has one line with the count. An agent can still report on an expired task: `pingpong done ID "..."`.
 
 **Reports.** When an agent closes a task it changed files for, `pingpong done` asks for a report: what
 changed, which tests ran, which passed or failed, and what couldn't be checked. Without it the task stays
@@ -224,7 +224,7 @@ slot the highest priority goes first (`pingpong order NAME --priority high TEXT`
 the oldest. An agent already at work gets its orders as ever, since they start nothing new. (A `--run` program counts as
 working while its screen moves: one that's silent for long gives up its slot.) An urgent order
 (`--now`, `!@NAME`), an answer to a question and a message to all don't wait. The agent's own machine
-decides, by its own Settings, so both machines need a version that knows of this for both to hold orders back.
+decides, by its own Settings, so both machines need 0.17 or later for both to hold orders back.
 
 **An agent picked for you.** `pingpong order any --needs edits,images TEXT` gives the order to the least busy
 running agent that can do all of it, and says which: one that's idle before one at work, then the one with

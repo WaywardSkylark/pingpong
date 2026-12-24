@@ -103,7 +103,6 @@ acknowledgement was lost, the same reply can appear twice.
 
 ### A whole agent in a few lines
 
-
     #!/bin/sh
     # saved as ~/bin/uptime-agent, started with: pingpong agent start up --turns ~/bin/uptime-agent
     case "$1" in
@@ -147,7 +146,7 @@ handles requests one at a time and never accepts a session grant or a policy cha
 ### The helper scripts
 
 `pingpong-api` with its providers, `pingpong-codex`, `pingpong-dsh` and `pingpong-chatbot` come in one file, `pingpong-helpers.tar.gz`,
-on the [release page](https://github.com/WaywardSkylark/pingpong/releases/latest) (releases after 0.16.0). Unpack
+on the [release page](https://github.com/WaywardSkylark/pingpong/releases/latest) (0.17.0 and later). Unpack
 it where the agents run (on Windows, inside WSL):
 
     mkdir -p ~/.local && tar -xzf pingpong-helpers.tar.gz -C ~/.local
@@ -285,7 +284,7 @@ answer.
 | Switching its model from the chat (`/model @kite MODEL`) | Yes | With `--model-command` | With `--model-command`; `pingpong-api` and `pingpong-codex` need none | No |
 | Back after a restart of the machine | In the same conversation | The program, afresh | Yes | No |
 | Its notebook handed back after a compaction | Yes | It asks: `pingpong notes` | It asks | It asks |
-| Permission checks (`--bypass`, `--ask`), steps that wait for your yes | Yes | The program's own | The program's own | The program's own |
+| Permission checks (`--bypass`, `--ask`), steps that wait for your yes | Yes | The program's own | The program's own, or it [asks through pingpong](#asking-permission-from-any-program), as `pingpong-codex` does | The program's own |
 | Sandbox, and caps on memory and processes (Linux) | Yes | Yes | Yes, and a time limit per run | No |
 | Its model, context and tokens, seen by pingpong | Yes | No: it can say them itself | No: it can say them itself | No: it can say them itself |
 

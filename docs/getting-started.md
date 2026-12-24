@@ -157,8 +157,8 @@ every few seconds. One connection in either direction is enough, and both machin
 other machine needs an SSH server this one can reach.
 
 Each machine remembers how far it has the other's chat (in `chat.seq`, beside `chat.log` in the settings
-folder), so after a restart or a time without a connection they go on where they were. A pingpong from
-before this still swaps chat with a newer one; until both are updated, a restart sends the chat over again.
+folder), so after a restart or a time without a connection they go on where they were. A pingpong older than
+0.17 still swaps chat with a newer one, but a restart sends the chat over again until both are updated.
 
 A machine new to the chat gets the last two days of it, or the last 500 lines if that is more, and what
 still holds however old it is: the board, the lead, names, standing jobs, claims and the merge queue. A
