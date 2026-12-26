@@ -3105,6 +3105,24 @@ pub fn rank(model: &str) -> Option<(u8, u32)> {
     Some((tier, major * 100 + minor))
 }
 
+/// Whose model it is, for those without a rank.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Maker {
+    OpenAi,
+    DeepSeek,
+}
+
+pub fn maker(model: &str) -> Option<Maker> {
+    let m = model.to_lowercase();
+    if m.contains("deepseek") {
+        Some(Maker::DeepSeek)
+    } else if m.contains("gpt") || m.contains("codex") {
+        Some(Maker::OpenAi)
+    } else {
+        None
+    }
+}
+
 /// Of these agents and the models they said they run on, the ones standing highest (they get the star).
 pub fn highest(models: &[(String, String)]) -> Vec<String> {
     let best = models.iter().filter_map(|(_, m)| rank(m)).max();
@@ -7696,6 +7714,7 @@ mod tests {
         assert!(rank("Opus 5.5") > rank("Sonnet 5.5") && rank("Sonnet 5.5") > rank("claude-haiku-5-5"));
         assert_eq!(rank("claude-opus-5-5"), rank("Opus 5.5"));
         assert_eq!(rank("something else"), None);
+        assert_eq!([maker("GPT-6"), maker("gpt-6-codex"), maker("deepseek-flash"), maker("something else"), maker("")], [Some(Maker::OpenAi), Some(Maker::OpenAi), Some(Maker::DeepSeek), None, None]);
         let agents = |list: &[(&str, &str)]| list.iter().map(|(a, m)| (a.to_string(), m.to_string())).collect::<Vec<_>>();
         assert_eq!(highest(&agents(&[("desk-1", "Opus 5.5"), ("claude", "Fable 5.2"), ("x", "no idea")])), vec!["claude"]);
         assert_eq!(highest(&agents(&[("a", "Opus 5.5"), ("b", "claude-opus-5-5")])), vec!["a", "b"]);

@@ -1647,7 +1647,8 @@ fn check_font(bytes: &[u8]) -> Result<(), String> {
 
 /// A small filled circle, for a state.
 /// An agent's mark, by the kind of model it said it runs on: a four-pointed star (Fable, Mythos),
-/// a diamond (Opus), a triangle (Sonnet), a disc (Haiku), a small open square (not said yet).
+/// a diamond (Opus), a triangle (Sonnet), a disc (Haiku), a hexagon (Codex, GPT), a ring (DeepSeek), a small open square
+/// (another one, or not said yet).
 fn model_mark(ui: &mut egui::Ui, tier: Option<u8>, colour: Color32, model: &str) {
     use egui::{Shape, Stroke, pos2};
     let (rect, response) = ui.allocate_exact_size(egui::vec2(11.0, 11.0), egui::Sense::hover());
@@ -1667,6 +1668,12 @@ fn model_mark(ui: &mut egui::Ui, tier: Option<u8>, colour: Color32, model: &str)
         }
         Some(_) => {
             painter.circle_filled(c, r * 0.72, colour);
+        }
+        None if chat::maker(model) == Some(chat::Maker::OpenAi) => {
+            painter.add(Shape::convex_polygon(vec![at(0.0, -1.0), at(0.87, -0.5), at(0.87, 0.5), at(0.0, 1.0), at(-0.87, 0.5), at(-0.87, -0.5)], colour, Stroke::NONE));
+        }
+        None if chat::maker(model) == Some(chat::Maker::DeepSeek) => {
+            painter.circle_stroke(c, r * 0.7, Stroke::new(1.6, colour));
         }
         None => {
             painter.rect_stroke(egui::Rect::from_center_size(c, egui::vec2(r * 1.3, r * 1.3)), 0.0, Stroke::new(1.0, colour), egui::StrokeKind::Inside);
