@@ -1765,9 +1765,8 @@ impl Model {
             running_rx: watch_running(cc.egui_ctx.clone()),
             running: running::Report::default(),
             chat: {
-                // (shared files older than two weeks go first)
-                chat::files_cleanup(&chat::files_dir(), chat::FILE_DAYS);
                 let mut chat = chat::Chat::load(Some(config::path().with_file_name("chat.log")));
+                chat::files_cleanup(&chat::files_dir(), chat::FILE_DAYS, &chat.lines);
                 // the old board (two boxes) becomes the forum once, the first time there are no threads
                 // (the same lines on both machines: they're taken once)
                 if !chat.lines.iter().any(|l| l.kind == chat::Kind::Topic) {
@@ -8013,7 +8012,7 @@ impl Tab {
     fn take_held(&mut self) {
         let dir = chat::files_dir();
         while let Some(first) = self.chat_held.first() {
-            let missing: Vec<String> = if chat::file_expired(first) { Vec::new() } else { chat::files_in(first).into_iter().filter(|f| !dir.join(f).is_file() && !self.files_failed.contains(f)).collect() };
+            let missing: Vec<String> = chat::files_to_sync(first).into_iter().filter(|f| !dir.join(f).is_file() && !self.files_failed.contains(f)).collect();
             if missing.is_empty() {
                 let l = self.chat_held.remove(0);
                 self.chat_in.push(l);
@@ -8102,9 +8101,9 @@ impl Tab {
                     continue;
                 }
                 // a line of ours that names a shared file goes once the file is there
-                if chat[end].id.starts_with(&ours) && !chat::file_expired(&chat[end]) {
+                if chat[end].id.starts_with(&ours) {
                     let dir = chat::files_dir();
-                    let missing: Vec<String> = chat::files_in(&chat[end]).into_iter().filter(|f| !self.files_there.contains(f) && dir.join(f).is_file()).collect();
+                    let missing: Vec<String> = chat::files_to_sync(&chat[end]).into_iter().filter(|f| !self.files_there.contains(f) && dir.join(f).is_file()).collect();
                     if !missing.is_empty() {
                         for f in missing {
                             self.carry(f);

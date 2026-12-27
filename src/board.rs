@@ -3,20 +3,23 @@
 use crate::chat::{self, Thread};
 use std::path::Path;
 
-/// Only expand the wrapper made by board_write, never ordinary attachments.
-/// Keep its link when a file has expired or has not arrived yet.
-fn post_body(text: &str, files: &Path) -> Option<String> {
+/// Only retain the generated wrapper, never arbitrary links or uploads.
+pub fn post_file(text: &str) -> Option<&str> {
     let (_, tail) = text.rsplit_once(" (the full report: [file: ")?;
     let name = tail.strip_suffix("])")?;
-    if !chat::good_stored_name(name) || chat::original_name(name) != "post.md" {
-        return None;
-    }
+    (chat::good_stored_name(name) && chat::original_name(name) == "post.md").then_some(name)
+}
+
+fn post_body(text: &str, files: &Path) -> Option<String> {
+    let name = post_file(text)?;
     let path = files.join(name);
-    if !path.symlink_metadata().ok()?.is_file() {
-        return None;
-    }
-    let body = std::fs::read_to_string(path).ok()?;
-    (chat::report_text("", &body, name) == text).then_some(body)
+    let body = path.symlink_metadata().ok().filter(|m| m.is_file())
+        .and_then(|_| std::fs::read_to_string(&path).ok())
+        .filter(|s| chat::report_text("", s, name) == text);
+    Some(body.unwrap_or_else(|| {
+        let summary = text.rsplit_once(" (the full report: ").unwrap().0;
+        format!("{summary} [Full post unavailable on this machine.]")
+    }))
 }
 
 pub fn read(mut thread: Thread, all: &[Thread], newest: bool, files: &Path, wsl: bool) -> String {
@@ -170,7 +173,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn long_posts_are_read_in_full_but_missing_files_keep_their_link() {
+    fn long_posts_are_read_in_full_but_missing_files_are_explained() {
         let dir = std::env::temp_dir().join(format!("board-read-{}", std::process::id()));
         let body = format!("First.\n{}\nLast.", "ø".repeat(chat::POST_MAX));
         let (name, _) = chat::store_text(&dir, "post.md", &body).unwrap();
@@ -178,7 +181,30 @@ mod tests {
         assert_eq!(post_body(&text, &dir), Some(body));
         assert_eq!(post_body(&chat::mark(&name), &dir), None);
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(post_body(&text, &dir), None);
+        let missing = post_body(&text, &dir).unwrap();
+        assert!(missing.contains("unavailable") && !missing.contains(&name));
+    }
+
+    #[test]
+    fn keep_only_live_long_posts_past_the_attachment_deadline() {
+        let dir = std::env::temp_dir().join(format!("board-keep-{}", std::process::id()));
+        let body = "A long post.";
+        let (name, _) = chat::store_text(&dir, "post.md", body).unwrap();
+        let text = chat::report_text("", body, &name);
+        let mut t = topic("project", "Projects", 1);
+        t.text = chat::topic_text("Plan", &text);
+        assert_eq!(chat::files_to_sync(&t), [name.clone()]);
+        let change = |kind, text: &str| chat::Line { id: "change".into(), kind, human: true,
+            to: t.id.clone(), text: text.into(), ..t.clone() };
+        let deleted = change(chat::Kind::Mark, "delete");
+        let edit = change(chat::Kind::Edit, "Shorter.");
+        assert!(chat::files_to_sync(&change(chat::Kind::Say, &text)).is_empty());
+        std::fs::OpenOptions::new().write(true).open(dir.join(&name)).unwrap().set_modified(std::time::SystemTime::UNIX_EPOCH).unwrap();
+        assert_eq!(chat::files_cleanup(&dir, 14, &[t.clone()]), 0);
+        let gone = |l| chat::threads(&[t.clone(), l]).iter().all(|t| t.posts.iter().all(|p| post_file(&p.text).is_none()));
+        assert!(gone(edit.clone()) && gone(deleted));
+        assert_eq!(chat::files_cleanup(&dir, 14, &[t, edit]), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn topic(id: &str, category: &str, time: u64) -> chat::Line {
