@@ -5962,7 +5962,7 @@ impl Model {
                         self.board_seen.insert((reader, t.id.clone()), t.posts.len());
                         self.board_seen_save();
                         let dir = chat::files_dir();
-                        Ok(chat::with_paths(&chat::thread_shown(&t, &all, !oldest), &dir, cfg!(windows) && !from.is_empty()))
+                        Ok(crate::board::read(t, &all, !oldest, &dir, cfg!(windows) && !from.is_empty()))
                     }
                     "post" => {
                         // (--under PARENT first: the new thread sits under that one)
