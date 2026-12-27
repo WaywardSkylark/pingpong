@@ -104,7 +104,7 @@ pub fn with_cards(order: &chat::Line, all: &[Thread], watches: &[String], files:
         if found.next().is_some() || watches.contains(&t.id) { continue; }
         if let Some(card) = t.posts.first() {
             let body = post_body(&card.text, files).unwrap_or_else(|| card.text.clone());
-            copy.text += &format!("\n[board card #{name} {}]\n{body}\n[end board card]", t.title);
+            copy.text += &format!("\n[board card #{name} {}, by {}]\n{body}\n[end board card]", t.title, card.from);
             added.push(t.id.clone());
         }
     }
@@ -232,6 +232,17 @@ mod tests {
         assert_eq!(digest(&busy, &Seen::new(), "bob", &[], now).lines().count(), 21);
     }
 
+
+    #[test]
+    fn an_agent_card_in_a_user_order_names_the_agent() {
+        let all = chat::threads(&[topic("project", "Projects", 1)]);
+        let tag = all[0].short();
+        let order = chat::Line { kind: chat::Kind::Order, human: true, from: "you@here".into(),
+            to: "bob".into(), text: format!("Review #{tag}"), ..topic("order", "", 2) };
+        let (held, _) = with_cards(&order, &all, &[], Path::new("."));
+        assert!(held.human && held.from == order.from);
+        assert_eq!(held.text, format!("Review #{tag}\n[board card #{tag} project, by alice]\ncard text\n[end board card]"));
+    }
 
     #[test]
     fn a_tagged_question_gives_its_card_only_to_new_watchers() {

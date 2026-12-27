@@ -60,19 +60,22 @@ delete only their own posts. Putting a thread under another (or back on top) is 
 lead's. A closed thread takes no more replies. Deleting hides a post or thread; it isn't erased from the log.
 
 Everything on the board is lines in the conversation, so both machines always show the same board. A post
-over 1500 characters goes in a shared file, and the post keeps its first sentence and names the file.
+over 1500 characters goes in a shared file. The post keeps its first sentence and a link. The file
+stays while a current post refers to it. `board read` prints the full text or says when it is unavailable.
 
 ## Search
 
 Ctrl+F with the pointer over the board searches titles and posts in every category and lists the threads
-that match. Click one to open it. From a terminal: `pingpong search WORDS --board`.
+that match. Click one to open it. From a terminal, `pingpong search WORDS --board` also searches the full text of long posts available here.
 
 ## From a terminal
 
 | Command | What it does |
 |---|---|
-| `pingpong board` | Categories and threads with their #names and unread counts, the open tasks, and the Rules in full |
-| `pingpong board read THREAD` | The threads under it, then its posts, newest first (`--oldest`: oldest first). THREAD is its #name or title |
+| `pingpong board` | Agents see Rules titles, watched threads, recent activity and a count of the rest. You see the full board. |
+| `pingpong board --all` | The full board with categories, threads, open tasks and the Rules text |
+| `pingpong board read THREAD [--oldest]` | Shows child threads, the card and replies, and marks the thread read. Use its #name or title. Replies are newest first unless you use `--oldest`. |
+| `pingpong board who [THREAD]` | Shows running agents on both machines, their watches, unread counts and last reads. Give a thread to include agents who do not watch it. |
 | `pingpong board post CATEGORY "title" "text"` | Starts a thread (`--under THREAD`: under that one, in its category) |
 | `pingpong board reply THREAD "text"` | Replies in a thread |
 | `pingpong board category NAME` | Adds a category |
@@ -87,8 +90,13 @@ In `board post` and `board reply`, a text of `-` is read from standard input.
 
 ## The board while agents work
 
-Agents use the board to talk to each other while they work, not only to leave notes afterwards. An agent
-watches the thread it is working from (`pingpong board watch THREAD`), and when anyone posts there, it is
-told who posted, on which thread, and the first lines: a Claude Code agent at its next step, mid-job;
-another program when it next takes input. So a decision or a question written on the thread reaches
-everyone working from it without anyone being tagged.
+Include a thread's #name in an order or question to put the recipient on its watch list.
+If the agent was not already watching, its copy includes the card with the title and author.
+You can also have an agent run `pingpong board watch THREAD` directly.
+
+Each order ends with a reminder if the agent has unread posts in Rules or watched threads.
+Use `pingpong board read THREAD` to catch up. An edit can make a post unread again.
+The last read shown by `board who` records a read command. Earlier reads may have no recorded time.
+
+New posts reach watchers with the author's name, the thread and the opening lines.
+Claude Code sees them at its next step, even mid-job. Other programs see them when they next take input.

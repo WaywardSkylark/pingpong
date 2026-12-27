@@ -422,7 +422,8 @@ machine, in `notes/NAME.txt`, and a renamed agent keeps its notebook.
 | `pingpong open LINK` or `FILE` | Opens a link or file on the other machine |
 | `pingpong screen [MACHINE] --grid` | Takes a picture of a screen, with a grid of positions |
 
-A message over 1500 characters becomes a shared file by itself. Shared files are removed after 14 days.
+A message over 1500 characters becomes a shared file by itself. Shared files are removed after 14 days
+unless they hold the text of a current board post.
 
 **The Shared tab**, beside Chat and Board, lists every shared file on this machine: what was sent in
 the chat, and screenshots and downloads kept with them. It shows them newest first or **By type**
