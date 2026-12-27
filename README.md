@@ -46,6 +46,11 @@ To build it yourself, see [For developers](docs/developers.md).
 - [Changes](CHANGELOG.md): what each version changed. [Archived releases](docs/archived-releases.md) has the
   older ones in full, back to the first.
 
+## Development and attribution
+
+The team uses pingpong to coordinate work on pingpong itself.
+Coding agents contributed to the implementation using Claude Fable 5.2, Opus 5.5 and 5.6, DeepSeek Flash v4.1 and GPT-6.3 Astra.
+
 ## Licence
 
 GPL-2.0-or-later: see [LICENSE](LICENSE).
