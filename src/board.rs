@@ -64,6 +64,42 @@ pub fn digest(lines: &[chat::Line], seen: &Seen, reader: &str, watches: &[String
     out + &format!("{} more threads (pingpong board --all). Read a thread with pingpong board read THREAD.\n", threads.len()-shown)
 }
 
+
+/// A reference is a complete five-digit board name. Do not treat a
+/// colour, a longer hash or the start of a title as a short name.
+fn references(text: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for (i, _) in text.match_indices('#') {
+        if text[..i].ends_with(|c: char| c.is_alphanumeric() || c == '_') {
+            continue;
+        }
+        let word = text[i+1..].split(|c: char| !c.is_alphanumeric() && c != '_').next().unwrap_or("");
+        if word.len() == 5 && word.bytes().all(|c| c.is_ascii_hexdigit()) {
+            let name = word.to_ascii_lowercase();
+            if !names.contains(&name) { names.push(name); }
+        }
+    }
+    names
+}
+
+// Only the recipient's copy is extended. An order can reach several
+// inboxes and the contents of a card must never supply more references.
+pub fn with_cards(order: &chat::Line, all: &[Thread], watches: &[String], files: &Path) -> (chat::Line, Vec<String>) {
+    let mut copy = order.clone();
+    let mut added = Vec::new();
+    for name in references(&order.text) {
+        let mut found = all.iter().filter(|t| t.short() == name);
+        let Some(t) = found.next() else { continue };
+        if found.next().is_some() || watches.contains(&t.id) { continue; }
+        if let Some(card) = t.posts.first() {
+            let body = post_body(&card.text, files).unwrap_or_else(|| card.text.clone());
+            copy.text += &format!("\n[board card #{name} {}]\n{body}\n[end board card]", t.title);
+            added.push(t.id.clone());
+        }
+    }
+    (copy, added)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -95,6 +131,21 @@ mod tests {
         assert!(!s.contains("card text") && !s.contains("old") && s.contains("1 more threads"));
         let busy: Vec<_> = (0..40).map(|i| topic(&format!("t{i}"), "General", now+i)).collect();
         assert_eq!(digest(&busy, &Seen::new(), "bob", &[], now).lines().count(), 21);
+    }
+
+
+    #[test]
+    fn a_tagged_question_gives_its_card_only_to_new_watchers() {
+        let all = chat::threads(&[topic("project", "Projects", 1)]);
+        let name = all[0].short();
+        let mut question = topic("order", "", 2);
+        question.kind = chat::Kind::Order;
+        question.text = format!("Read (#{name})? #{} #{name}0 #fffffff noise", name.to_uppercase());
+        let (held, watches) = with_cards(&question, &all, &[], Path::new("."));
+        assert_eq!(watches, ["project"]);
+        assert_eq!(held.text.matches("card text").count(), 1);
+        assert_eq!(with_cards(&question, &all, &watches, Path::new(".")), (question, vec![]));
+        assert!(references("email#12345 #123456 #12345z #12345_no").is_empty());
     }
 
 }

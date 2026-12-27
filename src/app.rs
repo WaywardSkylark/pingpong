@@ -3432,6 +3432,25 @@ impl Model {
         Ok(lines)
     }
 
+    // Orders and addressed questions, including those forwarded by a
+    // peer, meet here before the prompt, turns and program adapters split.
+    fn queue_for_agent(&mut self, name: &str, original: &chat::Line, held: &chat::Line) -> std::io::Result<()> {
+        let dir = chat::inbox_dir();
+        if original.kind != chat::Kind::Order {
+            return chat::inbox_add(&dir, name, held);
+        }
+        let all = chat::threads(&self.chat.lines);
+        let watches = chat::watching(&dir, name);
+        let (message, added) = crate::board::with_cards(held, &all, &watches, &chat::files_dir());
+        chat::inbox_add(&dir, name, &message)?;
+        for id in added {
+            if let Err(e) = chat::watch(&dir, name, &id, true) {
+                self.chat_note(&format!("Could not save {name}'s board watch ({e})"));
+            }
+        }
+        Ok(())
+    }
+
     fn as_held(&self, line: &chat::Line) -> chat::Line {
         let mut held = line.clone();
         // (what isn't a task, a report or an aside, is kept as a plain line: it waits until the agent is idle)
@@ -3610,7 +3629,7 @@ impl Model {
         let asleep = handed_over && line.to != "all" && !self.agents.contains(&line.to) && !self.far_agents().iter().any(|(_, a)| *a == line.to) && chat::remembered().iter().any(|r| r.name == line.to);
         if asleep {
             let held = self.as_held(&line);
-            match chat::inbox_add(&chat::inbox_dir(), &line.to, &held) {
+            match self.queue_for_agent(&line.to, &line, &held) {
                 Ok(()) => {
                     if from_here {
                         self.chat_note(&format!("{} isn't running just now: this waits in its inbox, and reaches it when it's started again", line.to));
@@ -3661,13 +3680,12 @@ impl Model {
                     let _ = self.chat_post(note);
                 }
             }
-            let dir = chat::inbox_dir();
             for name in &targets {
                 // (a program, like the chatbot, isn't told that tasks closed or merged: it would only answer, and loop)
                 if matches!(line.kind, Kind::Done | Kind::Blocked | Kind::Queue) && chat::is_program(&self.chat.lines, name) {
                     continue;
                 }
-                if let Err(e) = chat::inbox_add(&dir, name, &held) {
+                if let Err(e) = self.queue_for_agent(name, &line, &held) {
                     self.chat_note(&format!("{name}'s inbox can't be written ({e}): the {} wasn't handed over", match line.kind { Kind::Answer => "answer", Kind::Done => "news that a task was closed", Kind::Blocked => "news that a task is stuck", Kind::Queue => "merge queue's news", _ => "order" }));
                 }
             }
