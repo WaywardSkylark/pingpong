@@ -3441,7 +3441,10 @@ impl Model {
         }
         let all = chat::threads(&self.chat.lines);
         let watches = chat::watching(&dir, name);
-        let (message, added) = crate::board::with_cards(held, &all, &watches, &chat::files_dir());
+        let (mut message, added) = crate::board::with_cards(held, &all, &watches, &chat::files_dir());
+        let mut relevant = watches;
+        relevant.extend(added.iter().cloned());
+        message.text += &crate::board::reminder(&self.chat.lines, &all, &self.board_seen, name, &relevant);
         chat::inbox_add(&dir, name, &message)?;
         for id in added {
             if let Err(e) = chat::watch(&dir, name, &id, true) {
@@ -5982,6 +5985,10 @@ impl Model {
                         let oldest = words.iter().any(|w| w == "--oldest");
                         let words: Vec<String> = words.iter().filter(|w| *w != "--oldest").cloned().collect();
                         let t = thread(words.first())?;
+                        if !human {
+                            let mark = self.chat.line(&m, &who, false, chat::Kind::Mark, &t.id, &crate::board::receipt(&t));
+                            self.store_line(mark)?;
+                        }
                         self.board_seen.insert((reader, t.id.clone()), t.posts.len());
                         self.board_seen_save();
                         let dir = chat::files_dir();
@@ -6014,8 +6021,11 @@ impl Model {
                             return Err(format!("\"{}\" is closed: no more replies", t.title));
                         }
                         self.board_write(&who, human, chat::Kind::Post, &t.id, "", &words.get(1..).map(|w| w.join("\n")).unwrap_or_default())?;
-                        self.board_seen.insert((reader, t.id.clone()), t.posts.len() + 1);
-                        self.board_seen_save();
+                        // Replying is not a read receipt for earlier posts.
+                        if human {
+                            self.board_seen.insert((reader, t.id.clone()), t.posts.len() + 1);
+                            self.board_seen_save();
+                        }
                         Ok(format!("replied in #{}\n", t.short()))
                     }
                     "category" => {

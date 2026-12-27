@@ -35,7 +35,11 @@ fn activity(t: &Thread) -> u64 {
     t.posts.iter().map(|p| p.edited.unwrap_or(p.time)).max().unwrap_or(0)
 }
 
-fn unread(t: &Thread, reader: &str, seen: &Seen) -> usize {
+fn unread(lines: &[chat::Line], t: &Thread, reader: &str, seen: &Seen) -> usize {
+    if let Some(mark) = last_read(lines, reader, t) {
+        let read: std::collections::HashSet<_> = mark.text.lines().skip(1).collect();
+        return t.posts.iter().filter(|p| p.from != reader && !read.contains(revision(p).as_str())).count();
+    }
     chat::unread_posts(t, seen.get(&(reader.into(), t.id.clone())).copied().unwrap_or(0), reader)
 }
 
@@ -52,7 +56,7 @@ pub fn digest(lines: &[chat::Line], seen: &Seen, reader: &str, watches: &[String
             break;
         }
         let label = ["Rules", "Watching", "Recent"][section];
-        let n = unread(t, reader, seen);
+        let n = unread(lines, t, reader, seen);
         let note = match (section, n) {
             (_, 0) => String::new(),
             (0, _) => " (changed since you read it)".into(),
@@ -98,6 +102,33 @@ pub fn with_cards(order: &chat::Line, all: &[Thread], watches: &[String], files:
         }
     }
     (copy, added)
+}
+
+
+// Hidden board marks travel with the existing chat sync. Keep each post's
+// revision so edits and out-of-order sync cannot disappear behind a count.
+fn revision(p: &chat::Post) -> String {
+    format!("{}:{}:{}", p.id, p.edited.unwrap_or(0), chat::short_ref(&p.text))
+}
+
+pub fn receipt(t: &Thread) -> String {
+    format!("seen\n{}", t.posts.iter().map(revision).collect::<Vec<_>>().join("\n"))
+}
+
+fn last_read<'a>(lines: &'a [chat::Line], reader: &str, t: &Thread) -> Option<&'a chat::Line> {
+    lines.iter().rev().find(|l| l.kind == chat::Kind::Mark && l.to == t.id && l.from == reader && l.text.starts_with("seen\n"))
+}
+
+pub fn reminder(lines: &[chat::Line], all: &[Thread], seen: &Seen, name: &str, watches: &[String]) -> String {
+    let mut waiting = Vec::new();
+    for t in all.iter().filter(|t| t.category == "Rules" || watches.contains(&t.id)) {
+        let count = unread(lines, t, name, seen);
+        if count > 0 {
+            let unit = if waiting.is_empty() { " unread" } else { "" };
+            waiting.push(format!("{count}{unit} in #{}", t.short()));
+        }
+    }
+    if waiting.is_empty() { String::new() } else { format!("\nboard: {}: read them first", waiting.join(", ")) }
 }
 
 #[cfg(test)]
@@ -146,6 +177,28 @@ mod tests {
         assert_eq!(held.text.matches("card text").count(), 1);
         assert_eq!(with_cards(&question, &all, &watches, Path::new(".")), (question, vec![]));
         assert!(references("email#12345 #123456 #12345z #12345_no").is_empty());
+    }
+
+
+    #[test]
+    fn reminders_include_watches_and_rules_until_read_and_return_on_edit() {
+        let mut lines = vec![topic("rules", "Rules", 1), topic("work", "Projects", 1), topic("other", "General", 1)];
+        let seen = Seen::new();
+        let watches = ["work".to_string()];
+        let mut all = chat::threads(&lines);
+        let note = reminder(&lines, &all, &seen, "bob", &watches);
+        assert_eq!(note.matches(" in #").count(), 2);
+        assert!(note.ends_with(": read them first"));
+        assert!(reminder(&lines, &all, &seen, "alice", &watches).is_empty());
+        for t in &all {
+            lines.push(chat::Line { id: format!("read-{}", t.id), time: 2, from: "bob".into(),
+                human: false, kind: chat::Kind::Mark, to: t.id.clone(), text: receipt(t) });
+        }
+        assert!(reminder(&lines, &all, &seen, "bob", &watches).is_empty());
+        let policy = all.iter_mut().find(|t| t.category == "Rules").unwrap();
+        policy.posts[0].text = "changed".into();
+        let id = policy.short();
+        assert_eq!(reminder(&lines, &all, &seen, "bob", &watches), format!("\nboard: 1 unread in #{id}: read them first"));
     }
 
 }
