@@ -9274,10 +9274,40 @@ mod tests {
             m.chat_post(l.clone()).unwrap();
         }
         assert_eq!(chat::inbox_take(&chat::inbox_dir(), "dozer").unwrap().iter().map(|l| l.id.clone()).collect::<Vec<_>>(), [line(3).id], "only what's new");
+        board_orders_across_machines(&mut m);
         old_tasks_go_and_a_free_one_changes_hands(&mut m);
         what_an_agent_can_do_is_written_once_and_shown(&mut m);
         two_agents_on_one_file_hear_of_it(&mut m);
         the_lead_answers_only_what_a_rule_leaves_to_it(&mut m);
+    }
+
+    // Use the isolated window above. The remote order reaches a sleeping
+    // recipient, so there is no terminal and we can inspect the actual inbox.
+    fn board_orders_across_machines(m: &mut Model) {
+        let body = format!("Read this. {} End of the plan.", "word ".repeat(400));
+        let post = format!("author\nProjects\nA project\n{body}");
+        let result = m.control("forum", "post", post.as_bytes()).unwrap();
+        let tag = result.split_whitespace().nth(1).unwrap();
+        let order = |n| chat::Line { id: format!("laptop-18ee235d490f54cc-{n}"),
+            time: chat::now(), from: "you@laptop".into(), human: true, kind: chat::Kind::Order,
+            to: "dozer".into(), text: format!("Can you review {tag}?") };
+        let take = || chat::inbox_take(&chat::inbox_dir(), "dozer").unwrap().remove(0).text;
+        m.receive_line(&order(4)).unwrap();
+        let first = take();
+        assert!(first.contains(&body) && first.ends_with("read them first"));
+        assert_eq!(first.matches("\nboard:").count(), 1);
+        assert!(m.control("board", "dozer", b"").unwrap().contains(&format!("Watching  {tag}")));
+        assert!(!m.control("board", "dozer", b"--all").unwrap().contains("Watching  "));
+        m.receive_line(&order(5)).unwrap();
+        let next = take();
+        assert!(!next.contains(&body) && next.ends_with("read them first"));
+        let arg = format!("dozer\n{tag}");
+        assert!(m.control("forum", "read", arg.as_bytes()).unwrap().contains(&body));
+        m.receive_line(&order(6)).unwrap();
+        assert!(!take().contains(&format!("in {tag}")));
+        m.agents.push("dozer".into());
+        assert!(m.control("forum", "who", arg.as_bytes()).unwrap().contains("watching, 0 unread, last read"));
+        m.agents.pop();
     }
 
     /// (Part of the test above too: finch is the lead, lark asks.)
