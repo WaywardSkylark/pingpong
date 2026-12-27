@@ -5934,7 +5934,12 @@ impl Model {
             // the board as a forum (tab: who asks; its unread counts are theirs)
             "board" => {
                 let reader = if tab.trim().is_empty() { "you".to_string() } else { tab.trim().to_lowercase() };
-                Ok(chat::board_shown(&self.chat.lines, &self.board_seen, &reader, chat::now(), Some(&self.running_names())))
+                if !tab.is_empty() && arg != b"--all" && chat::good_name(&reader) {
+                    let watches = chat::watching(&chat::inbox_dir(), &reader);
+                    Ok(crate::board::digest(&self.chat.lines, &self.board_seen, &reader, &watches, chat::now()))
+                } else {
+                    Ok(chat::board_shown(&self.chat.lines, &self.board_seen, &reader, chat::now(), Some(&self.running_names())))
+                }
             }
             // the forum's other commands (tab: which; arg: who, then its words, a line each)
             "forum" => {

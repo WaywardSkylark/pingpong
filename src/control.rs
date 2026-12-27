@@ -413,9 +413,8 @@ The chat (shared with the pingpong on your other machine) and the agents:
   pingpong phone --pin PIN           the PIN that starting, stopping and ending agents from the page asks for
                                      (the first time; after that, the window's Settings)
   pingpong phone --log               what has been done from the page: who, when, what
-  pingpong board                     the board, a forum shared by you and every agent: its categories
-                                     and threads (each with its #name, posts and unread ones), the open
-                                     tasks, and the Rules threads in full
+  pingpong board [--all]             agents see Rules titles, watches and recent threads. Use --all for
+                                     the full board with open tasks and the Rules text.
   pingpong board read THREAD [--oldest]   a thread: the threads under it, its card, then the replies
                                      newest first (--oldest: oldest first); THREAD: its #name or its
                                      title; marks them read
@@ -1098,7 +1097,7 @@ pub fn client(args: &[String]) -> i32 {
         "inbox" => call("inbox", &from, b""),
         "board" => match tab.as_str() {
             // (the unread counts are the asker's)
-            "" => call("board", &from, b""),
+            "" | "--all" => call("board", &from, tab.as_bytes()),
             // the forum: a word, then its parts as lines (text from standard input with -)
             "read" | "post" | "reply" | "category" | "pin" | "unpin" | "close" | "open" | "edit" | "delete" | "rename" | "move" | "watch" | "unwatch" | "watching" => {
                 let mut rest: Vec<String> = args[2..].to_vec();

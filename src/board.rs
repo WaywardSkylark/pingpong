@@ -28,6 +28,42 @@ pub fn read(mut thread: Thread, all: &[Thread], newest: bool, files: &Path, wsl:
     chat::with_paths(&chat::thread_shown(&thread, all, newest), files, wsl)
 }
 
+
+type Seen = std::collections::HashMap<(String, String), usize>;
+
+fn activity(t: &Thread) -> u64 {
+    t.posts.iter().map(|p| p.edited.unwrap_or(p.time)).max().unwrap_or(0)
+}
+
+fn unread(t: &Thread, reader: &str, seen: &Seen) -> usize {
+    chat::unread_posts(t, seen.get(&(reader.into(), t.id.clone())).copied().unwrap_or(0), reader)
+}
+
+/// Keep Rules and explicit watches visible even on a busy board.
+pub fn digest(lines: &[chat::Line], seen: &Seen, reader: &str, watches: &[String], now: u64) -> String {
+    let mut threads = chat::threads(lines);
+    let group = |t: &Thread| if t.category == "Rules" { 0 } else if watches.contains(&t.id) { 1 } else { 2 };
+    threads.sort_by_key(|t| (group(t), std::cmp::Reverse(activity(t))));
+    let mut out = String::new();
+    let mut shown = 0;
+    for t in &threads {
+        let section = group(t);
+        if section == 2 && (shown >= 20 || now.saturating_sub(activity(t)) > 14*86400) {
+            break;
+        }
+        let label = ["Rules", "Watching", "Recent"][section];
+        let n = unread(t, reader, seen);
+        let note = match (section, n) {
+            (_, 0) => String::new(),
+            (0, _) => " (changed since you read it)".into(),
+            _ => format!(" ({n} unread)"),
+        };
+        out += &format!("{label}  #{}  {}{note}\n", t.short(), t.title);
+        shown += 1;
+    }
+    out + &format!("{} more threads (pingpong board --all). Read a thread with pingpong board read THREAD.\n", threads.len()-shown)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -43,4 +79,22 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(post_body(&text, &dir), None);
     }
+
+    fn topic(id: &str, category: &str, time: u64) -> chat::Line {
+        chat::Line { id: id.into(), kind: chat::Kind::Topic, time, from: "alice".into(),
+            human: false, to: category.into(), text: chat::topic_text(id, "card text") }
+    }
+
+    #[test]
+    fn digest_lists_rules_watches_and_recent_threads_once() {
+        let now = 30*86400;
+        let lines = [topic("old", "General", 1), topic("policy", "Rules", 1),
+            topic("project", "Projects", 1), topic("today", "General", now)];
+        let s = digest(&lines, &Seen::new(), "bob", &["project".into()], now);
+        assert!(s.contains("policy (changed since you read it)") && s.contains("project") && s.contains("today"));
+        assert!(!s.contains("card text") && !s.contains("old") && s.contains("1 more threads"));
+        let busy: Vec<_> = (0..40).map(|i| topic(&format!("t{i}"), "General", now+i)).collect();
+        assert_eq!(digest(&busy, &Seen::new(), "bob", &[], now).lines().count(), 21);
+    }
+
 }
