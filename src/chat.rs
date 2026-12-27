@@ -2960,13 +2960,18 @@ fn when(time: u64) -> String {
 /// `pingpong search WORDS [--board]`: the matching chat lines (or the board's matching posts), oldest
 /// first, each with its time and author.
 pub fn search_shown(lines: &[Line], query: &str, board: bool) -> String {
+    search_in(lines, query, board, &files_dir())
+}
+
+pub(crate) fn search_in(lines: &[Line], query: &str, board: bool, files: &std::path::Path) -> String {
     if query.split_whitespace().next().is_none() {
         return "pingpong search WORDS [--board]: every word has to be there, whatever the case\n".to_string();
     }
     let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut out = String::new();
     if board {
-        let all = threads(lines);
+        let mut all = threads(lines);
+        for t in &mut all { crate::board::expand(t, files); }
         for (i, _) in search_threads(&all, query) {
             let t = &all[i];
             out += &format!("#{} {} ({})\n", t.short(), t.title, t.category);
@@ -4148,6 +4153,15 @@ pub fn files_in(line: &Line) -> Vec<String> {
     out
 }
 
+/// Only a board post's own text travels after ordinary attachments expire.
+pub fn files_to_sync(line: &Line) -> Vec<String> {
+    if !file_expired(line) { return files_in(line); }
+    if matches!(line.kind, Kind::Topic | Kind::Post | Kind::Edit) {
+        return crate::board::post_file(&line.text).map(str::to_owned).into_iter().collect();
+    }
+    Vec::new()
+}
+
 /// A line too old for its files to be kept (they're cleaned up after FILE_DAYS): not worth carrying.
 pub fn file_expired(line: &Line) -> bool {
     now().saturating_sub(line.time) > FILE_DAYS * 24 * 3600
@@ -4251,11 +4265,15 @@ pub fn receive_file(dir: &std::path::Path, stored: &str, bytes: &[u8]) -> Result
 }
 
 /// Removes shared files older than `days` (by when they were last changed). Returns how many went.
-pub fn files_cleanup(dir: &std::path::Path, days: u64) -> usize {
+pub fn files_cleanup(dir: &std::path::Path, days: u64, lines: &[Line]) -> usize {
+    let board = threads(lines);
+    let keep: std::collections::HashSet<_> = board.iter().flat_map(|t| &t.posts)
+        .filter_map(|p| crate::board::post_file(&p.text)).collect();
     let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
     let limit = std::time::Duration::from_secs(days * 24 * 3600);
     let mut gone = 0;
     for e in entries.flatten() {
+        if e.file_name().to_str().is_some_and(|name| keep.contains(name)) { continue; }
         let old = e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|age| age > limit);
         if old && e.file_type().is_ok_and(|t| t.is_file()) && std::fs::remove_file(e.path()).is_ok() {
             gone += 1;
@@ -8359,7 +8377,7 @@ mod tests {
         // two weeks on, they go
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(15 * 24 * 3600);
         std::fs::File::options().write(true).open(dir.join("9-shot.png")).unwrap().set_modified(old).unwrap();
-        assert_eq!(files_cleanup(&dir, FILE_DAYS), 1);
+        assert_eq!(files_cleanup(&dir, FILE_DAYS, &[]), 1);
         assert!(!dir.join("9-shot.png").exists() && dir.join(&stored).exists());
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&src);

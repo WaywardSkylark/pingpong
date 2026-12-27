@@ -413,9 +413,8 @@ The chat (shared with the pingpong on your other machine) and the agents:
   pingpong phone --pin PIN           the PIN that starting, stopping and ending agents from the page asks for
                                      (the first time; after that, the window's Settings)
   pingpong phone --log               what has been done from the page: who, when, what
-  pingpong board                     the board, a forum shared by you and every agent: its categories
-                                     and threads (each with its #name, posts and unread ones), the open
-                                     tasks, and the Rules threads in full
+  pingpong board [--all]             agents see Rules titles, watches and recent threads. Use --all for
+                                     the full board with open tasks and the Rules text.
   pingpong board read THREAD [--oldest]   a thread: the threads under it, its card, then the replies
                                      newest first (--oldest: oldest first); THREAD: its #name or its
                                      title; marks them read
@@ -429,6 +428,7 @@ The chat (shared with the pingpong on your other machine) and the agents:
   pingpong board rename THREAD TITLE (the user only) a new title; board move THREAD CATEGORY moves it
   pingpong board move THREAD --under PARENT   put a thread under another (--top: back on top); the
                                      user's, the thread's author's or the lead's to do
+  pingpong board who [THREAD]        running agents, watches, unread posts and last reads
   pingpong board watch THREAD        bring a thread's new posts to you as they come (unwatch THREAD
                                      to stop; board watching lists yours)
   pingpong board add TEXT...         (as before) reply in the current project's thread
@@ -1098,9 +1098,9 @@ pub fn client(args: &[String]) -> i32 {
         "inbox" => call("inbox", &from, b""),
         "board" => match tab.as_str() {
             // (the unread counts are the asker's)
-            "" => call("board", &from, b""),
+            "" | "--all" => call("board", &from, tab.as_bytes()),
             // the forum: a word, then its parts as lines (text from standard input with -)
-            "read" | "post" | "reply" | "category" | "pin" | "unpin" | "close" | "open" | "edit" | "delete" | "rename" | "move" | "watch" | "unwatch" | "watching" => {
+            "read" | "post" | "reply" | "category" | "pin" | "unpin" | "close" | "open" | "edit" | "delete" | "rename" | "move" | "watch" | "unwatch" | "watching" | "who" => {
                 let mut rest: Vec<String> = args[2..].to_vec();
                 // (post --under THREAD: the new thread sits under that one)
                 let mut under: Vec<String> = Vec::new();

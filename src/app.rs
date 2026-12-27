@@ -1765,9 +1765,8 @@ impl Model {
             running_rx: watch_running(cc.egui_ctx.clone()),
             running: running::Report::default(),
             chat: {
-                // (shared files older than two weeks go first)
-                chat::files_cleanup(&chat::files_dir(), chat::FILE_DAYS);
                 let mut chat = chat::Chat::load(Some(config::path().with_file_name("chat.log")));
+                chat::files_cleanup(&chat::files_dir(), chat::FILE_DAYS, &chat.lines);
                 // the old board (two boxes) becomes the forum once, the first time there are no threads
                 // (the same lines on both machines: they're taken once)
                 if !chat.lines.iter().any(|l| l.kind == chat::Kind::Topic) {
@@ -2224,8 +2223,21 @@ impl Model {
 
     fn add_listeners(&mut self) {
         self.kinds = self.listeners.keys().map(|name| (name.clone(), &Listen as &dyn Adapter)).chain(self.tmux_agents.iter().cloned()).collect();
+        let new: Vec<_> = self.kinds.keys().filter(|n| !self.agents.contains(n)).cloned().collect();
+        for name in new { self.publish_watches(&name); }
         self.agents = self.kinds.keys().cloned().collect();
         self.agents.sort();
+    }
+
+    fn publish_watches(&mut self, name: &str) {
+        if !chat::good_name(name) { return; }
+        let ids = chat::watching(&chat::inbox_dir(), name);
+        if ids != crate::board::watched(&self.chat.lines, name) {
+            let machine = self.machine();
+            let text = format!("watches\n{}", ids.join("\n"));
+            let mark = self.chat.line(&machine, name, false, chat::Kind::Mark, "", &text);
+            let _ = self.store_line(mark);
+        }
     }
 
     /// The agents on the other machines, as (machine, agent): from the tabs connected there, and
@@ -3432,6 +3444,30 @@ impl Model {
         Ok(lines)
     }
 
+    // Orders and addressed questions, including those forwarded by a
+    // peer, meet here before the prompt, turns and program adapters split.
+    fn queue_for_agent(&mut self, name: &str, original: &chat::Line, held: &chat::Line) -> std::io::Result<()> {
+        let dir = chat::inbox_dir();
+        if original.kind != chat::Kind::Order {
+            return chat::inbox_add(&dir, name, held);
+        }
+        let all = chat::threads(&self.chat.lines);
+        let watches = chat::watching(&dir, name);
+        let (mut message, added) = crate::board::with_cards(held, &all, &watches, &chat::files_dir());
+        let mut relevant = watches;
+        relevant.extend(added.iter().cloned());
+        message.text += &crate::board::reminder(&self.chat.lines, &all, &self.board_seen, name, &relevant);
+        chat::inbox_add(&dir, name, &message)?;
+        if added.is_empty() { return Ok(()); }
+        for id in added {
+            if let Err(e) = chat::watch(&dir, name, &id, true) {
+                self.chat_note(&format!("Could not save {name}'s board watch ({e})"));
+            }
+        }
+        self.publish_watches(name);
+        Ok(())
+    }
+
     fn as_held(&self, line: &chat::Line) -> chat::Line {
         let mut held = line.clone();
         // (what isn't a task, a report or an aside, is kept as a plain line: it waits until the agent is idle)
@@ -3610,7 +3646,7 @@ impl Model {
         let asleep = handed_over && line.to != "all" && !self.agents.contains(&line.to) && !self.far_agents().iter().any(|(_, a)| *a == line.to) && chat::remembered().iter().any(|r| r.name == line.to);
         if asleep {
             let held = self.as_held(&line);
-            match chat::inbox_add(&chat::inbox_dir(), &line.to, &held) {
+            match self.queue_for_agent(&line.to, &line, &held) {
                 Ok(()) => {
                     if from_here {
                         self.chat_note(&format!("{} isn't running just now: this waits in its inbox, and reaches it when it's started again", line.to));
@@ -3661,13 +3697,12 @@ impl Model {
                     let _ = self.chat_post(note);
                 }
             }
-            let dir = chat::inbox_dir();
             for name in &targets {
                 // (a program, like the chatbot, isn't told that tasks closed or merged: it would only answer, and loop)
                 if matches!(line.kind, Kind::Done | Kind::Blocked | Kind::Queue) && chat::is_program(&self.chat.lines, name) {
                     continue;
                 }
-                if let Err(e) = chat::inbox_add(&dir, name, &held) {
+                if let Err(e) = self.queue_for_agent(name, &line, &held) {
                     self.chat_note(&format!("{name}'s inbox can't be written ({e}): the {} wasn't handed over", match line.kind { Kind::Answer => "answer", Kind::Done => "news that a task was closed", Kind::Blocked => "news that a task is stuck", Kind::Queue => "merge queue's news", _ => "order" }));
                 }
             }
@@ -5934,7 +5969,12 @@ impl Model {
             // the board as a forum (tab: who asks; its unread counts are theirs)
             "board" => {
                 let reader = if tab.trim().is_empty() { "you".to_string() } else { tab.trim().to_lowercase() };
-                Ok(chat::board_shown(&self.chat.lines, &self.board_seen, &reader, chat::now(), Some(&self.running_names())))
+                if !tab.is_empty() && arg != b"--all" && chat::good_name(&reader) {
+                    let watches = chat::watching(&chat::inbox_dir(), &reader);
+                    Ok(crate::board::digest(&self.chat.lines, &self.board_seen, &reader, &watches, chat::now()))
+                } else {
+                    Ok(chat::board_shown(&self.chat.lines, &self.board_seen, &reader, chat::now(), Some(&self.running_names())))
+                }
             }
             // the forum's other commands (tab: which; arg: who, then its words, a line each)
             "forum" => {
@@ -5959,10 +5999,14 @@ impl Model {
                         let oldest = words.iter().any(|w| w == "--oldest");
                         let words: Vec<String> = words.iter().filter(|w| *w != "--oldest").cloned().collect();
                         let t = thread(words.first())?;
+                        if !human {
+                            let mark = self.chat.line(&m, &who, false, chat::Kind::Mark, &t.id, &crate::board::receipt(&t));
+                            self.store_line(mark)?;
+                        }
                         self.board_seen.insert((reader, t.id.clone()), t.posts.len());
                         self.board_seen_save();
                         let dir = chat::files_dir();
-                        Ok(chat::with_paths(&chat::thread_shown(&t, &all, !oldest), &dir, cfg!(windows) && !from.is_empty()))
+                        Ok(crate::board::read(t, &all, !oldest, &dir, cfg!(windows) && !from.is_empty()))
                     }
                     "post" => {
                         // (--under PARENT first: the new thread sits under that one)
@@ -5991,8 +6035,11 @@ impl Model {
                             return Err(format!("\"{}\" is closed: no more replies", t.title));
                         }
                         self.board_write(&who, human, chat::Kind::Post, &t.id, "", &words.get(1..).map(|w| w.join("\n")).unwrap_or_default())?;
-                        self.board_seen.insert((reader, t.id.clone()), t.posts.len() + 1);
-                        self.board_seen_save();
+                        // Replying is not a read receipt for earlier posts.
+                        if human {
+                            self.board_seen.insert((reader, t.id.clone()), t.posts.len() + 1);
+                            self.board_seen_save();
+                        }
                         Ok(format!("replied in #{}\n", t.short()))
                     }
                     "category" => {
@@ -6078,7 +6125,13 @@ impl Model {
                         }
                         let t = thread(words.first())?;
                         chat::watch(&chat::inbox_dir(), &from, &t.id, tab == "watch").map_err(|e| e.to_string())?;
+                        self.publish_watches(&from);
                         Ok(if tab == "watch" { format!("watching #{} {}: new posts there reach you at your next step\n", t.short(), t.title) } else { format!("no longer watching #{} {}\n", t.short(), t.title) })
+                    }
+                    "who" => {
+                        let filter = words.join(" ");
+                        let only = if filter.trim().is_empty() { None } else { Some(thread(Some(&filter))?) };
+                        Ok(crate::board::who(&self.chat.lines, &all, &self.board_seen, &self.all_agents(), only.as_ref(), chat::now()))
                     }
                     "watching" => {
                         let ids = chat::watching(&chat::inbox_dir(), &from);
@@ -7959,7 +8012,7 @@ impl Tab {
     fn take_held(&mut self) {
         let dir = chat::files_dir();
         while let Some(first) = self.chat_held.first() {
-            let missing: Vec<String> = if chat::file_expired(first) { Vec::new() } else { chat::files_in(first).into_iter().filter(|f| !dir.join(f).is_file() && !self.files_failed.contains(f)).collect() };
+            let missing: Vec<String> = chat::files_to_sync(first).into_iter().filter(|f| !dir.join(f).is_file() && !self.files_failed.contains(f)).collect();
             if missing.is_empty() {
                 let l = self.chat_held.remove(0);
                 self.chat_in.push(l);
@@ -8048,9 +8101,9 @@ impl Tab {
                     continue;
                 }
                 // a line of ours that names a shared file goes once the file is there
-                if chat[end].id.starts_with(&ours) && !chat::file_expired(&chat[end]) {
+                if chat[end].id.starts_with(&ours) {
                     let dir = chat::files_dir();
-                    let missing: Vec<String> = chat::files_in(&chat[end]).into_iter().filter(|f| !self.files_there.contains(f) && dir.join(f).is_file()).collect();
+                    let missing: Vec<String> = chat::files_to_sync(&chat[end]).into_iter().filter(|f| !self.files_there.contains(f) && dir.join(f).is_file()).collect();
                     if !missing.is_empty() {
                         for f in missing {
                             self.carry(f);
@@ -9221,10 +9274,40 @@ mod tests {
             m.chat_post(l.clone()).unwrap();
         }
         assert_eq!(chat::inbox_take(&chat::inbox_dir(), "dozer").unwrap().iter().map(|l| l.id.clone()).collect::<Vec<_>>(), [line(3).id], "only what's new");
+        board_orders_across_machines(&mut m);
         old_tasks_go_and_a_free_one_changes_hands(&mut m);
         what_an_agent_can_do_is_written_once_and_shown(&mut m);
         two_agents_on_one_file_hear_of_it(&mut m);
         the_lead_answers_only_what_a_rule_leaves_to_it(&mut m);
+    }
+
+    // Use the isolated window above. The remote order reaches a sleeping
+    // recipient, so there is no terminal and we can inspect the actual inbox.
+    fn board_orders_across_machines(m: &mut Model) {
+        let body = format!("Read this. {} End of the plan.", "word ".repeat(400));
+        let post = format!("author\nProjects\nA project\n{body}");
+        let result = m.control("forum", "post", post.as_bytes()).unwrap();
+        let tag = result.split_whitespace().nth(1).unwrap();
+        let order = |n| chat::Line { id: format!("laptop-18ee235d490f54cc-{n}"),
+            time: chat::now(), from: "you@laptop".into(), human: true, kind: chat::Kind::Order,
+            to: "dozer".into(), text: format!("Can you review {tag}?") };
+        let take = || chat::inbox_take(&chat::inbox_dir(), "dozer").unwrap().remove(0).text;
+        m.receive_line(&order(4)).unwrap();
+        let first = take();
+        assert!(first.contains(&body) && first.ends_with("read them first"));
+        assert_eq!(first.matches("\nboard:").count(), 1);
+        assert!(m.control("board", "dozer", b"").unwrap().contains(&format!("Watching  {tag}")));
+        assert!(!m.control("board", "dozer", b"--all").unwrap().contains("Watching  "));
+        m.receive_line(&order(5)).unwrap();
+        let next = take();
+        assert!(!next.contains(&body) && next.ends_with("read them first"));
+        let arg = format!("dozer\n{tag}");
+        assert!(m.control("forum", "read", arg.as_bytes()).unwrap().contains(&body));
+        m.receive_line(&order(6)).unwrap();
+        assert!(!take().contains(&format!("in {tag}")));
+        m.agents.push("dozer".into());
+        assert!(m.control("forum", "who", arg.as_bytes()).unwrap().contains("watching, 0 unread, last read"));
+        m.agents.pop();
     }
 
     /// (Part of the test above too: finch is the lead, lark asks.)
