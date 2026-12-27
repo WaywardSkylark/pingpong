@@ -2224,8 +2224,21 @@ impl Model {
 
     fn add_listeners(&mut self) {
         self.kinds = self.listeners.keys().map(|name| (name.clone(), &Listen as &dyn Adapter)).chain(self.tmux_agents.iter().cloned()).collect();
+        let new: Vec<_> = self.kinds.keys().filter(|n| !self.agents.contains(n)).cloned().collect();
+        for name in new { self.publish_watches(&name); }
         self.agents = self.kinds.keys().cloned().collect();
         self.agents.sort();
+    }
+
+    fn publish_watches(&mut self, name: &str) {
+        if !chat::good_name(name) { return; }
+        let ids = chat::watching(&chat::inbox_dir(), name);
+        if ids != crate::board::watched(&self.chat.lines, name) {
+            let machine = self.machine();
+            let text = format!("watches\n{}", ids.join("\n"));
+            let mark = self.chat.line(&machine, name, false, chat::Kind::Mark, "", &text);
+            let _ = self.store_line(mark);
+        }
     }
 
     /// The agents on the other machines, as (machine, agent): from the tabs connected there, and
@@ -3446,11 +3459,13 @@ impl Model {
         relevant.extend(added.iter().cloned());
         message.text += &crate::board::reminder(&self.chat.lines, &all, &self.board_seen, name, &relevant);
         chat::inbox_add(&dir, name, &message)?;
+        if added.is_empty() { return Ok(()); }
         for id in added {
             if let Err(e) = chat::watch(&dir, name, &id, true) {
                 self.chat_note(&format!("Could not save {name}'s board watch ({e})"));
             }
         }
+        self.publish_watches(name);
         Ok(())
     }
 
@@ -6111,7 +6126,13 @@ impl Model {
                         }
                         let t = thread(words.first())?;
                         chat::watch(&chat::inbox_dir(), &from, &t.id, tab == "watch").map_err(|e| e.to_string())?;
+                        self.publish_watches(&from);
                         Ok(if tab == "watch" { format!("watching #{} {}: new posts there reach you at your next step\n", t.short(), t.title) } else { format!("no longer watching #{} {}\n", t.short(), t.title) })
+                    }
+                    "who" => {
+                        let filter = words.join(" ");
+                        let only = if filter.trim().is_empty() { None } else { Some(thread(Some(&filter))?) };
+                        Ok(crate::board::who(&self.chat.lines, &all, &self.board_seen, &self.all_agents(), only.as_ref(), chat::now()))
                     }
                     "watching" => {
                         let ids = chat::watching(&chat::inbox_dir(), &from);

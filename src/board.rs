@@ -131,6 +131,40 @@ pub fn reminder(lines: &[chat::Line], all: &[Thread], seen: &Seen, name: &str, w
     if waiting.is_empty() { String::new() } else { format!("\nboard: {}: read them first", waiting.join(", ")) }
 }
 
+
+// A snapshot is informational only. A peer never writes the local watch
+// files, and an older window ignores unknown hidden board marks.
+pub fn watched(lines: &[chat::Line], name: &str) -> Vec<String> {
+    lines.iter().rev().find(|l| l.kind == chat::Kind::Mark && l.from == name && l.text.starts_with("watches\n"))
+        .map(|l| l.text.lines().skip(1).map(str::to_owned).collect()).unwrap_or_default()
+}
+
+pub fn who(lines: &[chat::Line], all: &[Thread], seen: &Seen, agents: &[(String, String)], only: Option<&Thread>, now: u64) -> String {
+    let mut out = String::new();
+    for (machine, name) in agents {
+        let ids = watched(lines, name);
+        out += &format!("{name} ({machine})\n");
+        let mut count = 0;
+        for t in all {
+            let watching = ids.contains(&t.id);
+            let rule = t.category == "Rules";
+            if !only.map_or(watching || rule, |one| one.id == t.id) { continue; }
+            count += 1;
+            let status = match (watching, rule) {
+                (true, _) => "watching",
+                (_, true) => "Rules",
+                _ => "not watching",
+            };
+            let read = last_read(lines, name, t).map(|l| format!("{} ago", chat::age(now.saturating_sub(l.time))))
+                .unwrap_or_else(|| "not recorded".into());
+            let n = unread(lines, t, name, seen);
+            out += &format!("  #{} {}  {status}, {n} unread, last read {read}\n", t.short(), t.title);
+        }
+        if count == 0 { out += "  no watches\n"; }
+    }
+    if out.is_empty() { "No agents are running.\n".into() } else { out }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,6 +233,22 @@ mod tests {
         policy.posts[0].text = "changed".into();
         let id = policy.short();
         assert_eq!(reminder(&lines, &all, &seen, "bob", &watches), format!("\nboard: 1 unread in #{id}: read them first"));
+    }
+
+
+    #[test]
+    fn who_uses_synced_marks_and_reports_non_watchers_too() {
+        let mut lines = vec![topic("job", "Projects", 1)];
+        let all = chat::threads(&lines);
+        for text in ["watches\njob".into(), receipt(&all[0])] {
+            let l = chat::Line { kind: chat::Kind::Mark, text, from: "sam".into(), time: 10, ..lines[0].clone() };
+            lines.push(chat::Line::read(&l.write()).unwrap());
+        }
+        let agents = [("far".into(), "sam".into()), ("here".into(), "pat".into())];
+        let out = who(&lines, &all, &Seen::new(), &agents, Some(&all[0]), 100);
+        assert!(out.contains("sam (far)") && out.contains("watching, 0 unread, last read 1 min"));
+        assert!(out.contains("pat (here)") && out.contains("not watching, 1 unread, last read not recorded"));
+        assert_eq!(chat::threads(&lines), all);
     }
 
 }
