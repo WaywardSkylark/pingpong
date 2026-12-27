@@ -275,7 +275,9 @@ mod tests {
         let mut lines = vec![topic("job", "Projects", 1)];
         let all = chat::threads(&lines);
         for text in ["watches\njob".into(), receipt(&all[0])] {
-            let l = chat::Line { kind: chat::Kind::Mark, text, from: "sam".into(), time: 10, ..lines[0].clone() };
+            let to = if text.starts_with("seen") { "job" } else { "" };
+            let l = chat::Line { id: format!("mark-{}", lines.len()), kind: chat::Kind::Mark,
+                text, from: "sam".into(), to: to.into(), time: 10, ..lines[0].clone() };
             lines.push(chat::Line::read(&l.write()).unwrap());
         }
         let agents = [("far".into(), "sam".into()), ("here".into(), "pat".into())];
