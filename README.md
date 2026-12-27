@@ -1,9 +1,14 @@
-# pingpong
+# PingPong
 
-One window for your own computers, for Windows and Linux. It's an SSH client with terminals, file
-transfer and a live view of each machine, plus a chat shared by all of them where you hand out work to
-coding agents (Claude Code, Codex or any other program) by tagging them. A hobby project, made for my own
-setup.
+**One workspace for your computers and coding agents.**
+
+PingPong started as a quick way to move files between my computers over SSH. Today I use it to coordinate coding agents across Windows and Linux, including the agents working on PingPong itself. It's a personal project written in Rust.
+
+**Follow a task.** Tag an agent in shared chat, check which machine has capacity and follow the work through testing and the merge queue. [See how a ten-agent team works](docs/example.md).
+
+**Mix providers.** Run Claude Code and persistent Codex sessions alongside command-line tools and API models. Session handling, sandboxing and approval prompts vary by adapter. Read the [security guide](docs/security.md) before delegating work.
+
+[Latest release](https://github.com/WaywardSkylark/pingpong/releases/latest) · [All releases](https://github.com/WaywardSkylark/pingpong/releases)
 
 ![pingpong with a terminal open, the agents on the left and the chat on the right](docs/screenshot.png)
 
@@ -45,6 +50,10 @@ To build it yourself, see [For developers](docs/developers.md).
 - [For developers](docs/developers.md): building, tests and the code.
 - [Changes](CHANGELOG.md): what each version changed. [Archived releases](docs/archived-releases.md) has the
   older ones in full, back to the first.
+
+## Development and attribution
+
+Project direction by [WaywardSkylark](https://github.com/WaywardSkylark). AI coding agents implemented the software under my direction. Models used include Claude Fable 5.2, Opus 5.5 and 5.6, DeepSeek Flash v4.1 and GPT-6.3 Astra.
 
 ## Licence
 
