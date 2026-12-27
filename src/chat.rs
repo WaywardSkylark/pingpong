@@ -2960,13 +2960,18 @@ fn when(time: u64) -> String {
 /// `pingpong search WORDS [--board]`: the matching chat lines (or the board's matching posts), oldest
 /// first, each with its time and author.
 pub fn search_shown(lines: &[Line], query: &str, board: bool) -> String {
+    search_in(lines, query, board, &files_dir())
+}
+
+pub(crate) fn search_in(lines: &[Line], query: &str, board: bool, files: &std::path::Path) -> String {
     if query.split_whitespace().next().is_none() {
         return "pingpong search WORDS [--board]: every word has to be there, whatever the case\n".to_string();
     }
     let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut out = String::new();
     if board {
-        let all = threads(lines);
+        let mut all = threads(lines);
+        for t in &mut all { crate::board::expand(t, files); }
         for (i, _) in search_threads(&all, query) {
             let t = &all[i];
             out += &format!("#{} {} ({})\n", t.short(), t.title, t.category);

@@ -22,12 +22,16 @@ fn post_body(text: &str, files: &Path) -> Option<String> {
     }))
 }
 
-pub fn read(mut thread: Thread, all: &[Thread], newest: bool, files: &Path, wsl: bool) -> String {
+pub fn expand(thread: &mut Thread, files: &Path) {
     for p in &mut thread.posts {
         if let Some(body) = post_body(&p.text, files) {
             p.text = body;
         }
     }
+}
+
+pub fn read(mut thread: Thread, all: &[Thread], newest: bool, files: &Path, wsl: bool) -> String {
+    expand(&mut thread, files);
     chat::with_paths(&chat::thread_shown(&thread, all, newest), files, wsl)
 }
 
@@ -179,6 +183,10 @@ mod tests {
         let (name, _) = chat::store_text(&dir, "post.md", &body).unwrap();
         let text = chat::report_text("", &body, &name);
         assert_eq!(post_body(&text, &dir), Some(body));
+        let mut t = topic("course", "Projects", 1);
+        t.text = chat::topic_text("Course", &text);
+        let result = chat::search_in(&[t], "last.", true, &dir);
+        assert!(result.contains("#") && result.contains("Last."));
         assert_eq!(post_body(&chat::mark(&name), &dir), None);
         std::fs::remove_dir_all(&dir).unwrap();
         let missing = post_body(&text, &dir).unwrap();
