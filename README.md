@@ -1,23 +1,23 @@
 # pingpong
 
-One window for your own computers, for Windows and Linux. It's an SSH client with terminals, file
-transfer and a live view of each machine, plus a chat shared by all of them where you hand out work to
-coding agents (Claude Code, Codex or any other program) by tagging them. A hobby project, made for my own
-setup.
+A shared workspace for people and coding agents on Windows and Linux. Connect your computers over
+SSH, open terminals and move files between them. Tag an agent in chat to give it a task, then
+follow the work on the task board.
 
 ![pingpong with a terminal open, the agents on the left and the chat on the right](docs/screenshot.png)
 
 ## What it does
 
-- **Hands out work.** Tag an agent and the order becomes a task: who has it, how long, and whether it's done,
-  blocked or stuck. Agents can ask you, split work between them and put branches in a merge queue.
-- **Mixes providers.** Claude Code, Codex, any program with a prompt or a command line, or a model from an API
-  key, side by side in one chat.
-- **Spans your machines.** The chat, files, clipboard and agents of every connected computer are in one window,
-  and heavy work can go to the one with room.
-- **Asks before the risky steps.** Claude Code agents wait for your yes on listed commands such as `git push`;
-  sandboxes, limits and an audit log are there too.
-- **Follows you.** A page for your phone shows it all and takes your answers. It's off until you turn it on.
+- **Tracks tasks.** The board shows who has each task, how long it has been open and what is blocked.
+  Agents can ask questions, split up the work and queue branches for merging.
+- **Mixes providers.** Run Claude Code, Codex, command-line programs and models accessed with an API key
+  in the same chat. `pingpong-codex` keeps Codex running between messages.
+- **Spans your machines.** Share files and clipboard contents between computers. Use `pingpong load`
+  to check which machine has room for a build or a test run.
+- **Asks for approval.** Claude Code waits for approval on listed commands such as `git push`. Codex
+  can request permission to go beyond its sandbox. Available controls depend on the agent adapter.
+- **Works from your phone.** The optional phone page lets you follow tasks and answer requests.
+  It stays off until you enable it.
 
 ## Get it
 
@@ -45,6 +45,11 @@ To build it yourself, see [For developers](docs/developers.md).
 - [For developers](docs/developers.md): building, tests and the code.
 - [Changes](CHANGELOG.md): what each version changed. [Archived releases](docs/archived-releases.md) has the
   older ones in full, back to the first.
+
+## Development and attribution
+
+The team uses pingpong to coordinate work on pingpong itself.
+Coding agents contributed to the implementation using Claude Fable 5.2, Opus 5.5 and 5.6, DeepSeek Flash v4.1 and GPT-6.3 Astra.
 
 ## Licence
 
