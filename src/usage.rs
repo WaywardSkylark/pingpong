@@ -106,6 +106,24 @@ impl Tally {
         self.offset += end as u64 + 1;
     }
 
+    /// Only whole lines advance offset. Keep an unfinished line across pieces
+    /// (including a split UTF-8 character), but reread it after EOF or failure.
+    fn read_pieces(&mut self, mut read: impl FnMut(u64) -> Option<Vec<u8>>) {
+        let mut pending = Vec::new();
+        while let Some(bytes) = read(self.offset + pending.len() as u64) {
+            let full = bytes.len() == PIECE;
+            if let Some(end) = bytes.iter().rposition(|&b| b == b'\n') {
+                pending.extend_from_slice(&bytes[..=end]);
+                self.feed(&pending);
+                pending.clear();
+                pending.extend_from_slice(&bytes[end + 1..]);
+            } else {
+                pending.extend_from_slice(&bytes);
+            }
+            if !full { break }
+        }
+    }
+
     fn line(&mut self, l: &str) {
         // (keys are found with their quotes: inside a string value a quote is escaped, so text the
         // agent wrote can't pass for one)
@@ -175,23 +193,28 @@ pub fn today() -> String {
     chrono::Local::now().format("%Y-%m-%d").to_string()
 }
 
-/// What follows byte `offset` of session `session`'s transcript, wherever Claude Code put it (as the
+const PIECE: usize = 8 << 20;
+
+/// Up to one piece following byte `offset` of session `session`'s transcript, wherever Claude Code put it (as the
 /// agent's launch finds it); on Windows, in WSL, where the agents run. None: no such transcript.
 pub fn read_after(session: &str, offset: u64) -> Option<Vec<u8>> {
     // (a session id is a uuid: anything else isn't looked for; it goes in as an argument, never as code)
     if session.len() != 36 || !session.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
         return None;
     }
-    const SCRIPT: &str = r#"for f in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/projects/*/"$1".jsonl; do [ -f "$f" ] && exec tail -c +"$2" "$f"; done; exit 3"#;
+    const SCRIPT: &str = r#"for f in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/projects/*/"$1".jsonl; do [ -f "$f" ] || continue; tail -c +"$2" "$f" | head -c "$3"; exit; done; exit 3"#;
     let start = (offset + 1).to_string();
+    let size = PIECE.to_string();
     #[cfg(windows)]
-    let out = {
-        use std::os::windows::process::CommandExt;
-        std::process::Command::new("wsl").args(["--exec", "sh", "-c", SCRIPT, "sh", session, &start]).creation_flags(0x0800_0000).output()
-    };
+    {
+        let mut c = crate::chat::wsl();
+        c.args(["--exec", "sh", "-c", SCRIPT, "sh", session, &start, &size]);
+        crate::wsl_read::read(c)?.ok()
+    }
     #[cfg(not(windows))]
-    let out = std::process::Command::new("sh").args(["-c", SCRIPT, "sh", session, &start]).output();
-    out.ok().filter(|o| o.status.success()).map(|o| o.stdout)
+    {
+        std::process::Command::new("sh").args(["-c", SCRIPT, "sh", session, &start, &size]).output().ok().filter(|o| o.status.success()).map(|o| o.stdout)
+    }
 }
 
 /// How often transcripts are read at most.
@@ -237,9 +260,7 @@ impl Watch {
             let mut kept = HashMap::new();
             for (name, session) in agents {
                 let mut t = tallies.remove(&session).unwrap_or_default();
-                if let Some(bytes) = read_after(&session, t.offset) {
-                    t.feed(&bytes);
-                }
+                t.read_pieces(|offset| read_after(&session, offset));
                 models.extend(t.model().map(|m| (name.clone(), m)));
                 if let Some(u) = t.usage(setting, &today) {
                     figures.push((name, u));
@@ -278,6 +299,32 @@ mod tests {
 
     fn turn(stamp: &str, ms: u64) -> String {
         format!("{{\"isSidechain\":false,\"type\":\"system\",\"subtype\":\"turn_duration\",\"durationMs\":{ms},\"timestamp\":\"{stamp}\"}}\n")
+    }
+
+    #[test]
+    fn large_transcript_crosses_the_pipe_in_pieces() {
+        let first = reply("first", 1, 2, 3, 4, false);
+        let last = reply("last", 5, 6, 7, 8, false);
+        let text = format!("{first}{}é{}{last}partial", " ".repeat(PIECE - first.len() - 1), " ".repeat(PIECE));
+        let mut whole = Tally::default();
+        whole.feed(text.as_bytes());
+        let mut split = Tally::default();
+        #[cfg(not(windows))]
+        split.read_pieces(|at| {
+            let rest = &text.as_bytes()[at as usize..];
+            Some(rest[..rest.len().min(PIECE)].to_vec())
+        });
+        #[cfg(windows)]
+        {
+            // No real transcript. Emit the same bytes in WSL and require the
+            // helper itself (no one-shot fallback) to carry all three pieces.
+            let script = "import sys; a,b,n,i=sys.argv[1:]; n=int(n); i=int(i); data=a.encode()+b' '*(n-len(a)-1)+bytes([195,169])+b' '*n+b.encode()+b'partial'; sys.stdout.buffer.write(data[i:i+n])";
+            let reader = crate::wsl_read::Reader::default();
+            split.read_pieces(|at| Some(reader.ask(&["python3", "-I", "-c", script, &first, &last, &PIECE.to_string(), &at.to_string()], std::time::Duration::from_secs(3)).unwrap().unwrap()));
+        }
+        assert_eq!(split.offset, (text.len() - 7) as u64);
+        assert_eq!(split.out, 12);
+        assert_eq!(split.usage(0, "today"), whole.usage(0, "today"));
     }
 
     #[test]
@@ -350,9 +397,9 @@ mod real {
         let id = std::env::var("PINGPONG_USAGE_SESSION").unwrap();
         let mut t = super::Tally::default();
         let start = std::time::Instant::now();
-        t.feed(&super::read_after(&id, 0).unwrap());
+        t.read_pieces(|offset| super::read_after(&id, offset));
         let first = start.elapsed();
-        t.feed(&super::read_after(&id, t.offset).unwrap());
+        t.read_pieces(|offset| super::read_after(&id, offset));
         println!("{:?} (first read {first:?}, then {:?}; {} bytes)", t.usage(0, &super::today()), start.elapsed() - first, t.offset);
     }
 }

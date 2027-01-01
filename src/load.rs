@@ -203,7 +203,7 @@ pub fn look(wsl: bool) {
         }
         let dir = crate::tools::builds_dir();
         let owner = |id: &str| std::fs::read_to_string(dir.join(format!("{id}.ticket"))).map(|t| crate::tools::read_ticket(id, &t).who).unwrap_or_default();
-        found = crate::chat::run(c).ok().and_then(|text| read_look(&text, &mut SPENT.lock().unwrap_or_else(|e| e.into_inner()), crate::chat::prefix(), crate::tools::build_prefix(), owner));
+        found = crate::chat::question(c).ok().and_then(|text| read_look(&text, &mut SPENT.lock().unwrap_or_else(|e| e.into_inner()), crate::chat::prefix(), crate::tools::build_prefix(), owner));
         let Some((l, sessions)) = &mut found else { return }; // (what was seen last stands, and its age tells)
         (l.building_secs, l.builds_running, l.builds_waiting, l.usual_secs) = crate::tools::line_now(&dir, sessions);
     }

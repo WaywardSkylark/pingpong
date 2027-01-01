@@ -1476,6 +1476,8 @@ type AgentsSeen = (Vec<String>, Vec<String>, Vec<String>, Vec<(String, &'static 
 fn watch_agents(ctx: egui::Context, look: bool, said: std::sync::mpsc::Sender<(String, Result<String, String>)>) -> std::sync::mpsc::Receiver<AgentsSeen> {
     let (tx, rx) = std::sync::mpsc::channel();
     if look {
+        #[cfg(windows)]
+        crate::wsl_read::enable();
         // a window that's covered or minimised isn't asked to draw, and its timers stop with it:
         // this keeps the chat (and everything else that happens between frames) moving
         let wake = ctx.clone();

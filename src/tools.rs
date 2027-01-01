@@ -18,7 +18,7 @@ pub fn peek_local(name: &str, lines: Option<u32>) -> Result<String, String> {
     if let Some(n) = lines {
         c.args(["-S", &format!("-{n}")]);
     }
-    crate::chat::run(c).map(|s| tidy_screen(&s)).map_err(|e| format!("{name}'s terminal can't be read: {e}"))
+    crate::chat::question(c).map(|s| tidy_screen(&s)).map_err(|e| format!("{name}'s terminal can't be read: {e}"))
 }
 
 /// A captured screen without the blank lines at its end, or the spaces at the end of each line.
@@ -210,7 +210,11 @@ fn now_nanos() -> u128 {
 fn session_alive(id: &str) -> bool {
     let mut c = crate::chat::tmux();
     c.args(["has-session", "-t", &format!("{}{id}", build_prefix())]);
-    crate::chat::run(c).is_ok()
+    still_there(crate::chat::probe(c))
+}
+
+fn still_there(answer: Option<Result<String, String>>) -> bool {
+    !matches!(answer, Some(Err(_)))
 }
 
 /// The builds waiting or running, in turn (the first is the one running).
@@ -945,6 +949,20 @@ esac
         assert_eq!(checks.get(), 8, "one miss, reset on alive, two misses, reset, then three in a row");
         assert!(!dir.join("b1.status").exists(), "no status file was written");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_wait_survives_three_timed_out_checks() {
+        let dir = std::env::temp_dir().join(format!("pp-build-slow-{}-{}", std::process::id(), now_nanos()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut n = 0;
+        let pause = || {
+            n += 1;
+            if n == 4 { std::fs::write(dir.join("b.status"), "0 12\n").unwrap(); }
+        };
+        assert!(wait_for_build("b", &dir, "log", || still_there(None), pause).is_ok());
+        assert!(!still_there(Some(Err("no session".into()))));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

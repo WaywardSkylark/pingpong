@@ -4072,17 +4072,40 @@ pub(crate) fn tmux() -> Command {
 #[cfg(windows)]
 pub fn keep_wsl_awake() {
     use std::os::windows::process::CommandExt;
-    let _ = Command::new("wsl")
-        .args(["--exec", "flock", "-n", "/tmp/pingpong-keeper.lock", "sh", "-c", "while tmux has-session 2>/dev/null; do sleep 10; done"])
+    use std::time::Instant;
+    static KEEPER: std::sync::Mutex<Option<(std::process::Child, Instant)>> = std::sync::Mutex::new(None);
+    let mut keeper = KEEPER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((child, started)) = keeper.as_mut() {
+        match child.try_wait() {
+            Ok(None) => return,
+            // Another window already supplied the keeper. Check only occasionally.
+            Ok(Some(status)) if status.code() == Some(73) && started.elapsed().as_secs() < 120 => return,
+            _ => {}
+        }
+    }
+    *keeper = Command::new("wsl")
+        .args(["--exec", "flock", "-n", "-E", "73", "/tmp/pingpong-keeper.lock", "sh", "-c", "while tmux has-session 2>/dev/null; do sleep 10; done"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .creation_flags(0x0800_0000 | 0x0000_0200) // no window; a process group of its own
-        .spawn();
+        .spawn().ok().map(|c| (c, Instant::now()));
 }
 
 #[cfg(not(windows))]
 pub fn keep_wsl_awake() {}
+
+/// Only the window's regular reads may share a pipe and be repeated on failure.
+pub(crate) fn probe(c: Command) -> Option<Result<String, String>> {
+    #[cfg(windows)]
+    { crate::wsl_read::read(c).map(|answer| answer.map(|bytes| String::from_utf8_lossy(&bytes).into_owned())) }
+    #[cfg(not(windows))]
+    { Some(run(c)) }
+}
+
+pub(crate) fn question(c: Command) -> Result<String, String> {
+    probe(c).unwrap_or_else(|| Err("No answer from WSL".into()))
+}
 
 pub(crate) fn run(mut c: Command) -> Result<String, String> {
     let out = c.stdin(std::process::Stdio::null()).output().map_err(|e| format!("tmux can't be started ({e})"))?;
@@ -4097,9 +4120,27 @@ pub fn agents() -> Vec<String> {
     }
     let mut c = tmux();
     c.args(["list-sessions", "-F", "#{session_name}"]);
-    let mut names: Vec<String> = run(c).unwrap_or_default().lines().filter_map(|l| l.trim().strip_prefix(prefix())).map(str::to_string).collect();
-    names.sort();
-    names
+    static LAST: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let answer = probe(c);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    agent_list(answer, &mut last)
+}
+
+fn agent_list(answer: Option<Result<String, String>>, last: &mut Vec<String>) -> Vec<String> {
+    if let Some(reply) = answer {
+        *last = reply.unwrap_or_default().lines().filter_map(|l| l.trim().strip_prefix(prefix())).map(str::to_string).collect();
+        last.sort();
+    }
+    last.clone()
+}
+
+#[test]
+fn a_timed_out_list_keeps_the_agents() {
+    let mut last = Vec::new();
+    let names = agent_list(Some(Ok(format!("{}bird", prefix()))), &mut last);
+    assert_eq!(names, ["bird"]);
+    assert_eq!(agent_list(None, &mut last), names);
+    assert!(agent_list(Some(Err("no server".into())), &mut last).is_empty());
 }
 
 /// The agents running on this machine, which of them are in the middle of something, which wait at a
@@ -4991,14 +5032,14 @@ pub fn settled(before: Option<(u64, std::time::Instant)>, now_hash: u64, now: st
 pub fn pane_command(name: &str) -> Option<String> {
     let mut c = tmux();
     c.args(["display-message", "-p", "-t", &format!("{}{name}", prefix()), "#{pane_current_command}"]);
-    run(c).ok().map(|s| s.trim().to_string())
+    question(c).ok().map(|s| s.trim().to_string())
 }
 
 /// What the agent's terminal shows.
 pub fn pane(name: &str) -> Result<String, String> {
     let mut c = tmux();
     c.args(["capture-pane", "-p", "-t", &format!("{}{name}", prefix())]);
-    run(c)
+    question(c)
 }
 
 /// The pane as `pane` gives it, with its colours and styles kept (capture-pane -e): what tells
@@ -5006,7 +5047,7 @@ pub fn pane(name: &str) -> Result<String, String> {
 pub fn pane_styled(name: &str) -> Result<String, String> {
     let mut c = tmux();
     c.args(["capture-pane", "-p", "-e", "-t", &format!("{}{name}", prefix())]);
-    run(c)
+    question(c)
 }
 
 /// A terminal's text without its escape sequences (colours, styles, titles).
