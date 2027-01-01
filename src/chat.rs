@@ -3823,11 +3823,11 @@ impl Chat {
         let at = self.lines.iter().position(|l| l.id == order.id).unwrap_or(self.lines.len());
         let before = &self.lines[..at];
         // an agent working on another agent's order doesn't hand work on: only the person's word frees it
-        // (or their having made it the lead)
-        let lead = before.iter().rev().find(|l| l.kind == Kind::Lead && l.human).is_some_and(|l| l.to == order.from);
+        // (or their having made it the lead). Reporting to the lead never hands work on.
+        let leader = before.iter().rev().find(|l| l.kind == Kind::Lead && l.human).map(|l| l.to.as_str()).unwrap_or("");
+        let lead = !leader.is_empty() && (leader == order.from || leader == order.to);
         // (and two agents put to work by the same hand, the person's or the lead's, are a team:
         // they may talk to each other about it)
-        let leader = before.iter().rev().find(|l| l.kind == Kind::Lead && l.human).map(|l| l.to.clone()).unwrap_or_default();
         let boss = |agent: &str| before.iter().rev().find(|l| l.kind == Kind::Order && l.to == agent && (l.human || (!leader.is_empty() && l.from == leader))).map(|l| l.from.clone());
         let team = boss(&order.from).is_some() && boss(&order.from) == boss(&order.to);
         // on an order: holding an open task that another agent gave (closing it frees the agent; before,
@@ -8475,6 +8475,18 @@ mod tests {
         assert!(!dir.join("9-shot.png").exists() && dir.join(&stored).exists());
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&src);
+    }
+
+    #[test]
+    fn an_agent_on_an_order_can_report_to_the_lead() {
+        let mut c = Chat::load(None);
+        tasks_began(&mut c);
+        line(&mut c, "you@desk", true, Kind::Lead, "lead");
+        line(&mut c, "other", false, Kind::Order, "worker");
+        let report = line(&mut c, "worker", false, Kind::Order, "lead");
+        assert_eq!(c.refused(&report), None);
+        let onward = line(&mut c, "worker", false, Kind::Order, "third");
+        assert!(c.refused(&onward).is_some());
     }
 
     #[test]
