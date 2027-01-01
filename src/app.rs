@@ -899,6 +899,8 @@ struct Tab {
     want_local_agent: bool,
     /// "Deploy agent" was asked for the machine this tab is on (once its permission checks are chosen).
     want_far_agent: bool,
+    /// Only one connected tab to each machine asks for chat and stats.
+    polling: bool,
     /// The chat, swapped with the pingpong on the other end: how many of our lines it has, how many
     /// of its lines we have, when that was last done, and lines that came (for the model to take).
     /// (With an older pingpong there. One that numbers its lines says so in its first answer: chat_far.)
@@ -2001,6 +2003,9 @@ impl Model {
         for t in &mut self.tabs {
             t.keep_log(settings.log_sessions);
             finished.extend(t.pump(&ctx).into_iter().map(|f| (t.id, f)));
+        }
+        Tab::choose_pollers(&mut self.tabs);
+        for t in &mut self.tabs {
             t.housekeeping(now, &self.chat, &me);
         }
         self.callers.retain(|_, (_, at)| now.duration_since(*at) < Duration::from_secs(20));
@@ -7516,6 +7521,7 @@ impl Tab {
             os: None,
             stats: None,
             stats_at: None,
+            polling: false,
             chat_sent: 0,
             chat_got: 0,
             chat_far: FarLog::Unknown,
@@ -7564,6 +7570,7 @@ impl Tab {
         self.retry_at = None;
         self.tunnels = vec![None; self.host.forwards.len()];
         self.waiting.clear();
+        self.polling = false;
         self.stats_at = None;
         self.chat_at = None;
         self.far = None;
@@ -8044,9 +8051,48 @@ impl Tab {
         }
     }
 
+    /// Keep the incumbent across tab moves and reconnects. An alias can only be
+    /// recognised once the first exchange has named the machine.
+    fn choose_pollers(tabs: &mut [Tab]) {
+        let mut leaders: Vec<usize> = Vec::new();
+        let mut order: Vec<_> = (0..tabs.len()).collect();
+        order.sort_by_key(|&i| !tabs[i].polling);
+        for i in order {
+            let t = &tabs[i];
+            if t.state != State::Connected || t.os.is_none() {
+                tabs[i].polling = false;
+                continue;
+            }
+            if let Some(&j) = leaders.iter().find(|&&j| {
+                let other = &tabs[j];
+                (t.host.port == other.host.port && t.host.jump == other.host.jump && t.host.address.eq_ignore_ascii_case(&other.host.address))
+                    || matches!((&t.far, &other.far), (Some((a, _)), Some((b, _))) if a == b)
+            }) {
+                tabs[i].polling = false;
+                tabs[i].stats = tabs[j].stats.clone();
+                tabs[i].far = tabs[j].far.clone();
+                tabs[i].far_busy.clear();
+                tabs[i].far_usage.clear();
+            } else {
+                leaders.push(i);
+                if !t.polling {
+                    let t = &mut tabs[i];
+                    // Probe again. Only the peer knows if the last in-flight
+                    // batch reached it. Local receipts live in Chat, not here.
+                    t.polling = true;
+                    t.chat_far = FarLog::Unknown;
+                    t.chat_skip.clear();
+                    t.chat_sent = 0;
+                    t.chat_got = 0;
+                    t.chat_at = None;
+                    t.stats_at = None;
+                }
+            }
+        }
+    }
+
     /// The regular look-in while connected: the machine's load, and the screen view's next picture.
     fn housekeeping(&mut self, now: Instant, all: &chat::Chat, me: &str) {
-        let chat = &all.lines[..];
         if let FarLog::Met { log, list } = &self.chat_far {
             let (skip, left, got) = all.meet(list, me.split_whitespace().next().unwrap_or(""), chat::now());
             if left > 0 {
@@ -8067,6 +8113,18 @@ impl Tab {
         if !self.chat_held.is_empty() {
             self.take_held();
         }
+        let s = &self.screen;
+        if s.show && !s.busy && !s.need_helper && (s.last.is_none() || (s.every > 0 && s.last.is_some_and(|t| now.duration_since(t) >= Duration::from_secs(s.every as u64)))) {
+            self.shoot();
+        }
+        self.here = me.to_string();
+        if self.polling {
+            self.poll(now, all, me, chat::chat_isolated().is_none());
+        }
+    }
+
+    fn poll(&mut self, now: Instant, all: &chat::Chat, me: &str, share: bool) {
+        let chat = &all.lines[..];
         // the chat: a new line of ours goes at once, and theirs are asked for every couple of seconds
         // (lines that came from the machine at the other end needn't go back to it)
         let theirs = self.far.as_ref().map(|(m, _)| format!("{m}-"));
@@ -8085,8 +8143,7 @@ impl Tab {
         let since = self.chat_at.map(|t| now.saturating_duration_since(t));
         let due = since.is_none_or(|d| d > Duration::from_secs(2) || (from < chat.len() && d > Duration::from_millis(150)));
         // (a staging window's, or a second window's on this computer, stays its own: see chat::isolation)
-        self.here = me.to_string();
-        if self.chat_in.is_empty() && self.chat_held.is_empty() && self.os.is_some() && due && chat::chat_isolated().is_none() && !self.waiting.values().any(|w| matches!(w, Waiting::Chat(..))) {
+        if self.chat_in.is_empty() && self.chat_held.is_empty() && self.os.is_some() && due && share && !self.waiting.values().any(|w| matches!(w, Waiting::Chat(..))) {
             self.chat_at = Some(now);
             // (a few at a time: it all has to fit on a command line)
             let mut end = from;
@@ -8164,10 +8221,6 @@ impl Tab {
                 let command = if os == "Windows" { ssh::powershell(WINDOWS_STATS_SCRIPT) } else { UNIX_STATS.to_string() };
                 self.ask_server(Waiting::Stats, |id| Cmd::Exec { id, command });
             }
-        }
-        let s = &self.screen;
-        if s.show && !s.busy && !s.need_helper && (s.last.is_none() || (s.every > 0 && s.last.is_some_and(|t| now.duration_since(t) >= Duration::from_secs(s.every as u64)))) {
-            self.shoot();
         }
     }
 
@@ -9095,6 +9148,84 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_tab(id: u64) -> Tab {
+        let conn = Conn {
+            cmd: tokio::sync::mpsc::unbounded_channel().0,
+            answer: tokio::sync::mpsc::unbounded_channel().0,
+            events: std::sync::mpsc::channel().1,
+        };
+        let mut t = Tab::new(id, Host { address: "server".into(), ..Host::default() }, conn, Terminal::new(100));
+        t.state = State::Connected;
+        t.os = Some("Linux".into());
+        t
+    }
+
+    #[test]
+    fn one_poller_survives_reordering_and_hands_over_on_close() {
+        let mut tabs = vec![test_tab(1), test_tab(2), test_tab(3)];
+        tabs[0].stats = Some("up".into());
+        tabs[2].host.address = "alias".into();
+        Tab::choose_pollers(&mut tabs);
+        assert!(tabs[0].polling && !tabs[1].polling && tabs[2].polling);
+        assert_eq!(tabs[1].stats.as_deref(), Some("up"));
+        for t in &mut tabs { t.far = Some(("there".into(), vec![])); }
+        tabs.swap(0, 1);
+        Tab::choose_pollers(&mut tabs);
+        assert!(!tabs[0].polling && tabs[1].polling && !tabs[2].polling);
+        tabs.remove(1);
+        Tab::choose_pollers(&mut tabs);
+        assert!(tabs[0].polling && !tabs[1].polling);
+    }
+
+    #[test]
+    fn on_disconnect_only_the_peers_receipt_counts() {
+        for delivered in [false, true] {
+            let mut tabs = [test_tab(1), test_tab(2)];
+            Tab::choose_pollers(&mut tabs);
+            let mut here = chat::Chat::load(None);
+            let mut there = chat::Chat::load(None);
+            for text in ["first", "second", "third"] {
+                let line = here.line("here", "a", true, chat::Kind::Say, "", text);
+                here.add(line);
+            }
+            let log = there.swap(0, 0, None).log;
+            let batch = here.swap(0, 2, Some((&log, 0)));
+            let count = if delivered { 2 } else { 1 };
+            for line in &here.lines[..count] { there.add(line.clone()); }
+            there.answer(&here.swap(0, count, Some((&log, 0))), "here").unwrap();
+            tabs[0].waiting.insert(7, Waiting::Chat(2, vec![]));
+            tabs[0].state = State::Closed("lost".into());
+            tabs[1].chat_far = FarLog::Known { log, has: batch.to, got: 9 };
+            Tab::choose_pollers(&mut tabs);
+            let t = &mut tabs[1];
+            assert!(t.polling && matches!(t.chat_far, FarLog::Unknown));
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            t.conn.cmd = tx;
+            t.poll(Instant::now(), &here, "here", true);
+            let Cmd::Exec {id, command} = rx.try_recv().unwrap() else { panic!("missing probe") };
+            let probe = chat::Swap::find(&command).unwrap();
+            assert_eq!((probe.from, probe.to, probe.of.as_str()), (0, 0, "-"));
+            let waiting = t.waiting.remove(&id).unwrap();
+            assert!(matches!(waiting, Waiting::Chat(0, _)));
+            let (ack, _) = there.answer(&probe, "here").unwrap();
+            let reply = format!("0 there - - - {}\n", ack.write());
+            t.answered(waiting, true, chat::hex(reply.as_bytes()), vec![], &egui::Context::default());
+            let FarLog::Known { has, got, .. } = &t.chat_far else { panic!("missing receipt") };
+            assert_eq!(*got, 0);
+            assert_eq!(here.after(*has), count);
+            let Cmd::Exec { command, .. } = rx.try_recv().unwrap() else { panic!("missing stats") };
+            assert!(chat::Swap::find(&command).is_none());
+            t.poll(Instant::now() + Duration::from_secs(1), &here, "here", true);
+            let Cmd::Exec { command, .. } = rx.try_recv().unwrap() else { panic!("missing continuation") };
+            let swap = chat::Swap::find(&command).unwrap();
+            assert_eq!((swap.from, swap.to), (ack.had, 3));
+            let hex = command.split_once("chat-sync 0 ").unwrap().1.split_whitespace().next().unwrap();
+            let text = String::from_utf8(chat::unhex(hex).unwrap()).unwrap();
+            for line in text.lines() { assert!(there.add(chat::Line::read(line).unwrap())); }
+            assert!(there.lines == here.lines);
+        }
+    }
 
     #[test]
     fn settings_that_wait_for_the_next_start_are_named() {
