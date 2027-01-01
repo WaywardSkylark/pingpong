@@ -4424,11 +4424,21 @@ impl Model {
             // to the one who sent it (posted, it stood in the chat as said, and showed twice once the
             // sender corrected it)
             if !human {
-                let why = if !self.cfg.settings.agent_orders { Some(format!("orders between agents are turned off in Settings: {from}'s wasn't passed on")) } else { self.chat.refused(&l) };
-                if let Some(why) = why {
-                    // (never silent: the person sees whose message didn't go on, why, and how it began)
-                    self.chat_note(&format!("{from}'s message to {name} wasn't passed on: {why}. It began: \"{}\"", chat::task_gist(text, 80)));
-                    result = result.and(Err(why));
+                let refusal = if !self.cfg.settings.agent_orders {
+                    Some((format!("orders between agents are turned off in Settings: {from}'s wasn't passed on"), false))
+                } else {
+                    self.chat.refusal(&l)
+                };
+                if let Some((why, limited)) = refusal {
+                    let note = format!("{from}'s message to {name} wasn't passed on: {why}. It began: \"{}\"", chat::task_gist(text, 80));
+                    if !limited || !self.chat.lines.iter().rev().any(|l| l.from == "pingpong" && l.text == note) {
+                        self.chat_note(&note);
+                    }
+                    // A permanent refusal takes precedence over a temporary one for a multi-tag message.
+                    if !limited || result.is_ok() {
+                        let prefix = if limited { crate::control::LIMITED } else { crate::control::REFUSED };
+                        result = Err(format!("{prefix}{why}"));
+                    }
                     continue;
                 }
             }
@@ -9283,6 +9293,17 @@ mod tests {
         two_agents_on_one_file_hear_of_it(&mut m);
         the_lead_answers_only_what_a_rule_leaves_to_it(&mut m);
         task_views_follow_the_log(&mut m);
+        m.cfg.settings.agent_orders = true;
+        for _ in 0..chat::ORDERS_A_MINUTE {
+            let l = m.chat.line("desk", "wren", false, chat::Kind::Order, "kite", "work");
+            m.chat.add(l);
+        }
+        let count = m.chat.lines.len();
+        for _ in 0..2 {
+            let why = m.chat_say("wren", false, "kite", "later").unwrap_err();
+            assert!(why.starts_with(crate::control::LIMITED));
+        }
+        assert_eq!(m.chat.lines.len(), count + 1, "one note across retries");
     }
 
     // In the isolated window above, a clock refresh must reuse the history,

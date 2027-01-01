@@ -3891,6 +3891,11 @@ impl Chat {
 
     /// Why an agent's order (already in the conversation) isn't carried out, if it isn't.
     pub fn refused(&self, order: &Line) -> Option<String> {
+        self.refusal(order).map(|(why, _)| why)
+    }
+
+    /// The reason and whether to try again after a minute.
+    pub(crate) fn refusal(&self, order: &Line) -> Option<(String, bool)> {
         if order.human || order.kind != Kind::Order {
             return None;
         }
@@ -3914,11 +3919,11 @@ impl Chat {
         } };
         // (answering one who gave it an order isn't handing work on)
         if let Some(last) = holding.last().filter(|_| !holding.iter().any(|t| t.from == order.to)) {
-            return Some(format!("{} is on an order from {}, so it can't give orders until you address it yourself", order.from, last.from));
+            return Some((format!("{} is on an order from {}, so it can't give orders until you address it yourself", order.from, last.from), false));
         }
         let recent = before.iter().filter(|l| !l.human && l.kind == Kind::Order && l.time + 60 > order.time).count();
         if recent >= ORDERS_A_MINUTE {
-            return Some(format!("more than {ORDERS_A_MINUTE} orders between agents in a minute: this one from {} wasn't passed on (don't send it again in a loop: wait a minute, once)", order.from));
+            return Some((format!("more than {ORDERS_A_MINUTE} orders between agents in a minute: this one from {} wasn't passed on (don't send it again in a loop: wait a minute, once)", order.from), true));
         }
         None
     }
@@ -8653,6 +8658,7 @@ mod tests {
         }
         let over = line(&mut chat, "a", false, Kind::Order, "b");
         assert!(chat.refused(&over).unwrap().contains("in a minute"));
+        assert!(matches!(chat.refusal(&over), Some((_, true))));
     }
 
     #[test]

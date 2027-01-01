@@ -227,6 +227,8 @@ struct Pending {
     messages: std::collections::VecDeque<String>,
     answers: std::collections::VecDeque<String>,
     down: bool,
+    #[serde(default)]
+    limited_until: u64,
 }
 
 impl Pending {
@@ -264,9 +266,18 @@ impl Pending {
         }
     }
 
-    fn flush(&mut self, path: &std::path::Path, name: &str) {
+    fn flush(&mut self, path: &std::path::Path, now: u64, mut send: impl FnMut(&str) -> Option<i32>) {
         while let Some(text) = self.answers.front() {
-            if !say(name, text) { break; }
+            if now < self.limited_until { break; }
+            match send(text) {
+                Some(0 | crate::control::SAY_REFUSED) => self.limited_until = 0,
+                Some(crate::control::SAY_LIMITED) => {
+                    self.limited_until = now + 60;
+                    self.keep(path);
+                    break;
+                }
+                _ => break,
+            }
             self.answers.pop_front();
             self.keep(path);
         }
@@ -279,12 +290,16 @@ pub(crate) fn pending_path(name: &str) -> std::path::PathBuf {
 
 /// Says it as the agent: by the session's name when there is one (it follows a rename, which the
 /// name on this command's own line can't), else as `name`.
-fn say(name: &str, text: &str) -> bool {
-    let me = std::env::current_exe().unwrap_or_else(|_| "pingpong".into());
+fn say(name: &str, text: &str) -> Option<i32> {
+    // After an upgrade current_exe() can end in " (deleted)" on Linux.
+    #[cfg(target_os = "linux")]
+    let me = "/proc/self/exe";
+    #[cfg(not(target_os = "linux"))]
+    let me = std::env::current_exe().ok()?;
     let who = crate::chat::own_name().unwrap_or_else(|| name.to_string());
-    let Ok(mut child) = Command::new(me).args(["--from", &who, "say", "--stdin"]).stdin(Stdio::piped()).stdout(Stdio::null()).spawn() else { return false };
+    let mut child = Command::new(me).args(["--from", &who, "say", "--stdin"]).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().ok()?;
     let sent = child.stdin.take().is_some_and(|mut input| input.write_all(text.as_bytes()).is_ok());
-    child.wait().is_ok_and(|s| s.success()) && sent
+    child.wait().ok()?.code().filter(|_| sent)
 }
 
 /// Reads what's typed in, on a thread of its own: each line goes on, and an Esc (how `pingpong stop`
@@ -358,7 +373,7 @@ pub fn run(name: &str, command: &[String]) -> i32 {
     loop {
         if !pending.answers.is_empty() && Instant::now() >= resend {
             let path = pending_path(&who());
-            pending.flush(&path, name);
+            pending.flush(&path, crate::chat::now(), |text| say(name, text));
             resend = Instant::now() + Duration::from_secs(5);
         }
         let raw = if !pending.messages.is_empty() && (!pending.down || Instant::now() >= retry) {
@@ -461,6 +476,26 @@ pub fn run(name: &str, command: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refusal_is_final_but_a_missing_window_is_retried() {
+        let path = std::env::temp_dir().join(crate::control::token());
+        let mut p = Pending::default();
+        p.answers.extend(["refused".to_owned(), "next".to_owned()]);
+        let mut tried = Vec::new();
+        p.flush(&path, 1, |text| {
+            tried.push(text.to_owned());
+            Some(if text == "refused" { crate::control::SAY_REFUSED } else { 1 })
+        });
+        let mut p = Pending::load(&path).unwrap();
+        p.flush(&path, 1, |_| None);
+        p.flush(&path, 1, |_| Some(crate::control::SAY_LIMITED));
+        let mut p = Pending::load(&path).unwrap();
+        p.flush(&path, 60, |_| panic!("too soon"));
+        p.flush(&path, 61, |text| { tried.push(text.to_owned()); Some(0) });
+        assert_eq!(tried, ["refused", "next", "next"]);
+        assert!(!path.exists());
+    }
 
     #[test]
     fn a_report_starts_no_turn_and_a_message_does() {

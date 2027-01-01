@@ -629,6 +629,13 @@ fn load(words: &[String]) -> Result<(String, i32), String> {
     Ok(crate::load::shown(&machines()?, work, json))
 }
 
+// An explicit refusal has already been explained in the chat. Distinguish
+// it from losing contact with the window, including through the sandbox.
+pub(crate) const REFUSED: &str = "message refused: ";
+pub(crate) const SAY_REFUSED: i32 = 3;
+pub(crate) const LIMITED: &str = "minute limit: ";
+pub(crate) const SAY_LIMITED: i32 = 4;
+
 /// The command line. Returns the exit status.
 pub fn client(args: &[String]) -> i32 {
     let fail = |e: String| {
@@ -962,7 +969,12 @@ pub fn client(args: &[String]) -> i32 {
         }),
         "say" if args == ["say", "--stdin"] => {
             let mut text = String::new();
-            std::io::stdin().read_to_string(&mut text).map_err(|e| e.to_string()).and_then(|_| call("post", "say", format!("{from}\n\n{text}").as_bytes()))
+            let reply = std::io::stdin().read_to_string(&mut text).map_err(|e| e.to_string()).and_then(|_| call("post", "say", format!("{from}\n\n{text}").as_bytes()));
+            if let Err(e) = &reply && (e.starts_with(REFUSED) || e.starts_with(LIMITED)) {
+                eprintln!("pingpong: {e}");
+                return if e.starts_with(LIMITED) { SAY_LIMITED } else { SAY_REFUSED };
+            }
+            reply
         }
         "say" if report.is_some() => match report.as_deref().and_then(local_file) {
             Some(path) => call("report", "", format!("{from}\n{}\n{}", path.display(), args[1..].join(" ")).as_bytes()),

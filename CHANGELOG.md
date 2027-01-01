@@ -1,5 +1,11 @@
 # Changes
 
+## 0.17.7 (1 January 2027)
+
+- Agents can report to the lead while working on another agent's order.
+- Archiving old messages keeps open tasks and their assignments intact.
+- Refused answers stay on the agent's screen without repeated chat notices.
+
 ## 0.17.6 (1 January 2027)
 
 - A long chat no longer keeps a processor core busy: the list of open tasks is worked out once per new

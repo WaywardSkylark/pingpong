@@ -296,7 +296,7 @@ mod on_linux {
         }
         let who = crate::chat::own_name().unwrap_or_else(|| name.to_string());
         // (from /: git isn't to run out here on a repository the agent can write in)
-        let mut child = Command::new(std::env::current_exe()?).args(["--from", &who]).args(args).current_dir("/").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+        let mut child = Command::new("/proc/self/exe").args(["--from", &who]).args(args).current_dir("/").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
         let (mut input, mut out, mut err) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
         let child = std::sync::Mutex::new(child);
         std::thread::scope(|t| {
