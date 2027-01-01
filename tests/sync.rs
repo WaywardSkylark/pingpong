@@ -309,3 +309,67 @@ fn a_new_machine_gets_the_recent_past_and_what_still_holds() {
     tab.settle(&mut a, &mut b);
     assert_eq!(b.texts().last(), Some(&"later"));
 }
+
+#[test]
+fn archiving_on_one_machine_keeps_numbers_and_jobs_through_a_swap() {
+    let (mut a, mut b) = (Machine::new("archive", "desk"), Machine::new("archive", "laptop"));
+    a.say("old here");
+    b.say("old there");
+    let old = a.clock;
+    let mut put = |kind: Kind, text: &str| {
+        let l = a.chat.line("desk", "you@desk", true, kind, "sam", text);
+        assert!(a.chat.add(Line { time: old, ..l.clone() }));
+        l.id
+    };
+    for kind in [Kind::Topic, Kind::Post, Kind::Mark, Kind::Edit, Kind::Category, Kind::Board, Kind::Rename,
+                 Kind::Lead, Kind::Model, Kind::Claim, Kind::Queue, Kind::Every, Kind::Remind] {
+        let id = put(kind, "keep");
+        if matches!(kind, Kind::Every | Kind::Remind) { put(Kind::Got, &id); }
+    }
+    put(Kind::Got, "obsolete");
+    a.clock += 1;
+    a.say("at the boundary");
+    Tab::default().settle(&mut a, &mut b);
+    let mut leaving = String::new();
+    let mut expected = Vec::new();
+    for (i, l) in a.chat.lines.iter().enumerate() {
+        let n = a.chat.swap(0, i + 1, None).to;
+        if l.text.starts_with("old ") || l.text == "obsolete" {
+            leaving.push_str(&format!("#{n}\n{}\n", l.write()));
+        } else {
+            expected.push((n, l.clone()));
+        }
+    }
+    let archive = a.log.with_file_name("chat-archive.log");
+    a.clock += 48 * 3600;
+    b.clock = a.clock;
+    for _ in 0..2 {
+        a.chat = Chat::for_window(a.log.clone(), a.clock);
+        assert_eq!(std::fs::read_to_string(&archive).unwrap(), leaving);
+        assert_eq!(a.chat.lines.len(), expected.len());
+        for (i, (seq, l)) in expected.iter().enumerate() {
+            assert_eq!(a.chat.swap(0, i + 1, None).to, *seq);
+            assert_eq!(&a.chat.lines[i], l);
+        }
+    }
+    let mut tab = Tab::default();
+    tab.settle(&mut a, &mut b);
+    assert_eq!(tab.carried, 0);
+    a.say("new here");
+    b.say("new there");
+    tab.settle(&mut a, &mut b);
+    assert_eq!(a.of("laptop"), ["new there"]);
+    assert_eq!(b.of("laptop"), ["old there", "new there"]);
+    assert_eq!(b.of("desk").last(), Some(&"new here"));
+}
+
+#[test]
+fn an_unwritable_archive_leaves_the_live_log_whole() {
+    let mut a = Machine::new("archive-error", "desk");
+    a.say("still here");
+    let before = std::fs::read(&a.log).unwrap();
+    std::fs::create_dir(a.log.with_file_name("chat-archive.log")).unwrap();
+    a.chat = Chat::for_window(a.log.clone(), a.clock + 48 * 3600 + 1);
+    assert_eq!(a.texts(), ["still here"]);
+    assert_eq!(std::fs::read(&a.log).unwrap(), before);
+}

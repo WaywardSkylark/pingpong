@@ -3554,6 +3554,15 @@ pub struct Chat {
 impl Chat {
     /// The conversation so far, from its file (None: kept in memory only).
     pub fn load(path: Option<PathBuf>) -> Chat {
+        Self::read(path, None)
+    }
+
+    /// Only the first window on a settings folder may shorten its log.
+    pub fn for_window(path: PathBuf, now: u64) -> Chat {
+        Self::read(Some(path), (!duplicate_window()).then_some(now))
+    }
+
+    fn read(path: Option<PathBuf>, archive_at: Option<u64>) -> Chat {
         let mut chat = Chat { lines: Vec::new(), seqs: Vec::new(), next: 1, kept: 0, log: String::new(), had: Default::default(), seen: HashSet::new(), path: None, count: 0 };
         let text = path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
         let state = path.as_ref().and_then(|p| std::fs::read_to_string(p.with_extension("seq")).ok()).unwrap_or_default();
@@ -3565,26 +3574,95 @@ impl Chat {
         let first = text.lines().find_map(marker);
         let unmarked = text.lines().take_while(|l| marker(l).is_none()).filter(|l| Line::read(l).is_some()).count() as u64;
         chat.next = first.map_or(1, |n| n.saturating_sub(unmarked).max(1));
+        let mut understood = true;
         for l in text.lines() {
             if let Some(n) = marker(l) {
                 // (a number again: a second window wrote here too. What follows is new to the others)
                 chat.next = if n < chat.next { chat.next.max(chat.kept + 1) } else { n };
             } else if let Some(line) = Line::read(l) {
                 chat.take(line);
+            } else if !l.is_empty() {
+                // Don't rewrite a log with a damaged line or a newer kind we don't know.
+                understood = false;
             }
         }
         chat.path = path;
         if let Some(dir) = chat.path.as_ref().and_then(|p| p.parent()) {
             let _ = std::fs::create_dir_all(dir);
         }
-        if first.is_none() && !chat.lines.is_empty() {
-            let _ = chat.append(&format!("#{}\n", chat.next));
-        }
+        let end = chat.next;
         chat.kept = chat.kept.max(chat.next - 1);
         chat.next = chat.kept + 1;
         // (a log's id holds from the first time it's read)
         chat.save_seq();
+        if let Some(now) = archive_at.filter(|_| understood) {
+            match chat.archive(&text, now) {
+                Ok(true) => return chat,
+                Ok(false) => {}
+                Err(e) => eprintln!("Could not archive the chat, keeping it in full: {e}"),
+            }
+        }
+        if first.is_none() && !chat.lines.is_empty() {
+            let _ = chat.append(&format!("#{end}\n"));
+        }
         chat
+    }
+
+    // Only replace the live log once both the survivors and the departing lines are on disk.
+    // Keep each surviving number and the high-water mark even if the last lines went.
+    fn archive(&mut self, original: &str, now: u64) -> std::io::Result<bool> {
+        use std::fs::{self, OpenOptions};
+        use std::io::Read;
+        let Some(path) = &self.path else { return Ok(false) };
+        let jobs = self.jobs();
+        let keep: Vec<bool> = self.lines.iter().map(|l| !old_talk(l, now, &jobs)).collect();
+        if keep.iter().all(|k| *k) { return Ok(false); }
+
+        let mut log = fs::File::open(path)?;
+        log.lock()?;
+        let mut current = String::new();
+        log.read_to_string(&mut current)?;
+        if current != original { return Ok(false); }
+
+        let part = path.with_extension(format!("log.{}.part", crate::control::token()));
+        let mut options = OpenOptions::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut out = std::io::BufWriter::new(options.write(true).create_new(true).open(&part)?);
+        let replace = || -> std::io::Result<()> {
+            for ((n, l), stays) in self.seqs.iter().zip(&self.lines).zip(&keep) {
+                if *stays { writeln!(out, "#{n}\n{}", l.write())?; }
+            }
+            writeln!(out, "#{}", self.next)?;
+            out.flush()?;
+            out.get_ref().sync_all()?;
+            drop(out);
+
+            let file = options.create_new(false).create(true).append(true).open(path.with_file_name("chat-archive.log"))?;
+            let mut archive = std::io::BufWriter::new(file);
+            for ((n, l), stays) in self.seqs.iter().zip(&self.lines).zip(&keep) {
+                if !*stays { writeln!(archive, "#{n}\n{}", l.write())?; }
+            }
+            archive.flush()?;
+            archive.get_ref().sync_all()?;
+            fs::rename(&part, path)
+        };
+        if let Err(e) = replace() {
+            let _ = fs::remove_file(part);
+            return Err(e);
+        }
+        let mut stays = keep.iter();
+        self.lines.retain(|_| *stays.next().unwrap());
+        let mut stays = keep.iter();
+        self.seqs.retain(|_| *stays.next().unwrap());
+        Ok(true)
+    }
+
+    fn jobs(&self) -> HashSet<&str> {
+        self.lines.iter().filter(|l| matches!(l.kind, Kind::Every | Kind::Remind)).map(|l| l.id.as_str()).collect()
     }
 
     fn append(&self, text: &str) -> std::io::Result<()> {
@@ -3651,12 +3729,10 @@ impl Chat {
         let lacking = theirs.iter().find(|(_, id)| !self.seen.contains(*id) && !id.starts_with(&own));
         let had = lacking.map_or(theirs.last().map_or(0, |(n, _)| *n), |(n, _)| n - 1);
         let mut skip: HashSet<String> = theirs.iter().map(|(_, id)| id.to_string()).collect();
-        let jobs: HashSet<&str> = self.lines.iter().filter(|l| matches!(l.kind, Kind::Every | Kind::Remind)).map(|l| l.id.as_str()).collect();
+        let jobs = self.jobs();
         let mut left = 0;
         for l in &self.lines[..self.lines.len().saturating_sub(FIRST_LINES)] {
-            let talk = matches!(l.kind, Kind::Say | Kind::Order | Kind::Stop | Kind::Kill | Kind::Got | Kind::Read | Kind::Ask | Kind::Answer | Kind::File | Kind::Done | Kind::Blocked | Kind::Clip | Kind::Open);
-            // (the Got line that ends a job stays with it, or the job would run again)
-            if talk && l.time + FIRST_SECS < now && !(l.kind == Kind::Got && jobs.contains(l.text.as_str())) && skip.insert(l.id.clone()) {
+            if old_talk(l, now, &jobs) && skip.insert(l.id.clone()) {
                 left += 1;
             }
         }
@@ -3825,6 +3901,17 @@ pub fn sync_answer(text: &str) -> Option<String> {
 /// shell gets the command as one word, of 128 KB at most on Linux.
 pub fn sync_limits(windows: bool) -> (usize, usize) {
     if windows { (2800, 5000) } else { (40_000, usize::MAX) }
+}
+
+// Archiving and a first swap agree on what lasts. Keep each job's Got line
+// with it, or a reminder could fire twice and a stopped job start again.
+fn old_talk(l: &Line, now: u64, jobs: &HashSet<&str>) -> bool {
+    now.saturating_sub(l.time) > FIRST_SECS && match l.kind {
+        Kind::Got => !jobs.contains(l.text.trim()),
+        Kind::Say | Kind::Order | Kind::Stop | Kind::Kill | Kind::Read | Kind::Ask | Kind::Answer
+        | Kind::File | Kind::Done | Kind::Blocked | Kind::Clip | Kind::Open => true,
+        _ => false,
+    }
 }
 
 /// Talk older than this isn't sent to a machine met for the first time, but for the last FIRST_LINES lines.

@@ -1768,7 +1768,7 @@ impl Model {
             running_rx: watch_running(cc.egui_ctx.clone()),
             running: running::Report::default(),
             chat: {
-                let mut chat = chat::Chat::load(Some(config::path().with_file_name("chat.log")));
+                let mut chat = chat::Chat::for_window(config::path().with_file_name("chat.log"), chat::now());
                 chat::files_cleanup(&chat::files_dir(), chat::FILE_DAYS, &chat.lines);
                 // the old board (two boxes) becomes the forum once, the first time there are no threads
                 // (the same lines on both machines: they're taken once)
