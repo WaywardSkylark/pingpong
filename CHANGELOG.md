@@ -1,5 +1,11 @@
 # Changes
 
+## 0.17.8 (1 January 2027)
+
+- On Windows the window reuses one WSL process for regular checks when Python 3 is available.
+- Tabs on the same machine share chat and status checks. After a quiet minute, chat checks
+  run every six seconds. Sending a message still triggers an immediate exchange.
+
 ## 0.17.7 (1 January 2027)
 
 - Agents can report to the lead while working on another agent's order.

@@ -7774,6 +7774,8 @@ impl Tab {
                         self.far = (!machine.is_empty()).then_some((machine, agents));
                         // (an older pingpong with fewer lines than it had: its log was cut short and it
                         // started again, so its lines are asked for from the first)
+                        // Follow the initial receipt probe with the actual exchange.
+                        if matches!(self.chat_far, FarLog::Unknown) { self.chat_at = None }
                         self.chat_got = if swap.is_none() && total >= self.chat_got { total } else { 0 };
                         self.chat_sent = if swap.is_none() { sent } else { 0 };
                         self.chat_skip.extend(ahead);
@@ -8125,7 +8127,7 @@ impl Tab {
 
     fn poll(&mut self, now: Instant, all: &chat::Chat, me: &str, share: bool) {
         let chat = &all.lines[..];
-        // the chat: a new line of ours goes at once, and theirs are asked for every couple of seconds
+        // A new line goes straight out, even when the other side is being asked less often.
         // (lines that came from the machine at the other end needn't go back to it)
         let theirs = self.far.as_ref().map(|(m, _)| format!("{m}-"));
         let mut from = match &self.chat_far {
@@ -8141,7 +8143,8 @@ impl Tab {
         }
         // (after a failure chat_at is in the future, which makes `since` zero: nothing is hurried then)
         let since = self.chat_at.map(|t| now.saturating_duration_since(t));
-        let due = since.is_none_or(|d| d > Duration::from_secs(2) || (from < chat.len() && d > Duration::from_millis(150)));
+        let active = chat.iter().rev().find(|l| !l.kind.hidden()).is_some_and(|l| chat::now().abs_diff(l.time) < 60);
+        let due = since.is_none_or(|d| d >= Duration::from_secs(if active { 2 } else { 6 }) || (from < chat.len() && d >= Duration::from_millis(150)));
         // (a staging window's, or a second window's on this computer, stays its own: see chat::isolation)
         if self.chat_in.is_empty() && self.chat_held.is_empty() && self.os.is_some() && due && share && !self.waiting.values().any(|w| matches!(w, Waiting::Chat(..))) {
             self.chat_at = Some(now);
@@ -8215,7 +8218,7 @@ impl Tab {
             self.ask_server(Waiting::Chat(end, ahead), |id| Cmd::Exec { id, command });
         }
         if let Some(os) = &self.os {
-            let due = self.stats_at.is_none_or(|t| now.duration_since(t) > Duration::from_secs(10));
+            let due = self.stats_at.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(if os == "Windows" { 60 } else { 10 }));
             if due && !self.waiting.values().any(|w| matches!(w, Waiting::Stats)) {
                 self.stats_at = Some(now);
                 let command = if os == "Windows" { ssh::powershell(WINDOWS_STATS_SCRIPT) } else { UNIX_STATS.to_string() };
@@ -9159,6 +9162,31 @@ mod tests {
         t.state = State::Connected;
         t.os = Some("Linux".into());
         t
+    }
+
+    #[test]
+    fn quiet_windows_polling_still_sends_a_new_line_promptly() {
+        let now = Instant::now();
+        let mut chat = chat::Chat::load(None);
+        let line = chat.line("here", "a", true, chat::Kind::Say, "", "hello");
+        chat.add(line);
+        let mut check = |ms, sent, age, expected: (bool, bool)| {
+            let mut t = test_tab(1);
+            t.os = Some("Windows".into());
+            t.chat_at = Some(now);
+            t.stats_at = Some(now);
+            t.chat_far = FarLog::Index;
+            t.chat_sent = sent;
+            chat.lines[0].time = chat::now() - age;
+            t.poll(now + Duration::from_millis(ms), &chat, "here", true);
+            assert_eq!((t.waiting.values().any(|w| matches!(w, Waiting::Chat(..))), t.waiting.values().any(|w| matches!(w, Waiting::Stats))), expected);
+        };
+        check(150, 0, 90, (true, false));
+        check(2000, 1, 30, (true, false));
+        check(5999, 1, 60, (false, false));
+        check(6000, 1, 90, (true, false));
+        check(59999, 1, 90, (true, false));
+        check(60000, 1, 90, (true, true));
     }
 
     #[test]

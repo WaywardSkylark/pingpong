@@ -22,7 +22,7 @@ These pages are for someone who uses pingpong. How to build it and how the code 
 | [Security](security.md) | What pingpong exposes, what protects it, safe setup, reporting a problem |
 | [For developers](developers.md) | Building, the staging window, tests, scripting and the code |
 
-These pages describe pingpong 0.17.7.
+These pages describe pingpong 0.17.8.
 
 ## Off until you turn it on
 
