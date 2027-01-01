@@ -1730,6 +1730,10 @@ pub fn stuck_reason(task: &Task, last: u64, now: u64, working: bool, quiet: u64)
 /// oldest first, with its last activity and whether it's stuck. `working`: the agents busy now;
 /// `quiet`: how long an idle agent's silence makes a taken task stuck. (One pass over the lines.)
 pub fn open_tasks(lines: &[Line], now: u64, running: &[(String, String)], working: &[String], quiet: u64) -> Vec<OpenTask> {
+    open_from(lines, &tasks(lines), now, running, working, quiet)
+}
+
+pub(crate) fn open_from(lines: &[Line], all: &[Task], now: u64, running: &[(String, String)], working: &[String], quiet: u64) -> Vec<OpenTask> {
     let mut said: std::collections::HashMap<&str, u64> = std::collections::HashMap::new();
     let mut got: std::collections::HashMap<&str, u64> = std::collections::HashMap::new();
     for l in lines {
@@ -1744,8 +1748,7 @@ pub fn open_tasks(lines: &[Line], now: u64, running: &[(String, String)], workin
             got.insert(l.text.as_str(), l.time);
         }
     }
-    tasks(lines)
-        .into_iter()
+    all.iter()
         .filter(|t| t.state.open())
         .filter_map(|task| {
             let machine = running.iter().find(|(_, a)| *a == task.agent)?.0.clone();
@@ -1755,8 +1758,8 @@ pub fn open_tasks(lines: &[Line], now: u64, running: &[(String, String)], workin
                 TaskState::Given => task.time,
                 _ => [Some(task.time), said.get(task.agent.as_str()).copied(), got.get(task.id.as_str()).copied()].into_iter().flatten().max().unwrap_or(task.time),
             };
-            let stuck = stuck_reason(&task, last, now, working.contains(&task.agent), quiet);
-            Some(OpenTask { task, machine, last, stuck })
+            let stuck = stuck_reason(task, last, now, working.contains(&task.agent), quiet);
+            Some(OpenTask { task: task.clone(), machine, last, stuck })
         })
         .collect()
 }
@@ -2273,14 +2276,18 @@ pub fn expired_words(tasks: &[Task], queue: &[Ready], task_days: u64, queue_days
 /// The taken tasks whose agent isn't running anywhere (`gone`: each such agent, and since when) for
 /// `wait` seconds: free for another. Once it's abandoned, a task isn't listed for this any more.
 pub fn free_tasks(lines: &[Line], now: u64, gone: &std::collections::HashMap<String, u64>, wait: u64) -> Vec<OpenTask> {
+    if gone.is_empty() { return Vec::new(); }
+    free_from(lines, &tasks(lines), now, gone, wait)
+}
+
+pub(crate) fn free_from(lines: &[Line], all: &[Task], now: u64, gone: &std::collections::HashMap<String, u64>, wait: u64) -> Vec<OpenTask> {
     if gone.is_empty() {
         return Vec::new();
     }
-    let all = tasks(lines);
-    let last = last_on(lines, &all);
-    all.into_iter()
+    let last = last_on(lines, all);
+    all.iter()
         .filter(|t| matches!(t.state, TaskState::Taken | TaskState::Blocked(..)) && gone.get(&t.agent).is_some_and(|since| now.saturating_sub(*since) >= wait))
-        .map(|task| OpenTask { machine: String::new(), last: last.get(&task.id).copied().unwrap_or(task.time), stuck: Some(format!("free: {} isn't running (pingpong reassign {} NAME)", task.agent, task.id)), task })
+        .map(|task| OpenTask { machine: String::new(), last: last.get(&task.id).copied().unwrap_or(task.time), stuck: Some(format!("free: {} isn't running (pingpong reassign {} NAME)", task.agent, task.id)), task: task.clone() })
         .filter(|o| now.saturating_sub(o.last) <= STALE_SECS)
         .collect()
 }

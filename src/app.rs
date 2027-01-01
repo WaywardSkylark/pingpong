@@ -1194,10 +1194,10 @@ pub struct Model {
     want_start_agent: bool,
     /// pingpong input acted on this machine within LOCK_SECONDS: clicks and keys are dropped.
     input_locked: bool,
-    /// The request bar in the top bar (see progress_now): what it shows, when that was worked out, and
+    /// The request bar in the top bar (see progress_now): what it shows, the log length it covers, and
     /// the request and parts last seen, with how many parts were added lately.
     progress: Option<chat::Progress>,
-    progress_at: Option<Instant>,
+    progress_len: usize,
     progress_seen: Option<(String, usize, Option<(usize, Instant)>)>,
     /// The side panel's Stuck list shows all its tasks, not only the first STUCK_SHOWN.
     stuck_all: bool,
@@ -1273,6 +1273,9 @@ pub struct Model {
 struct Derived {
     /// How many lines it was worked out from.
     len: usize,
+    // Task history depends only on the append-only log. The clock and which
+    // agents are working still affect the open list on every refresh.
+    tasks: std::sync::OnceLock<Vec<chat::Task>>,
     threads: Vec<chat::Thread>,
     /// The orders that reached their agent, by the order's id: who they reached.
     reached: HashMap<String, String>,
@@ -1846,7 +1849,7 @@ impl Model {
             want_start_agent: false,
             input_locked: false,
             progress: None,
-            progress_at: None,
+            progress_len: 0,
             progress_seen: None,
             stuck_all: false,
         };
@@ -2349,12 +2352,16 @@ impl Model {
     /// Every open task of a running agent, with when it last moved and whether it's stuck (see
     /// chat::open_tasks): what status, pingpong tasks, the Agents strip and the Stuck list show.
     fn open_tasks(&self) -> Vec<chat::OpenTask> {
+        self.open_from(&chat::tasks(&self.chat.lines))
+    }
+
+    fn open_from(&self, tasks: &[chat::Task]) -> Vec<chat::OpenTask> {
         let running = self.all_agents();
         // (a program, like the chatbot, has no tasks to be stuck on: see chat::programs)
         let working = self.working();
-        let mut open = chat::open_tasks(&self.chat.lines, chat::now(), &running, &working, self.cfg.settings.health_minutes.max(1) * 60);
+        let mut open = chat::open_from(&self.chat.lines, tasks, chat::now(), &running, &working, self.cfg.settings.health_minutes.max(1) * 60);
         open.retain(|o| !answered_long_ago(o, chat::now()));
-        open.extend(chat::free_tasks(&self.chat.lines, chat::now(), &self.gone, self.cfg.settings.health_minutes.max(1) * 60));
+        open.extend(chat::free_from(&self.chat.lines, tasks, chat::now(), &self.gone, self.cfg.settings.health_minutes.max(1) * 60));
         open
     }
 
@@ -2441,14 +2448,13 @@ impl Model {
         self.derived.clone()
     }
 
-    /// The open tasks for drawing: worked out again at most every two seconds, not every frame.
-    /// The team's progress on the request it's on (see chat::progress), worked out at most every two
-    /// seconds; and when the parts known grew, by how many, for a minute (so a bar that steps back says why).
+    /// Only new lines change the request. Keep the explanation of a growing
+    /// total for a minute, even if no more lines arrive.
     fn progress_now(&mut self) -> Option<(chat::Progress, Option<usize>)> {
-        let fresh = self.progress_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(2));
-        if fresh {
-            self.progress_at = Some(Instant::now());
-            self.progress = chat::progress(&chat::tasks(&self.chat.lines));
+        if self.progress_len != self.chat.lines.len() {
+            let d = self.derived();
+            self.progress_len = d.len;
+            self.progress = chat::progress(d.tasks.get_or_init(|| chat::tasks(&self.chat.lines)));
             if let Some(p) = &self.progress {
                 match &self.progress_seen {
                     Some((id, total, _)) if *id == p.id && p.total > *total => {
@@ -2456,19 +2462,15 @@ impl Model {
                         self.progress_seen = Some((p.id.clone(), p.total, Some((grew, Instant::now()))));
                     }
                     Some((id, _, _)) if *id == p.id => {
-                        if let Some((id, total, grew)) = self.progress_seen.as_mut() {
-                            let _ = id;
+                        if let Some((_, total, _)) = self.progress_seen.as_mut() {
                             *total = p.total;
-                            if grew.is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(60)) {
-                                *grew = None;
-                            }
                         }
                     }
                     _ => self.progress_seen = Some((p.id.clone(), p.total, None)),
                 }
             }
         }
-        let grew = self.progress_seen.as_ref().and_then(|(_, _, g)| g.map(|(n, _)| n));
+        let grew = self.progress_seen.as_ref().and_then(|(_, _, g)| g.filter(|(_, at)| at.elapsed() <= Duration::from_secs(60)).map(|(n, _)| n));
         self.progress.clone().map(|p| (p, grew))
     }
 
@@ -2479,7 +2481,8 @@ impl Model {
                 return list.clone();
             }
         }
-        let list = self.open_tasks();
+        let d = self.derived();
+        let list = self.open_from(d.tasks.get_or_init(|| chat::tasks(&self.chat.lines)));
         self.open_seen = Some((Instant::now(), self.chat.lines.len(), list.clone()));
         list
     }
@@ -9279,6 +9282,28 @@ mod tests {
         what_an_agent_can_do_is_written_once_and_shown(&mut m);
         two_agents_on_one_file_hear_of_it(&mut m);
         the_lead_answers_only_what_a_rule_leaves_to_it(&mut m);
+        task_views_follow_the_log(&mut m);
+    }
+
+    // In the isolated window above, a clock refresh must reuse the history,
+    // but even an immediate change to the log must reach the progress bar.
+    fn task_views_follow_the_log(m: &mut Model) {
+        m.chat = chat::Chat::load(None);
+        let put = |m: &mut Model, from: &str, to: &str| {
+            let l = m.chat.line("desk", from, from == "you@desk", chat::Kind::Order, to, "work");
+            assert!(m.chat.add(l));
+        };
+        put(m, "you@desk", "finch");
+        put(m, "finch", "robin");
+        let _ = m.open_tasks_now();
+        let before = m.derived();
+        assert!(before.tasks.get().is_some());
+        assert_eq!(m.progress_now().unwrap().0.total, 1);
+        m.open_seen = None;
+        let _ = m.open_tasks_now();
+        assert!(Arc::ptr_eq(&before, &m.derived()));
+        put(m, "finch", "sparrow");
+        assert_eq!(m.progress_now().unwrap().0.total, 2);
     }
 
     // Use the isolated window above. The remote order reaches a sleeping
