@@ -884,6 +884,10 @@ pub fn is_task(lines: &[Line], id: &str) -> bool {
 /// to that task. An agent's order to
 /// another while it is on a task is a part of that task (its parent: the giver's newest open one).
 pub fn tasks(lines: &[Line]) -> Vec<Task> {
+    task_history(lines, |_, _| {})
+}
+
+fn task_history(lines: &[Line], mut report: impl FnMut(&str, &str)) -> Vec<Task> {
     // (each line's sender and addressee by the names they go by now: a task given before a rename is
     // the renamed agent's, to take, block and close)
     let renames = renames(lines);
@@ -920,8 +924,10 @@ pub fn tasks(lines: &[Line]) -> Vec<Task> {
                 doer.insert(l.id.as_str(), to);
                 let counts = l.to != "all" && !l.to.is_empty() && (i > began || newest.get(l.to.as_str()) == Some(&i));
                 // (to the one who gave it the work, or to the lead, who hands all work out)
-                let back = !l.human && held.iter().any(|(_, d, g, closed)| *d == from && (*g == to || to == lead) && closed.is_none_or(|c| l.time <= c + REPORT_SECS));
-                if counts && !back && !programs.contains(to) && (l.human || !says_no_reply(&l.text)) {
+                let back = held.iter().find(|(_, d, g, closed)| !l.human && *d == from && (*g == to || to == lead) && closed.is_none_or(|c| l.time <= c + REPORT_SECS));
+                if let Some((id, ..)) = back {
+                    report(&l.id, id);
+                } else if counts && !programs.contains(to) && (l.human || !says_no_reply(&l.text)) {
                     let parent = if l.human { None } else { held.iter().rev().find(|(_, d, _, closed)| *d == from && closed.is_none()).map(|(id, ..)| id.to_string()) };
                     parents.insert(l.id.as_str(), parent);
                     held.push((l.id.as_str(), to, from, None));
@@ -3608,14 +3614,82 @@ impl Chat {
         chat
     }
 
+    // Replay needs its first Done, open orders, and the orders that explain
+    // retained reports. Otherwise a reply can turn into an order in reverse.
+    fn archive_keep(&self, now: u64) -> Vec<bool> {
+        use std::collections::HashMap;
+        let jobs = self.jobs();
+        let mut keep: Vec<_> = self.lines.iter().map(|l| !old_talk(l, now, &jobs)).collect();
+        if keep.iter().all(|k| *k) { return keep; }
+
+        let mut reports = HashMap::new();
+        let all = task_history(&self.lines, |reply, task| { reports.insert(reply.to_owned(), task.to_owned()); });
+        let open: HashSet<_> = all.iter().filter(|t| t.state.open()).map(|t| t.id.as_str()).collect();
+        let blocked: HashSet<_> = all.iter().filter(|t| matches!(t.state, TaskState::Blocked(..))).map(|t| t.id.as_str()).collect();
+        let mut needed = open.clone();
+        let first = self.lines.iter().position(|l| l.kind == Kind::Done).unwrap_or(self.lines.len());
+        if first < keep.len() { keep[first] = true; }
+
+        // Preserve the latest boss of each teammate, and the last words
+        // stale_by uses for an agent with work in hand, including renames.
+        let leader = self.lines.iter().rev().find(|l| l.kind == Kind::Lead && l.human).map(|l| &l.to);
+        let renames = renames(&self.lines);
+        let last = last_words(&self.lines);
+        let mut speaking: HashSet<_> = all.iter().filter(|t| t.state.open()).map(|t| t.agent.as_str()).collect();
+        let mut bosses = HashSet::new();
+        let mut newest = HashMap::new();
+        for (i, l) in self.lines.iter().enumerate().rev() {
+            if l.kind == Kind::Order {
+                newest.entry(&l.to).or_insert(i);
+                if (l.human || Some(&l.from) == leader) && bosses.insert(&l.to) { keep[i] = true; }
+            }
+            if matches!(l.kind, Kind::Say | Kind::Order | Kind::Ask | Kind::Blocked | Kind::Done) {
+                let who = now_named(&renames, &l.from, l.time);
+                if last.get(&who) == Some(&l.time) && speaking.remove(who.as_str()) { keep[i] = true; }
+            }
+        }
+        // The newest pre-Done order, an already satisfied --after, a
+        // closed parent or a recently closed task can still affect replay.
+        for t in &all {
+            if open.contains(t.id.as_str()) {
+                needed.extend(t.parent.as_deref());
+                needed.extend(after_of(&t.text));
+            }
+            if matches!(t.state, TaskState::Done(_, at) | TaskState::Failed(_, at) if now.saturating_sub(at) <= REPORT_SECS) {
+                needed.insert(&t.id);
+            }
+        }
+        // A surviving pre-Done non-task must not become its recipient's newest.
+        for (i, l) in self.lines[..first].iter().enumerate() {
+            if keep[i] && l.kind == Kind::Order { keep[newest[&l.to]] = true; }
+        }
+        for (i, l) in self.lines.iter().enumerate().rev().filter(|(_, l)| l.kind == Kind::Order) {
+            if keep[i] || needed.contains(l.id.as_str()) {
+                keep[i] = true;
+                needed.insert(&l.id);
+                if let Some(task) = reports.get(&l.id) { needed.insert(task); }
+            }
+        }
+        for (i, l) in self.lines.iter().enumerate() {
+            keep[i] |= match l.kind {
+                Kind::Done => read_done(&l.text).is_some_and(|(id, ..)| needed.contains(id.as_str())),
+                Kind::Got => open.contains(l.text.as_str()) || expired_in(l).any(|id| needed.contains(id))
+                    || crate::schedule::read_mark(l).is_some_and(|(id, _)| open.contains(id)),
+                Kind::Read => l.text.split_whitespace().any(|id| open.contains(id)),
+                Kind::Blocked => read_blocked(&l.text).is_some_and(|(id, _)| blocked.contains(id.as_str())),
+                _ => false,
+            };
+        }
+        keep
+    }
+
     // Only replace the live log once both the survivors and the departing lines are on disk.
     // Keep each surviving number and the high-water mark even if the last lines went.
     fn archive(&mut self, original: &str, now: u64) -> std::io::Result<bool> {
         use std::fs::{self, OpenOptions};
         use std::io::Read;
         let Some(path) = &self.path else { return Ok(false) };
-        let jobs = self.jobs();
-        let keep: Vec<bool> = self.lines.iter().map(|l| !old_talk(l, now, &jobs)).collect();
+        let keep = self.archive_keep(now);
         if keep.iter().all(|k| *k) { return Ok(false); }
 
         let mut log = fs::File::open(path)?;
@@ -8475,6 +8549,44 @@ mod tests {
         assert!(!dir.join("9-shot.png").exists() && dir.join(&stored).exists());
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&src);
+    }
+
+    #[test]
+    fn archiving_does_not_change_who_holds_work_or_can_report() {
+        let mut c = Chat::load(None);
+        tasks_began(&mut c);
+        line(&mut c, "you@desk", true, Kind::Lead, "lead");
+        let parent = line(&mut c, "lead", false, Kind::Order, "one");
+        let job = line(&mut c, "one", false, Kind::Order, "two");
+        let old = line(&mut c, "lead", false, Kind::Order, "peer");
+        close(&mut c, &old, "peer", true, now());
+        for (kind, text) in [(Kind::Got, job.id.clone()), (Kind::Read, parent.id.clone()), (Kind::Blocked, blocked_text(&job.id, "waiting"))] {
+            let l = c.line("desk", "two", false, kind, "", &text);
+            c.add(l);
+        }
+        let talk = line(&mut c, "other", false, Kind::Say, "");
+        let at = now() + FIRST_SECS + 10;
+        let mut report = c.line("desk", "one", false, Kind::Order, "lead", "ready");
+        report.time = at;
+        c.add(report);
+        let keep = c.archive_keep(at);
+        let mut d = Chat::load(None);
+        d.lines = c.lines.iter().zip(keep).filter(|(_, k)| *k).map(|(l, _)| l.clone()).collect();
+        assert!(!d.lines.iter().any(|l| l.id == talk.id));
+        let open = |c: &Chat| tasks(&c.lines).into_iter().filter(|t| t.state.open()).collect::<Vec<_>>();
+        let held = open(&d);
+        assert_eq!(held, open(&c));
+        assert_eq!(held.len(), 2);
+        assert_eq!(held[0].state, TaskState::Taken);
+        assert_eq!(held[1].parent.as_ref(), Some(&parent.id));
+        assert!(matches!(held[1].state, TaskState::Blocked(..)));
+        for from in ["lead", "one", "two", "peer"] {
+            for to in ["lead", "one", "two", "peer"] {
+                let mut next = c.line("desk", from, false, Kind::Order, to, "news");
+                next.time = at;
+                assert_eq!(d.refused(&next), c.refused(&next), "{from} to {to}");
+            }
+        }
     }
 
     #[test]
