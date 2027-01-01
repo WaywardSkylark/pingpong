@@ -1,5 +1,13 @@
 # Changes
 
+## 0.17.6 (1 January 2027)
+
+- A long chat no longer keeps a processor core busy: the list of open tasks is worked out once per new
+  line, not several times for every redraw.
+- When the window starts, messages older than two days move from `chat.log` to `chat-archive.log` beside
+  it. The board, names, the lead, claims, the merge queue, reminders and standing jobs stay, and the other
+  machine doesn't send the old messages again.
+
 ## 0.17.5 (23 December 2026)
 
 - `pingpong load`: how loaded each machine is, and whether to work here, on another machine, or wait.

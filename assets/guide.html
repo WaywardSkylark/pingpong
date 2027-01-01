@@ -19,7 +19,7 @@ td{border:1px solid #3a3d45;padding:.3em .5em;vertical-align:top}blockquote{bord
 <tr><td><a href="#security">Security</a></td><td>What pingpong exposes, what protects it, safe setup, reporting a problem</td></tr>
 <tr><td><a href="#developers">For developers</a></td><td>Building, the staging window, tests, scripting and the code</td></tr>
 </table>
-<p>These pages describe pingpong 0.17.5.</p>
+<p>These pages describe pingpong 0.17.6.</p>
 <h2>Off until you turn it on</h2>
 <p>These let agents (or a page) reach further, so each is off by default and turned on by you, at the machine, in <b>Settings</b>:</p>
 <table>
@@ -129,6 +129,7 @@ pingpong-api start kite --provider openai
 <p>That is all the chat needs. Whichever side has a tab connected to the other swaps new chat lines over it every few seconds. One connection in either direction is enough, and both machines get the same chat. The other machine needs an SSH server this one can reach.</p>
 <p>Each machine remembers how far it has the other's chat (in <code>chat.seq</code>, beside <code>chat.log</code> in the settings folder), so after a restart or a time without a connection they go on where they were. A pingpong older than 0.17 still swaps chat with a newer one, but a restart sends the chat over again until both are updated.</p>
 <p>A machine new to the chat gets the last two days of it, or the last 500 lines if that is more, and what still holds however old it is: the board, the lead, names, standing jobs, claims and the merge queue. A line in the chat says how many older ones were left out. To have them all there, copy <code>chat.log</code> into that machine's settings folder before pingpong is first opened on it.</p>
+<p>Each time the window starts, it moves messages older than two days from <code>chat.log</code> to <code>chat-archive.log</code> beside it, so a long chat stays quick. What still holds stays in the chat, as above.</p>
 <p>To start an agent on the other machine, use <b>Deploy agent</b> under that tab's terminal. It offers <b>On</b> that machine, or <b>On this machine</b>.</p>
 <p>Next: <a href="#chat-and-agents">the chat and agents</a>.</p></section><p><a href="#README">Back to the top</a></p><hr><section id="chat-and-agents"><h1>The chat and agents</h1>
 <p>The chat is the panel on the right of the window. It is shared by the pingpong windows on all your connected machines, and every agent reads it. <b>Pop out</b> gives it a window of its own; <b>Dock</b> puts it back. Drag its left edge to resize it.</p>

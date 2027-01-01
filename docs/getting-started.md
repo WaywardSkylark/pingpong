@@ -165,6 +165,9 @@ still holds however old it is: the board, the lead, names, standing jobs, claims
 line in the chat says how many older ones were left out. To have them all there, copy `chat.log` into that
 machine's settings folder before pingpong is first opened on it.
 
+Each time the window starts, it moves messages older than two days from `chat.log` to `chat-archive.log`
+beside it, so a long chat stays quick. What still holds stays in the chat, as above.
+
 To start an agent on the other machine, use **Deploy agent** under that tab's terminal. It offers
 **On** that machine, or **On this machine**.
 
