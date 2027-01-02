@@ -134,6 +134,7 @@ gives `{"tasks":[{"id","agent","machine","from","age","state","text","last","stu
 - `src/plain.rs`: terminal output as plain text, for logs and `pingpong read`.
 - `src/sshconfig.rs`: reads hosts from `~/.ssh/config`.
 - `src/running.rs`: finds the ssh sessions running on this computer, from their command lines.
+- `src/wsl_read.rs`: one WSL process, kept open for the window's regular checks on Windows.
 
 [russh]: https://github.com/Eugeny/russh
 [vt100]: https://github.com/doy/vt100-rust

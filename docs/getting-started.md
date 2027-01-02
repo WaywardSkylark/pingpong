@@ -47,7 +47,8 @@ A machine where pingpong starts agents needs:
 - `tmux` (`sudo apt install tmux`, `sudo dnf install tmux` or `sudo pacman -S tmux`).
 - An agent program (below).
 - `pingpong` on the `PATH`, since agents answer with `pingpong say`.
-- On Windows: WSL with a Linux in it, with all of the above inside that Linux.
+- On Windows: WSL with a Linux in it, with all of the above inside that Linux. Python 3 there is
+  optional: with it, pingpong starts far fewer helper programs.
 
 A listen agent needs only its own program and the `pingpong` command.
 

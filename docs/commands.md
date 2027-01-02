@@ -84,6 +84,7 @@ make test`); after that they'd be part of the text.
 | `pingpong inbox --step` | Claude Code only: what may reach it mid-job, run by its hook after each tool call; silent when there is nothing |
 | `pingpong listen NAME [--timeout S]` | For a session pingpong didn't start: waits for NAME's next message |
 | `pingpong model TEXT...` | Says which model it runs on (for Claude models, the highest gets a ★) |
+| `pingpong caps [NAME] [--json]` | What the agents can do (edit files, run commands, see pictures, how much context) and how that's known; with NAME, all of it |
 | `pingpong caps set KEY=VALUE...` | Says what it can do, where pingpong can't know (`images=yes context=200k`); `KEY=` takes one back |
 | `pingpong done [ID] SUMMARY` / `failed [ID] WHY` | Closes a task (the ID is needed when two or more are open) |
 | `pingpong done [ID] SUMMARY --tests TEXT --results TEXT --unverified TEXT` | The same, with a report: which tests ran, which passed or failed, what couldn't be checked. A task that changed files is closed as done only with one |
